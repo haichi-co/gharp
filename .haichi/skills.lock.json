@@ -1,0 +1,28 @@
+{
+  "schema": "haichi-skill-lock/v1",
+  "source": {
+    "repository": "https://github.com/haichi-co/.github.git",
+    "ref": "main",
+    "commit": "c7fe199a876df91e703b97f777df30c800e4e0ed"
+  },
+  "selected": [
+    "issue-lifecycle"
+  ],
+  "files": [
+    {
+      "skill": "issue-lifecycle",
+      "path": ".agents/skills/issue-lifecycle/SKILL.md",
+      "digest": "be45e3908f37800f8428a82d71e7c9465e7d562ec7246e4908d1121adf9c926b"
+    },
+    {
+      "skill": "issue-lifecycle",
+      "path": ".agents/skills/issue-lifecycle/references/decisions.md",
+      "digest": "0bc8c2792fadda9234249a38a317d8f7f2b7ed8c03575ce971a23e0387af52e5"
+    },
+    {
+      "skill": "issue-lifecycle",
+      "path": ".agents/skills/issue-lifecycle/references/task-readiness.md",
+      "digest": "2c2458374f3dc5b0873ee03c1032a72ccc4dc22193e4bd916f33fa6f7c9eacfe"
+    }
+  ]
+}
