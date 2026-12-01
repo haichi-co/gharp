@@ -2,6 +2,16 @@
 
 Reference increment: [#15](https://github.com/haichi-co/gharp/issues/15), following [#13](https://github.com/haichi-co/gharp/issues/13). This specifies a candidate protocol and executes a real temporary SQLite journal and synthetic process-pipe/crash tests. It does not provide a production daemon, authenticated IPC, GitHub issuer or Docker/bootstrap agent. It does not select or provision a production store.
 
+## Authenticated reference transport (#17)
+
+`NewAgentServer` and `NewRemoteAgent` now implement the Agent calls over TLS 1.3 with mutual certificate verification against explicitly supplied private trust pools. Each side requires the configured peer DNS SAN; tests use synthetic certificates and loopback. This supplements the original in-process reference above. It is not a production daemon, credential provisioning system, Unix peer-UID implementation or a fenced runtime backend.
+
+The only route is POST `/agent/v1`, application/json. Version 1 messages carry exactly one fence/configure/start/cleanup operation. Admission/launch submission is not exposed. Frames are capped at 32 KiB, token bytes at 4096; unknown fields, duplicate/case-alias keys, trailing JSON, invalid version/identity shape and irrelevant operation fields are denied. Server read/write/header/idle and client handshake/response/overall timeouts are explicit. Context cancellation is cooperative inside the backend; a timeout cannot establish that an external effect did not happen.
+
+Configure carries token bytes in the authenticated encrypted request body. Buffers owned by this adapter are cleared on return; JSON/TLS/runtime copies are not proven erased. Disable request-body capture in any later deployment. Responses contain fixed codes and typed proofs, never arbitrary backend errors or echoed token bytes. No proxy is configured, redirects are refused, keepalive reuse is disabled and requests have no replay body. Calls are never automatically retried; an uncertain result must retain the supervisor lease.
+
+Transport tests exercise actual TLS connections, all four operations, missing/untrusted/wrong-SAN peers, bad frames/routes, bounded input, redacted errors and cancellation after backend entry. The independent durable agent epoch/effect ledger, constrained reconciler shim and durable gateway/command wiring remain required. TLS authentication alone cannot certify fencing, exit or remote registration settlement.
+
 ## Roles and authority
 
 | Role | Authority | Forbidden shortcut |
