@@ -36,6 +36,16 @@ The journal gains an optional typed Gateway field. New code accepts historical r
 
 This does not install an HTTP service, upstream command executable or constrained reconciler shim. Production GitHub/runtime/bootstrap adapters, independent durable agent fencing, registration settlement, authenticated launch submission, bounded downstream proxying, explicit ambiguous-delivery recovery and operational rollout remain required. Upstream still pre-mints its unused token before the guard; external authorization changes are not atomic with forwarding or GitHub binding.
 
+## Authenticated manager command process (#23)
+
+`NewCommandServer` adds a separate POST `/launch/v1` role, pinned to a manager-only certificate DNS SAN, a recovered owner and the durable `CommandAdapter`. It accepts a strict versioned token-free launch request and unique lease/request IDs. Agent methods, token/unknown fields, duplicate keys, invalid versions and other routes are rejected. The TLS verification and bounded server/client infrastructure are shared with the agent transport; the endpoint does not expose agent operations or receipt admission. Provision different manager/supervisor identities and listeners before any later deployment. Mounting the handler on plaintext does not bypass its peer check.
+
+The reference executable is built with `go build ./cmd/gharp-launch` from this module. It accepts exactly these five positional arguments: repository URL, runner name, container name, comma-separated labels, pinned image. There is no token argument. Configure `GHARP_COMMAND_ENDPOINT`, `GHARP_COMMAND_CERT`, `GHARP_COMMAND_KEY`, `GHARP_COMMAND_CA` and `GHARP_COMMAND_SERVER_NAME` explicitly. The CA file is a private trust pin, not the system root pool. Optional `GHARP_COMMAND_TIMEOUT` defaults to 30s and must be positive and at most 2m. Certificate/key files and endpoint installation are not provisioned here.
+
+The client generates independent random 128-bit lease/request IDs and makes one attempt with no proxy, redirect or body retry. Invalid argument counts fail before credential-file access or networking. Success is silent; failure emits only `launch denied` and exits 1. It never echoes argv, backend errors or key material. Failure/timeout does not authorize retrying an uncertain effect or clearing a lease. Upstream's two-second command observation window remains independent of this longer-lived supervisor protocol.
+
+Tests run the command entry function in actual child processes using synthetic PEM files and a minimal environment, through the authenticated manager endpoint, SQLite receipt, supervisor and separate authenticated agent test endpoint. They check valid launch, replay, extra token rejection, wrong-role same-CA certificates, agent/token frames, cancellation after mint entry, plaintext denial and stale server ownership. The executable itself is compiled natively and for Linux ARM64; ARM64 ELF header validation establishes compilation only, not host execution, bootstrap or installation. Hosted CI repeats race checks and the ARM64 build. No real credentials, OCI access, production command template or service was installed.
+
 ## Roles and authority
 
 | Role | Authority | Forbidden shortcut |
