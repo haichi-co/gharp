@@ -74,6 +74,20 @@ Tests inspect intent through separate SQLite connections before each backend eff
 
 This implements independent agent bookkeeping, not the Docker/GitHub/bootstrap backend or an installed service. Native runtime identity/resource checks, configure-only process/token removal, actual registration settlement, constrained upstream reconciler and live acceptance remain required. No OCI access, real credentials, registration, service installation or production change occurs in this increment.
 
+## Constrained reconciler CLI (#29)
+
+The pinned [upstream Docker wrapper](https://github.com/muhac/actions-runner-pool/blob/e6804c5bf36de8eb969019ec5ee478f1fc6d9997/internal/reconciler/docker.go) uses three forms: `inspect --type=container --format={{.Id}} NAME`, `ps -a --filter name=PREFIX --format {{.Names}}|{{.CreatedAt}}`, and `rm -f NAME`. `cmd/gharp-docker` accepts only these forms. It never shells out, opens a runtime socket or falls back to native Docker; run/exec/prune/alternate templates/global Docker options are denied before credential-file access or networking. No host PATH or command was installed here.
+
+`NewReconcilerServer` exposes a separate manager-authenticated `/reconcile/v1` role with strict bounded frames, fixed errors and no token/agent operations. Configure `GHARP_RECONCILE_ENDPOINT`, `CERT`, `KEY`, `CA`, `SERVER_NAME` and optional `TIMEOUT` using the full `GHARP_RECONCILE_` prefix. Trust/timeout/no-proxy/no-retry handling is shared with the command client. The shim is a protected logical-claim projection, not general Docker inventory: a known held lease reports present until full settlement. Only a known terminal binding can return exit 1 with `No such object`. Unknown names, namespaces, stale owners, missing metadata, storage errors or uncertain cleanup return exit 2 with `unavailable`, which upstream propagates conservatively. They never become a missing-container or empty-inventory success.
+
+The broker now retains each bound manifest and bind timestamp in receipt history after physical retirement. The list prefix must exactly match the configured instance namespace; at most one protected claim is emitted. Its timestamp is the broker bind time, formatted for upstream grace handling, not a claim about physical Docker creation. Historical records missing metadata are not silently filled; unsupported projection fails closed. New strict metadata must match its receipt and held manifest. Old readers reject the optional fields when present; no automatic migration or pruning occurs.
+
+Remove is restricted to the exact recorded name. A terminal record is idempotent; a held record calls `Supervisor.DrainKey`, rechecking the expected key before quarantine and passing that same binding through cleanup. A stale request cannot drain a successor. Success still requires the full agent settlement certificate and durable broker retirement; an empty runtime listing or logical manager row is insufficient.
+
+New overlays execute the actual pinned `ExecDocker` against a copied test executable acting as the shim child, with synthetic PEM files and a loopback broker endpoint. They exercise inspect/list/remove, timestamp parsing, unknown scope, unsupported native commands, uncertain settlement and terminal idempotency without native Docker. Linux CI runs the entire reconciler package with race detection; Windows runs the added cross-platform proof because upstream's older Docker tests use POSIX shell fixtures. The existing five upstream package suites remain in the runner. Both CLI clients are cross-compiled for Linux ARM64; compilation is not native host execution.
+
+This shim does not intercept upstream GitHub-side ghost deletion, optional maintenance commands or direct workdir cleanup. Those paths require separate configuration/authority review before deployment. Real runtime/bootstrap/registration effects remain a backend requirement; no OCI access, real credentials, service installation, actual registration or production change occurs here.
+
 ## Roles and authority
 
 | Role | Authority | Forbidden shortcut |
