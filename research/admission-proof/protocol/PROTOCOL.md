@@ -1,0 +1,104 @@
+# Durable supervisor and registration protocol
+
+Reference increment: [#15](https://github.com/haichi-co/gharp/issues/15), following [#13](https://github.com/haichi-co/gharp/issues/13). This specifies a candidate protocol and executes a real temporary SQLite journal and synthetic process-pipe/crash tests. It does not provide a production daemon, authenticated IPC, GitHub issuer or Docker/bootstrap agent. It does not select or provision a production store.
+
+## Roles and authority
+
+| Role | Authority | Forbidden shortcut |
+| --- | --- | --- |
+| Admission gateway | Verify original signed webhook and current approved App/org/repo/installation/job policy; submit a canonical admission receipt | A discovered installation, repository cache entry or manager retry cannot create authority |
+| Unmodified manager and command wrapper | Recover job ID from the pinned instance-specific name; submit repo/name/label/image launch intent | No direct runtime socket or registration-token argument to the guard |
+| Supervisor / registration broker | Own journal, monotonic epoch, global lease and current authority checks; obtain a repo-bound registration token | No fresh journal on restart, mint retry from an uncertain intent, token persistence or automatic lease release |
+| Runtime/bootstrap agent | Sole access to the isolated runtime; fence old epochs and lease keys, run configure-only bootstrap, start listener and certify cleanup | A process lock, empty list, stop acknowledgement or elapsed timer is not an exit/settlement certificate |
+| Configure-only child | Consume one private token stream, configure exactly the bound ephemeral identity and exit | No job/listener execution while token-bearing bootstrap is alive |
+| Listener/workload | Start after durable registration and final authority validation with clean input/environment | No App/broker credentials, token-bearing bootstrap environment or runtime-control socket |
+
+These are protocol roles. Exact UIDs, paths, instance namespace, admission IDs and credentials remain private configuration. A production Unix-socket implementation must pin socket ownership and authenticate peer UIDs (for example with Linux peer credentials), separate receipt submission from launch/agent capabilities, and reject oversized or version-mismatched frames. The Go method interfaces in this reference are trusted in-process calls, not authenticated messages. Their structs are not bearer capabilities or signatures.
+
+The upstream manager still pre-mints its own registration token before invoking `RUNNER_COMMAND`, and needs its existing App credential. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. Neither adapter is implemented here.
+
+## Journal and ownership
+
+Explicit provisioning creates a new file exclusively with a pinned store identity. `Open` only accepts an existing regular, nonempty SQLite file with matching identity/schema, valid state and successful integrity/settings checks. A missing, empty, wrong or recognizably corrupt store fails closed. It never falls back to provisioning. Partial provisioning is left for inspection rather than deleted automatically.
+
+The local reference uses `modernc.org/sqlite v1.60.1`, matching pinned upstream, with `journal_mode=DELETE`, `synchronous=EXTRA`, a bounded busy timeout and `BEGIN IMMEDIATE` transactions. Critical pragmas are read back. SQLite documents [EXTRA's additional directory sync for DELETE journals](https://www.sqlite.org/pragma.html#pragma_synchronous) and the [locking/storage assumptions behind atomic commit](https://www.sqlite.org/atomiccommit.html). There are no cross-database transactions or network filesystems in the tests.
+
+A single transactional state record contains:
+
+- Store/schema identity and monotonically increasing owner epoch.
+- The agent-acknowledged epoch and whether it certified no untracked work.
+- Canonical receipt identity, App/job IDs, policy revision, admission/label digests and pinned image.
+- Durable admitted/spent/revoked/terminal state and never-reused lease/request identifiers.
+- At most one held global lease, effect phase, bootstrap runner ID and token expiry metadata.
+
+There is **no token, private key, arbitrary backend error or raw webhook body field**. The snapshot is capped at 8 MiB and fails closed at capacity. This is a small reference schema, not a production retention/performance design. Tombstones are never automatically pruned. An indexed/archive-backed production layout needs its own review and replay invariant.
+
+Every mutation checks the current store/owner epoch inside the transaction. Taking ownership increments the epoch and clears the previous fence acknowledgement; it does not clear a lease or receipt history. A new owner cannot resume the old owner's mint/bootstrap/start intent. It must fence the agent and drain that exact old lease before accepting another start.
+
+The agent must independently retain its epoch high-water mark and pending-effect identities across its own failures. A journal epoch alone cannot stop an already-issued external call. A stale message arriving after a takeover or cleaned-key fence must be rejected before external effects. Losing/rolling back a valid database or the agent's independent history is outside the tested crash guarantee and requires an explicit recovery procedure; `quick_check` and a store ID do not detect a valid old backup. Do not copy/restore/reinitialize either authority automatically.
+
+## Durable effect sequence
+
+```mermaid
+stateDiagram-v2
+  [*] --> reserved: consume receipt + acquire slot
+  reserved --> minting: commit before token API
+  minting --> token_ready: record expiry only
+  token_ready --> bootstrapping: commit before private delivery
+  bootstrapping --> registered: bootstrap completion proof
+  registered --> start_requested: commit before listener start
+  start_requested --> running: start acknowledged
+  running --> quarantined: completion / revocation / recovery
+  minting --> quarantined: unknown or denied outcome
+  bootstrapping --> quarantined: unknown or denied outcome
+  start_requested --> quarantined: unknown or denied outcome
+  quarantined --> [*]: complete current-epoch settlement proof + terminal tombstone
+```
+
+Any unresolved phase may be quarantined, including reserved/token-ready/registered. A crash preserves the last committed intent. The next owner never decides an effect did not happen merely because its acknowledgement was not committed.
+
+1. Validate current authority for a canonical persisted receipt. Reserve the global slot and consume the receipt atomically. Duplicate/reused job, lease or request IDs fail closed.
+2. Revalidate authority. Commit `minting` before calling the issuer. Mint at most once for this lease; error, lost response or crash does not authorize an automatic remint.
+3. Keep returned bytes in broker-owned memory, validate nonempty bounded length (reference cap 4096 bytes) and unexpired server expiry, then commit `token-ready` with expiry metadata only. GitHub documents a [one-hour repository registration token](https://docs.github.com/en/rest/actions/self-hosted-runners#create-a-registration-token-for-a-repository); this protocol assumes neither single-use semantics nor an individual token-revocation API.
+4. Revalidate authority and expiry. Commit `bootstrapping` before private delivery. Send bytes only over an inherited/private stream bound to the exact store/epoch/lease/request and repo identity. Close the stream and join its writer; reject a partial/unconsumed transfer.
+5. Require a configure-only bootstrap proof matching the key and runner ID: process exited, input closed, token removed, listener not started. Wipe broker-owned bytes before the listener step, including failure/fenced paths. This is best-effort owned-buffer clearing, not proof of cryptographic heap erasure or every OS/runtime copy.
+6. Commit `registered`, revalidate authority/expiry, then commit `start-requested` before asking the fenced agent to start the listener. An ambiguous start keeps the lease. Recheck authority after acknowledgement and quarantine observed changes; this is detection, not atomicity with GitHub job binding.
+
+The pinned [runner v2.338.2 CommandSettings source](https://github.com/actions/runner/blob/d1eb12d4b115c301201de27d667284e1a80f2ab5/src/Runner.Listener/CommandSettings.cs) reads `ACTIONS_RUNNER_INPUT_TOKEN`, registers secret masking and removes the environment variable while processing inputs. This suggests an adapter from a private FD to a **short-lived configure-only process**. It does not prove the image's full bootstrap, absence from every log, or erasure of Linux's initial `/proc` environment. Do not rely on `unset` alone: reap bootstrap before an untrusted workload can execute, then launch a separate listener process with an allowlisted environment and closed token FD.
+
+The real pipe test here runs synthetic helper binaries, not the selected runner image or C# configuration. It checks correct private input consumption, process exit before listener start, no token in argv/environment/output, clean workload input, owned-buffer clearing and absence from journal files. Actual runner registration, temporary Docker exec metadata, runner credential files and diagnostic logs still need image/agent integration tests. Tokens must never enter persistent container `Config.Env` or a job environment.
+
+## Recovery, revocation and release
+
+| Observation | Required action | Never infer |
+| --- | --- | --- |
+| Owner crash with committed intent | Successor fences old agent requests; retain and quarantine the exact lease | That an unacknowledged mint/configure/start did not occur |
+| Uncommitted journal transaction at crash | SQLite rolls it back; retain previously committed state | A partially written in-memory change grants authority |
+| Unknown fence or untracked work | Deny new effects; reconcile only scoped known identities | That a successful database takeover means the runtime is fenced |
+| Token expired, current inventory empty | Keep the lease until every settlement condition is certified | No late start or registration is possible |
+| Configure/start/cleanup timeout | Remain quarantined, with the prior intent if a quarantine write cannot commit | That closing a client connection cancelled the remote operation |
+| Complete matching settlement certificate | Atomically mark the receipt terminal and clear the held slot | That clearing a slot permits old-job replay or identifier reuse |
+
+A release certificate must match the **current owner epoch**, exact lease and request. It must certify settled/fenced start transactions, actual runtime exit, bootstrap exit, registration absence and no future registration from an old request. These are stronger properties than list/inspect results. The reference checks every field, but the certificate producer is a test agent; a real authenticated producer and its remote-settlement semantics remain unimplemented.
+
+Unknown registration can remain quarantined indefinitely. GitHub can delete a known runner registration, but token expiry or absence in a current API list does not certify that a previously in-flight registration can never complete later. A production agent must establish that property or refuse automatic release. Do not invent a finite GitHub processing deadline.
+
+Define revocation times separately:
+
+- **Requested/observed:** a signed lifecycle signal, operator policy update or failed current-authority check has been accepted. Persist revocation/quarantine and stop granting new effects.
+- **Effective:** the agent has fenced old requests, stopped/joined relevant work, settled registration and returned complete matching evidence; terminal retirement is committed. Old keys remain unusable afterward.
+
+External visibility/installation changes can happen between the final check and binding. A local mutex, SQLite transaction or epoch cannot make them atomic with GitHub. Any claimed observation-to-effective bound requires tested polling/freshness, cooperative call deadlines, local stop/fence deadlines and remote cleanup guarantees. The reference supplies a mandatory caller-configured operation timeout, but adapters must honor cancellation; Go cannot forcibly terminate an arbitrary in-process callback. A missed deadline retains quarantine and must not be reported as effective revocation. No production bound or zero unauthorized binding guarantee is established here.
+
+## Executed tests and limits
+
+```sh
+go -C research/admission-proof test -count=1 -timeout=90s ./protocol
+go -C research/admission-proof test -race -count=1 -timeout=90s ./...
+```
+
+The suite kills real separate processes before commit and after each committed effect phase, reopens actual SQLite state, competes three processes for one lease, checks stale owners, and checks atomic slot retirement plus terminal history. It runs a synthetic token through an actual child stdin pipe and starts a distinct clean workload helper only afterward. It also executes authority changes during mint/configure/start, bad bootstrap proof, expiry, cancellation and uncertain cleanup scenarios.
+
+Process kills do not simulate kernel/power failure, dishonest storage flushes, corrupt sector writes, privileged rollback or agent/Docker/GitHub failure. Windows runs local reference tests; Windows ACL and power-loss durability are not established. Hosted Linux CI runs the same tests with the race detector. No OCI access or real credentials/registration occurs.
+
+The original admission controller remains a memory model with its deliberate lost-journal counterexample. This protocol is not wired into that gateway/command path. Next implementation must connect authenticated admission/launch requests to the durable broker and a real fenced runtime/bootstrap agent, including the constrained upstream reconciler shim. Existing #4/#5/#6, empty live admission and pilot/deployment/publication gates remain unchanged.

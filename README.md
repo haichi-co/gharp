@@ -25,3 +25,5 @@ Prerequisite host setup and offline ARM64 validation are complete; see [the veri
 Production deployment and runner migration remain gated on admission/dispatch enforcement, networked isolation, Node/npm workflow compatibility, telemetry and rollback evidence. Follow [the isolation Decision](https://github.com/haichi-co/gharp/issues/5) and [the staging plan](https://github.com/haichi-co/gharp/issues/6) for the remaining work.
 
 The [admission and dispatch research model](research/admission-proof/README.md) provides reproducible policy, replay, lease and pinned-upstream interface tests. Its journal and runtime are simulated; production crash safety, token handoff and revocation bounds remain unproven.
+
+The [supervisor and registration protocol reference](research/admission-proof/protocol/PROTOCOL.md) adds SQLite transaction/process-crash and private-token-pipe tests. Authenticated integration with the gateway, runtime and real runner registration remains a deployment prerequisite.

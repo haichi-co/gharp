@@ -1,6 +1,6 @@
 # Admission and dispatch feasibility proof
 
-This is the bounded research increment tracked in [#13](https://github.com/haichi-co/gharp/issues/13), informing the conditional gateway/guard direction in [#4](https://github.com/haichi-co/gharp/issues/4). It contains a standard-library Go model, synthetic doubles and tests against pinned upstream interfaces. It has no production executable, real GitHub/Docker adapter, credentials, durable journal or deployment configuration.
+This contains the bounded research increments [#13](https://github.com/haichi-co/gharp/issues/13) and [#15](https://github.com/haichi-co/gharp/issues/15), informing the conditional gateway/guard direction in [#4](https://github.com/haichi-co/gharp/issues/4). The original standard-library model uses synthetic doubles and pinned upstream interfaces. The follow-up [supervisor/registration protocol](protocol/PROTOCOL.md) adds an actual temporary SQLite reference journal and process-crash/private-pipe tests. Neither provides a production executable, authenticated GitHub/Docker agent, credentials or deployment configuration.
 
 ## Run
 
@@ -67,3 +67,5 @@ Additional boundaries remain unresolved:
 - This code neither restarts the OCI pilot nor validates networked egress, runner bootstrap/token cleanup, Node/npm workflow execution, destructive resource tests, telemetry, production rollback or publication readiness.
 
 Passing these tests supplies feasibility evidence for #4. It does not close #4/#5/#6, settle fork necessity, or authorize deployment.
+
+The [durable protocol reference](protocol/PROTOCOL.md) reduces the memory-only evidence gap for normal process restart using a pinned existing SQLite store. It is intentionally separate from this controller: durable IPC integration, a real fenced agent, registration settlement and hardware/rollback guarantees remain unproven.
