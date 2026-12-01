@@ -12,6 +12,12 @@ Configure carries token bytes in the authenticated encrypted request body. Buffe
 
 Transport tests exercise actual TLS connections, all four operations, missing/untrusted/wrong-SAN peers, bad frames/routes, bounded input, redacted errors and cancellation after backend entry. The independent durable agent epoch/effect ledger, constrained reconciler shim and durable gateway/command wiring remain required. TLS authentication alone cannot certify fencing, exit or remote registration settlement.
 
+## Durable command binding (#19)
+
+`CommandAdapter` now binds the token-free manager launch fields to an existing SQLite receipt before calling `Supervisor.Launch`. It requires the pinned namespace's normal decimal-job/eight-lowercase-hex runner name, exact runner/container equality, exact `https://github.com/<receipt full name>` URL, immutable image and the receipt label digest. `LabelDigest` defines that digest as SHA-256 of lowercase, lexically sorted, comma-joined labels, rejecting duplicates, empty/invalid labels and labels longer than 128 bytes. Future receipt writers must use this shared contract.
+
+Tests deny each field mismatch before lease consumption or mint, permit canonical label order/case differences, and verify authority denial, held-slot exclusion and spent replay after opening another SQLite connection. This is a trusted local adapter, not an installed RUNNER_COMMAND executable or authenticated launch endpoint. The original memory controller and pinned upstream overlays remain unchanged; a durable verified gateway writer, real command process transport and constrained reconciler integration are still required.
+
 ## Roles and authority
 
 | Role | Authority | Forbidden shortcut |
