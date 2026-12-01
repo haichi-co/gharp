@@ -47,10 +47,10 @@ type agentResponse struct {
 
 func strictFrame(r io.Reader, dst any) error {
 	b, err := io.ReadAll(io.LimitReader(r, frameLimit+1))
+	defer wipe(b)
 	if err != nil || len(b) > frameLimit {
 		return ErrQuarantined
 	}
-	defer wipe(b)
 	if uniqueJSON(json.NewDecoder(bytes.NewReader(b))) != nil {
 		return ErrQuarantined
 	}
