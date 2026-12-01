@@ -111,12 +111,16 @@ func (c testCA) leaf(t *testing.T, name string) tls.Certificate {
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k}
 }
-func transportFixture(t *testing.T) (*RemoteAgent, *transportBackend, TransportConfig, string, testCA) {
+func transportFixture(t *testing.T, override ...Agent) (*RemoteAgent, *transportBackend, TransportConfig, string, testCA) {
 	t.Helper()
 	ca := newTestCA(t)
 	sc := TransportConfig{ca.leaf(t, "agent.test"), ca.pool, "supervisor.test", time.Second}
 	backend := &transportBackend{}
-	server, e := NewAgentServer(sc, backend)
+	var served Agent = backend
+	if len(override) > 0 {
+		served = override[0]
+	}
+	server, e := NewAgentServer(sc, served)
 	if e != nil {
 		t.Fatal(e)
 	}

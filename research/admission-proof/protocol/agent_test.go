@@ -1,0 +1,695 @@
+package protocol
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const agentStoreID = "independent-agent"
+
+type agentBackend struct {
+	before                               func(string)
+	configure                            func(context.Context, Lease, io.Reader) (BootstrapProof, error)
+	start                                func(context.Context, Key) error
+	cleanup                              func(context.Context, Owner, Lease) (ExitProof, error)
+	fence                                func(context.Context, Owner, *Lease) (FenceProof, error)
+	configures, starts, cleanups, fences atomic.Int64
+}
+
+func (b *agentBackend) check(method string) {
+	if b.before != nil {
+		b.before(method)
+	}
+}
+func (b *agentBackend) Fence(ctx context.Context, o Owner, l *Lease) (FenceProof, error) {
+	b.check("fence")
+	b.fences.Add(1)
+	if b.fence != nil {
+		return b.fence(ctx, o, l)
+	}
+	return FenceProof{o, true, true}, nil
+}
+func (b *agentBackend) Configure(ctx context.Context, l Lease, r io.Reader) (BootstrapProof, error) {
+	b.check("configure")
+	b.configures.Add(1)
+	if b.configure != nil {
+		return b.configure(ctx, l, r)
+	}
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		return BootstrapProof{}, err
+	}
+	return BootstrapProof{l.Key, 1234, true, true, true, true}, nil
+}
+func (b *agentBackend) Start(ctx context.Context, k Key) error {
+	b.check("start")
+	b.starts.Add(1)
+	if b.start != nil {
+		return b.start(ctx, k)
+	}
+	return nil
+}
+func (b *agentBackend) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof, error) {
+	b.check("cleanup")
+	b.cleanups.Add(1)
+	if b.cleanup != nil {
+		return b.cleanup(ctx, o, l)
+	}
+	return certificate(o, l), nil
+}
+func agentPolicy() RuntimePolicy {
+	l := transportLease()
+	return RuntimePolicy{l.Key.StoreID, l.Manifest.Namespace, l.Receipt.Image, []string{"pilot", "linux", "self-hosted"}}
+}
+
+type agentFixture struct {
+	t       *testing.T
+	agent   *DurableAgent
+	backend *agentBackend
+	path    string
+	now     time.Time
+	lease   Lease
+	owner   Owner
+}
+
+func newAgentFixture(t *testing.T) *agentFixture {
+	t.Helper()
+	f := &agentFixture{t: t, backend: &agentBackend{}, path: filepath.Join(t.TempDir(), "agent.db"), now: time.Now(), lease: transportLease()}
+	f.lease.TokenExpiresUnix = f.now.Add(30 * time.Minute).Unix()
+	f.owner = Owner{f.lease.Key.StoreID, 1}
+	var err error
+	f.agent, err = ProvisionAgent(context.Background(), f.path, agentStoreID, agentPolicy(), f.backend, func() time.Time { return f.now }, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.agent.Close() })
+	f.backend.before = func(method string) {
+		s, e := Open(context.Background(), f.path, agentStoreID)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer s.Close()
+		e = s.change(context.Background(), nil, func(st *state) error {
+			a := st.Agent
+			if method == "fence" {
+				if a.Ready || a.Epoch == 0 {
+					t.Fatal("fence effect before durable intent")
+				}
+				return nil
+			}
+			expected := map[string]string{"configure": "configuring", "start": "starting", "cleanup": "cleaning"}[method]
+			if a.Active == "" || a.Records[a.Active].Status != expected {
+				t.Fatal("effect before durable intent", method)
+			}
+			return nil
+		})
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	return f
+}
+func (f *agentFixture) fence() {
+	f.t.Helper()
+	if _, e := f.agent.Fence(context.Background(), f.owner, nil); e != nil {
+		f.t.Fatal(e)
+	}
+}
+func (f *agentFixture) configure() {
+	f.t.Helper()
+	if _, e := f.agent.Configure(context.Background(), f.lease, strings.NewReader(tokenCanary)); e != nil {
+		f.t.Fatal(e)
+	}
+}
+func (f *agentFixture) snapshot() agentState {
+	f.t.Helper()
+	var out agentState
+	if e := f.agent.change(context.Background(), func(a *agentState) error { out = *a; return nil }); e != nil {
+		f.t.Fatal(e)
+	}
+	return out
+}
+
+func TestIndependentAgentLifecycleAndRetiredHistory(t *testing.T) {
+	f := newAgentFixture(t)
+	ctx := context.Background()
+	f.fence()
+	f.configure()
+	if e := f.agent.Start(ctx, f.lease.Key); e != nil {
+		t.Fatal(e)
+	}
+	p, e := f.agent.Cleanup(ctx, f.owner, f.lease)
+	if e != nil || !p.NoFutureRegistration {
+		t.Fatal(e)
+	}
+	st := f.snapshot()
+	if st.Active != "" || st.Records[f.lease.Key.RequestID].Status != "retired" {
+		t.Fatal("retirement not atomic")
+	}
+	input := &observedReader{}
+	if _, e = f.agent.Configure(ctx, f.lease, input); e != ErrReplay || input.reads != 0 {
+		t.Fatal("retired configure replayed")
+	}
+	if e = f.agent.Start(ctx, f.lease.Key); e != ErrReplay {
+		t.Fatal("retired start replayed")
+	}
+	if _, e = f.agent.Cleanup(ctx, f.owner, f.lease); e != nil || f.backend.cleanups.Load() != 1 {
+		t.Fatal("retired cleanup repeated effect")
+	}
+	next := Owner{f.owner.StoreID, 2}
+	if _, e = f.agent.Fence(ctx, next, &f.lease); e != nil {
+		t.Fatal("settled lease recovery failed", e)
+	}
+	p, e = f.agent.Cleanup(ctx, next, f.lease)
+	if e != nil || p.Owner != next || f.backend.cleanups.Load() != 1 {
+		t.Fatal("settled certificate not reusable for successor")
+	}
+	if e = f.agent.Start(ctx, f.lease.Key); e != ErrFenced {
+		t.Fatal("stale start not fenced")
+	}
+	if e = f.agent.Close(); e != nil {
+		t.Fatal(e)
+	}
+	files, e := os.ReadDir(filepath.Dir(f.path))
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, file := range files {
+		if file.IsDir() {
+			continue
+		}
+		raw, e := os.ReadFile(filepath.Join(filepath.Dir(f.path), file.Name()))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if bytes.Contains(raw, []byte(tokenCanary)) {
+			t.Fatal("token in agent durable storage")
+		}
+	}
+}
+
+func TestIndependentAgentRejectsPolicyAndIdentityBeforeEffects(t *testing.T) {
+	for _, mode := range []string{"namespace", "image", "labels", "broker", "expired", "future-expiry"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAgentFixture(t)
+			f.fence()
+			l := f.lease
+			m := *l.Manifest
+			l.Manifest = &m
+			switch mode {
+			case "namespace":
+				m.Namespace = "other-"
+				m.Request.RunnerName = "other-4-1234abcd"
+				m.Request.ContainerName = m.Request.RunnerName
+			case "image":
+				l.Receipt.Image = "other@sha256:" + strings.Repeat("d", 64)
+				m.Request.Image = l.Receipt.Image
+			case "labels":
+				m.Request.Labels = "other"
+				l.Receipt.LabelsDigest, _ = LabelDigest([]string{"other"})
+			case "broker":
+				l.Key.StoreID = "other-broker"
+			case "expired":
+				l.TokenExpiresUnix = f.now.Unix()
+			case "future-expiry":
+				l.TokenExpiresUnix = f.now.Add(2 * time.Hour).Unix()
+			}
+			input := &observedReader{}
+			if _, e := f.agent.Configure(context.Background(), l, input); e == nil || input.reads != 0 || f.backend.configures.Load() != 0 || f.snapshot().Active != "" {
+				t.Fatal("policy/identity denial caused effect")
+			}
+		})
+	}
+}
+func TestIndependentAgentExclusiveOpenAndPinnedStore(t *testing.T) {
+	f := newAgentFixture(t)
+	ctx := context.Background()
+	if _, e := OpenAgent(ctx, f.path, agentStoreID, agentPolicy(), &agentBackend{}, time.Now, time.Second); e != ErrBusy {
+		t.Fatal("second service acquired ownership", e)
+	}
+	if e := f.agent.Close(); e != nil {
+		t.Fatal(e)
+	}
+	for _, mode := range []string{"missing", "wrong-id", "wrong-policy"} {
+		t.Run(mode, func(t *testing.T) {
+			path, id, policy := f.path, agentStoreID, agentPolicy()
+			switch mode {
+			case "missing":
+				path = filepath.Join(t.TempDir(), "missing.db")
+			case "wrong-id":
+				id = "wrong"
+			case "wrong-policy":
+				policy.Namespace = "other-"
+			}
+			if _, e := OpenAgent(ctx, path, id, policy, &agentBackend{}, time.Now, time.Second); e != ErrStore {
+				t.Fatal("invalid open accepted", e)
+			}
+		})
+	}
+	reopened, e := OpenAgent(ctx, f.path, agentStoreID, agentPolicy(), &agentBackend{}, time.Now, time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer reopened.Close()
+}
+func TestIndependentAgentCorruptionAndNoImplicitAttach(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"corrupt", "plain-store"} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "agent.db")
+			if mode == "corrupt" {
+				if e := os.WriteFile(path, []byte("not sqlite"), 0600); e != nil {
+					t.Fatal(e)
+				}
+			} else {
+				s, e := Provision(ctx, path, agentStoreID)
+				if e != nil {
+					t.Fatal(e)
+				}
+				_ = s.Close()
+			}
+			if _, e := OpenAgent(ctx, path, agentStoreID, agentPolicy(), &agentBackend{}, time.Now, time.Second); e != ErrStore {
+				t.Fatal("bad store attached", e)
+			}
+		})
+	}
+}
+func TestIndependentAgentFenceFailureStillAdvancesEpoch(t *testing.T) {
+	f := newAgentFixture(t)
+	f.fence()
+	f.configure()
+	ctx := context.Background()
+	bad := f.lease
+	m := *bad.Manifest
+	bad.Manifest = &m
+	m.Request.Image = "bad:latest"
+	next := Owner{f.owner.StoreID, 2}
+	if _, e := f.agent.Fence(ctx, next, &bad); e == nil {
+		t.Fatal("bad fence metadata accepted")
+	}
+	st := f.snapshot()
+	if st.Epoch != 2 || st.Ready {
+		t.Fatal("failed fence left old owner enabled")
+	}
+	if e := f.agent.Start(ctx, f.lease.Key); e != ErrFenced || f.backend.starts.Load() != 0 {
+		t.Fatal("old start escaped failed fence")
+	}
+}
+func TestIndependentAgentUntrackedWorkCannotBeHidden(t *testing.T) {
+	f := newAgentFixture(t)
+	f.fence()
+	f.configure()
+	p, e := f.agent.Fence(context.Background(), Owner{f.owner.StoreID, 2}, nil)
+	if e != nil || p.NoUntrackedWork {
+		t.Fatal("broker omission hid active key")
+	}
+	l := f.lease
+	l.Key.Epoch = 2
+	l.Key.RequestID = "new-request"
+	l.Key.LeaseID = "new-lease"
+	l.Receipt.JobID = 5
+	m := *l.Manifest
+	l.Manifest = &m
+	m.Request.RunnerName = "fixture-5-1234abcd"
+	m.Request.ContainerName = m.Request.RunnerName
+	if _, e = f.agent.Configure(context.Background(), l, &observedReader{}); e != ErrQuarantined || f.backend.configures.Load() != 1 {
+		t.Fatal("untracked work allowed start")
+	}
+}
+func TestIndependentAgentUnknownEffectOutcomesNeverRelease(t *testing.T) {
+	for _, mode := range []string{"configure", "start", "cleanup"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAgentFixture(t)
+			f.fence()
+			ctx := context.Background()
+			switch mode {
+			case "configure":
+				f.backend.configure = func(context.Context, Lease, io.Reader) (BootstrapProof, error) {
+					return BootstrapProof{}, errors.New(tokenCanary)
+				}
+				if _, e := f.agent.Configure(ctx, f.lease, strings.NewReader(tokenCanary)); e != ErrQuarantined {
+					t.Fatal(e)
+				}
+			case "start":
+				f.configure()
+				f.backend.start = func(context.Context, Key) error { return errors.New(tokenCanary) }
+				if e := f.agent.Start(ctx, f.lease.Key); e != ErrQuarantined {
+					t.Fatal(e)
+				}
+			case "cleanup":
+				f.configure()
+				f.backend.cleanup = func(context.Context, Owner, Lease) (ExitProof, error) { return ExitProof{}, errors.New(tokenCanary) }
+				if _, e := f.agent.Cleanup(ctx, f.owner, f.lease); e != ErrQuarantined {
+					t.Fatal(e)
+				}
+			}
+			st := f.snapshot()
+			if st.Active == "" || st.Records[st.Active].Status != "unknown" {
+				t.Fatal("uncertain effect not retained")
+			}
+			if e := f.agent.Start(ctx, f.lease.Key); e != ErrReplay {
+				t.Fatal("unknown start retried")
+			}
+		})
+	}
+}
+func TestIndependentAgentRejectsIncompleteExitProof(t *testing.T) {
+	for _, field := range []string{"owner", "lease", "request", "starts", "runtime", "bootstrap", "registration", "future"} {
+		t.Run(field, func(t *testing.T) {
+			f := newAgentFixture(t)
+			f.fence()
+			f.configure()
+			f.backend.cleanup = func(_ context.Context, o Owner, l Lease) (ExitProof, error) {
+				p := certificate(o, l)
+				switch field {
+				case "owner":
+					p.Owner.Epoch++
+				case "lease":
+					p.LeaseID = "other"
+				case "request":
+					p.RequestID = "other"
+				case "starts":
+					p.StartsSettled = false
+				case "runtime":
+					p.RuntimeExited = false
+				case "bootstrap":
+					p.BootstrapExited = false
+				case "registration":
+					p.RegistrationAbsent = false
+				case "future":
+					p.NoFutureRegistration = false
+				}
+				return p, nil
+			}
+			if _, e := f.agent.Cleanup(context.Background(), f.owner, f.lease); e != ErrQuarantined || f.snapshot().Active == "" {
+				t.Fatal("incomplete proof released key")
+			}
+		})
+	}
+}
+func TestIndependentAgentCloseAndFenceJoinInFlightEffect(t *testing.T) {
+	f := newAgentFixture(t)
+	f.fence()
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.backend.configure = func(ctx context.Context, l Lease, r io.Reader) (BootstrapProof, error) {
+		close(entered)
+		<-release
+		_, _ = io.Copy(io.Discard, r)
+		return BootstrapProof{l.Key, 1234, true, true, true, true}, nil
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, e := f.agent.Configure(context.Background(), f.lease, strings.NewReader(tokenCanary))
+		result <- e
+	}()
+	<-entered
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, e := f.agent.Fence(ctx, Owner{f.owner.StoreID, 2}, &f.lease); e == nil || f.backend.fences.Load() != 1 {
+		t.Fatal("fence overtook configure")
+	}
+	closing := make(chan error, 1)
+	started := make(chan struct{})
+	go func() { close(started); closing <- f.agent.Close() }()
+	<-started
+	select {
+	case <-closing:
+		t.Fatal("close overtook active effect")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if _, e := OpenAgent(context.Background(), f.path, agentStoreID, agentPolicy(), &agentBackend{}, time.Now, time.Second); e != ErrBusy {
+		t.Fatal("close released ownership before joining effect")
+	}
+	close(release)
+	if e := <-result; e != nil {
+		t.Fatal(e)
+	}
+	if e := <-closing; e != nil {
+		t.Fatal(e)
+	}
+	reopened, e := OpenAgent(context.Background(), f.path, agentStoreID, agentPolicy(), &agentBackend{}, time.Now, time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer reopened.Close()
+	if e = reopened.Start(context.Background(), f.lease.Key); e != ErrFenced {
+		t.Fatal("reopen resumed old work")
+	}
+}
+
+func TestAgentProcessHelper(t *testing.T) {
+	mode := os.Getenv("GHARP_AGENT_PROCESS_HELPER")
+	if mode == "" {
+		return
+	}
+	backend := &agentBackend{}
+	backend.before = func(method string) {
+		if method == mode {
+			fmt.Println("ready")
+			for {
+				time.Sleep(time.Second)
+			}
+		}
+	}
+	a, e := OpenAgent(context.Background(), os.Getenv("GHARP_AGENT_PROCESS_PATH"), agentStoreID, agentPolicy(), backend, time.Now, 10*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	l := transportLease()
+	l.TokenExpiresUnix = time.Now().Add(30 * time.Minute).Unix()
+	o := Owner{l.Key.StoreID, 1}
+	if _, e = a.Fence(context.Background(), o, nil); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = a.Configure(context.Background(), l, strings.NewReader(tokenCanary)); e != nil {
+		t.Fatal(e)
+	}
+	if mode == "start" {
+		if e = a.Start(context.Background(), l.Key); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if mode == "cleanup" || mode == "retired" {
+		if _, e = a.Cleanup(context.Background(), o, l); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if mode == "retired" {
+		fmt.Println("ready")
+		for {
+			time.Sleep(time.Second)
+		}
+	}
+	t.Fatal("helper failed to block at intent")
+}
+func TestIndependentAgentKilledIntentIsNotReplayed(t *testing.T) {
+	for _, mode := range []string{"fence", "configure", "start", "cleanup", "retired"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAgentFixture(t)
+			if e := f.agent.Close(); e != nil {
+				t.Fatal(e)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentProcessHelper$", "-test.timeout=30s")
+			cmd.Env = append(childEnv(), "GHARP_AGENT_PROCESS_HELPER="+mode, "GHARP_AGENT_PROCESS_PATH="+f.path, "GORACE=atexit_sleep_ms=0")
+			stderr := &bytes.Buffer{}
+			cmd.Stderr = stderr
+			stdout, e := cmd.StdoutPipe()
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e = cmd.Start(); e != nil {
+				t.Fatal(e)
+			}
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			line, e := bufio.NewReader(stdout).ReadString('\n')
+			if e != nil || strings.TrimSpace(line) != "ready" {
+				t.Fatalf("helper readiness: %v %q %s", e, line, stderr.String())
+			}
+			if _, e = OpenAgent(ctx, f.path, agentStoreID, agentPolicy(), &agentBackend{}, time.Now, time.Second); e != ErrBusy {
+				t.Fatal("child ownership not exclusive")
+			}
+			if e = cmd.Process.Kill(); e != nil {
+				t.Fatal(e)
+			}
+			if e = cmd.Wait(); e == nil {
+				t.Fatal("helper not killed")
+			}
+			backend := &agentBackend{}
+			a, e := OpenAgent(ctx, f.path, agentStoreID, agentPolicy(), backend, time.Now, time.Second)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer a.Close()
+			var st agentState
+			if e = a.change(ctx, func(s *agentState) error { st = *s; return nil }); e != nil {
+				t.Fatal(e)
+			}
+			if st.Epoch != 1 || st.Ready {
+				t.Fatal("intent epoch lost or resumed")
+			}
+			var lease *Lease
+			if st.Active != "" {
+				r := st.Records[st.Active]
+				if r.Status != "unknown" {
+					t.Fatal("old intent not quarantined")
+				}
+				lease = &r.Lease
+			}
+			if _, e = a.Fence(ctx, Owner{f.owner.StoreID, 2}, lease); e != nil {
+				t.Fatal(e)
+			}
+			if backend.configures.Load() != 0 || backend.starts.Load() != 0 {
+				t.Fatal("recovery replayed external start")
+			}
+			if lease != nil {
+				if _, e = a.Cleanup(ctx, Owner{f.owner.StoreID, 2}, *lease); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if mode == "retired" {
+				if len(st.Records) != 1 {
+					t.Fatal("retired history lost")
+				}
+				r := st.Records[f.lease.Key.RequestID]
+				if r.Status != "retired" {
+					t.Fatal("retirement not persisted")
+				}
+				if _, e = a.Cleanup(ctx, Owner{f.owner.StoreID, 2}, r.Lease); e != nil || backend.cleanups.Load() != 0 {
+					t.Fatal("settled cleanup effect repeated after crash")
+				}
+				replay := r.Lease
+				replay.Key.Epoch = 2
+				replay.Key.RequestID = "reused-job"
+				replay.Key.LeaseID = "reused-job"
+				if _, e = a.Configure(ctx, replay, &observedReader{}); e != ErrReplay {
+					t.Fatal("retired job history not enforced after crash")
+				}
+			}
+		})
+	}
+}
+func TestIndependentAgentSupervisorTLSIntegration(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	backend := &agentBackend{}
+	policy := RuntimePolicy{f.owner.StoreID, f.cfg.Namespace, f.cfg.Image, f.cfg.Labels}
+	a, e := ProvisionAgent(ctx, filepath.Join(t.TempDir(), "agent.db"), agentStoreID, policy, backend, func() time.Time { return f.now }, 5*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	remote, _, _, _, _ := transportFixture(t, a)
+	issuer := issuerFunc(func(context.Context, Receipt) (Secret, error) {
+		return Secret{[]byte(tokenCanary), f.now.Add(time.Hour)}, nil
+	})
+	gate, sup, owner, e := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, remote, func() time.Time { return f.now }, 5*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	adapter, e := NewCommandAdapter(sup, f.cfg.Namespace)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q := transportLease().Manifest.Request
+	if f.send(gate, f.body, "workflow_job", "integrated", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if e := adapter.Launch(r.Context(), owner, q, "integrated", "integrated"); e != nil {
+			t.Fatal(e)
+		}
+		w.WriteHeader(202)
+	})) != 202 {
+		t.Fatal("integrated admission failed")
+	}
+	if e = sup.Drain(ctx, owner); e != nil {
+		t.Fatal(e)
+	}
+	if backend.configures.Load() != 1 || backend.starts.Load() != 1 || backend.cleanups.Load() != 1 {
+		t.Fatal("integrated effects not exact")
+	}
+	if e = a.change(ctx, func(st *agentState) error {
+		if st.Active != "" || st.Records["integrated"].Status != "retired" {
+			t.Fatal("agent retirement missing")
+		}
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if l, e := f.store.Current(ctx); e != nil || l != nil {
+		t.Fatal("broker lease not retired")
+	}
+}
+
+func TestIndependentAgentBackendPanicKeepsIntentAndRedacts(t *testing.T) {
+	f := newAgentFixture(t)
+	f.fence()
+	f.backend.configure = func(context.Context, Lease, io.Reader) (BootstrapProof, error) { panic(tokenCanary) }
+	remote, _, _, _, _ := transportFixture(t, f.agent)
+	body, _ := json.Marshal(agentRequest{Version: 2, Method: "configure", Lease: &f.lease, Token: []byte(tokenCanary)})
+	response, err := remote.client.Post(remote.endpoint, "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatal("panic escaped HTTP containment", err)
+	}
+	defer response.Body.Close()
+	out, _ := io.ReadAll(response.Body)
+	if response.StatusCode != 503 || strings.TrimSpace(string(out)) != "quarantined" || bytes.Contains(out, []byte(tokenCanary)) {
+		t.Fatal("panic did not become fixed redacted denial")
+	}
+	st := f.snapshot()
+	if st.Active == "" || st.Records[st.Active].Status != "configuring" {
+		t.Fatal("panic lost prior durable intent")
+	}
+	if err := f.agent.Start(context.Background(), f.lease.Key); err != ErrReplay {
+		t.Fatal("panic permitted later start")
+	}
+}
+
+func TestIndependentAgentConflictingBindingAndSecondSlotRejected(t *testing.T) {
+	f := newAgentFixture(t)
+	f.fence()
+	f.configure()
+	ctx := context.Background()
+	conflict := f.lease
+	m := *conflict.Manifest
+	conflict.Manifest = &m
+	m.Request.RunnerName = "fixture-4-deadbeef"
+	m.Request.ContainerName = m.Request.RunnerName
+	if _, err := f.agent.Configure(ctx, conflict, &observedReader{}); err != ErrReplay {
+		t.Fatal("same key accepted conflicting manifest")
+	}
+	other := f.lease
+	n := *other.Manifest
+	other.Manifest = &n
+	other.Key.RequestID = "second-request"
+	other.Key.LeaseID = "second-lease"
+	other.Receipt.JobID = 5
+	n.Request.RunnerName = "fixture-5-1234abcd"
+	n.Request.ContainerName = n.Request.RunnerName
+	if _, err := f.agent.Configure(ctx, other, &observedReader{}); err != ErrBusy {
+		t.Fatal("second active key accepted")
+	}
+	other.Key.LeaseID = f.lease.Key.LeaseID
+	if _, err := f.agent.Configure(ctx, other, &observedReader{}); err != ErrReplay {
+		t.Fatal("lease identity reused")
+	}
+	if f.backend.configures.Load() != 1 {
+		t.Fatal("rejected configure invoked backend")
+	}
+}

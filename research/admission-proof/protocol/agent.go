@@ -1,0 +1,460 @@
+package protocol
+
+import (
+	"context"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+type RuntimePolicy struct {
+	BrokerStoreID, Namespace, Image string
+	Labels                          []string
+}
+type agentPins struct{ BrokerStoreID, Namespace, Image, LabelsDigest string }
+
+func (p agentPins) valid() bool {
+	if !identifier.MatchString(p.BrokerStoreID) || !image.MatchString(p.Image) || !digest.MatchString(p.LabelsDigest) || len(p.Namespace) > 128 || p.Namespace != strings.ToLower(p.Namespace) || !strings.HasSuffix(p.Namespace, "-") {
+		return false
+	}
+	_, err := LabelDigest([]string{p.Namespace})
+	return err == nil
+}
+func (p agentPins) allows(l Lease) bool {
+	return validKey(l.Key) && validPhase(l.Phase) && l.Key.StoreID == p.BrokerStoreID && validReceipt(l.Receipt) && l.Manifest != nil && validLaunchManifest(l.Receipt, *l.Manifest) && l.Manifest.Namespace == p.Namespace && l.Receipt.Image == p.Image && l.Receipt.LabelsDigest == p.LabelsDigest
+}
+
+type agentRecord struct {
+	Lease     Lease
+	Status    string
+	Bootstrap BootstrapProof
+	Exit      ExitProof
+}
+type agentState struct {
+	Pins               agentPins
+	Epoch              uint64
+	Ready, NoUntracked bool
+	Active             string
+	Records            map[string]agentRecord
+}
+
+func validBootstrap(p BootstrapProof, k Key) bool {
+	return p.Key == k && p.RunnerID > 0 && p.ProcessExited && p.InputClosed && p.TokenRemoved && p.ListenerNotStarted
+}
+func validExit(p ExitProof, o Owner, k Key) bool {
+	return p.Owner == o && p.LeaseID == k.LeaseID && p.RequestID == k.RequestID && p.StartsSettled && p.RuntimeExited && p.BootstrapExited && p.RegistrationAbsent && p.NoFutureRegistration
+}
+func sameBinding(a, b Lease) bool {
+	return a.Key == b.Key && a.Receipt == b.Receipt && a.Manifest != nil && b.Manifest != nil && *a.Manifest == *b.Manifest && a.TokenExpiresUnix == b.TokenExpiresUnix
+}
+
+func validAgentState(st *state) bool {
+	a := st.Agent
+	if a == nil {
+		return true
+	}
+	if st.Epoch != 0 || st.AckEpoch != 0 || st.NoUntrackedWork || st.Gateway != nil || st.Held != nil || len(st.Receipts) != 0 || !a.Pins.valid() || a.Records == nil || a.Epoch > math.MaxInt64 || a.Ready && a.Epoch == 0 || a.NoUntracked && !a.Ready {
+		return false
+	}
+	leases, jobs := map[string]bool{}, map[int64]bool{}
+	active := ""
+	for id, r := range a.Records {
+		k := r.Lease.Key
+		if id != k.RequestID || !a.Pins.allows(r.Lease) || k.Epoch > a.Epoch || !validPhase(r.Lease.Phase) || leases[k.LeaseID] || jobs[r.Lease.Receipt.JobID] {
+			return false
+		}
+		leases[k.LeaseID] = true
+		jobs[r.Lease.Receipt.JobID] = true
+		switch r.Status {
+		case "unseen", "configuring", "configured", "starting", "running", "cleaning", "unknown", "retired":
+		default:
+			return false
+		}
+		if r.Bootstrap != (BootstrapProof{}) && !validBootstrap(r.Bootstrap, k) {
+			return false
+		}
+		if (r.Status == "configured" || r.Status == "starting" || r.Status == "running") && !validBootstrap(r.Bootstrap, k) {
+			return false
+		}
+		if r.Status == "retired" {
+			if !validExit(r.Exit, r.Exit.Owner, k) || r.Exit.Owner.StoreID != a.Pins.BrokerStoreID || r.Exit.Owner.Epoch < k.Epoch || r.Exit.Owner.Epoch > a.Epoch {
+				return false
+			}
+		} else {
+			if active != "" {
+				return false
+			}
+			active = id
+		}
+	}
+	return active == a.Active
+}
+
+// DurableAgent owns a separate pinned journal and a lifetime OS lock. Backend
+// certificates remain necessary: this controller cannot settle external calls
+// that survived process death, or infer GitHub settlement from local state.
+type DurableAgent struct {
+	store   *Store
+	lock    *os.File
+	gate    chan struct{}
+	closed  bool
+	backend Agent
+	pins    agentPins
+	now     func() time.Time
+	timeout time.Duration
+}
+
+var _ Agent = (*DurableAgent)(nil)
+
+func canonicalAgentPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", ErrStore
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", ErrStore
+	}
+	return filepath.Join(parent, filepath.Base(abs)), nil
+}
+func agentLock(path string) (*os.File, error) {
+	lockPath := path + ".lock"
+	if info, err := os.Lstat(lockPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, ErrStore
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, ErrStore
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, ErrStore
+	}
+	if lockAgentFile(f) != nil {
+		_ = f.Close()
+		return nil, ErrBusy
+	}
+	return f, nil
+}
+func ProvisionAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, now func() time.Time, timeout time.Duration) (*DurableAgent, error) {
+	return openAgent(ctx, path, id, p, b, now, timeout, true)
+}
+func OpenAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, now func() time.Time, timeout time.Duration) (*DurableAgent, error) {
+	return openAgent(ctx, path, id, p, b, now, timeout, false)
+}
+func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, now func() time.Time, timeout time.Duration, provision bool) (*DurableAgent, error) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		return nil, ErrStore
+	}
+	labels, err := LabelDigest(p.Labels)
+	pins := agentPins{p.BrokerStoreID, p.Namespace, p.Image, labels}
+	if err != nil || !pins.valid() || b == nil || now == nil || timeout <= 0 || !identifier.MatchString(id) || id == p.BrokerStoreID {
+		return nil, ErrStore
+	}
+	path, err = canonicalAgentPath(path)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := agentLock(path)
+	if err != nil {
+		return nil, err
+	}
+	var s *Store
+	if provision {
+		s, err = Provision(ctx, path, id)
+	} else {
+		s, err = Open(ctx, path, id)
+	}
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	err = s.change(ctx, nil, func(st *state) error {
+		if provision {
+			st.Agent = &agentState{Pins: pins, Records: map[string]agentRecord{}}
+		}
+		a := st.Agent
+		if a == nil || a.Pins != pins {
+			return ErrStore
+		}
+		a.Ready = false
+		a.NoUntracked = false
+		for key, r := range a.Records {
+			if r.Status != "retired" {
+				r.Status = "unknown"
+				a.Records[key] = r
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		_ = s.Close()
+		_ = lock.Close()
+		return nil, err
+	}
+	return &DurableAgent{s, lock, make(chan struct{}, 1), false, b, pins, now, timeout}, nil
+}
+func (a *DurableAgent) enter(ctx context.Context) error {
+	select {
+	case a.gate <- struct{}{}:
+		if a.closed {
+			<-a.gate
+			return ErrStore
+		}
+		return nil
+	case <-ctx.Done():
+		return ErrQuarantined
+	}
+}
+func (a *DurableAgent) leave() { <-a.gate }
+func (a *DurableAgent) Close() error {
+	a.gate <- struct{}{}
+	defer a.leave()
+	if a.closed {
+		return nil
+	}
+	a.closed = true
+	err := a.store.Close()
+	lockErr := a.lock.Close()
+	if err != nil {
+		return err
+	}
+	return lockErr
+}
+func (a *DurableAgent) change(ctx context.Context, fn func(*agentState) error) error {
+	return a.store.change(ctx, nil, func(st *state) error {
+		if st.Agent == nil || st.Agent.Pins != a.pins {
+			return ErrStore
+		}
+		return fn(st.Agent)
+	})
+}
+func (a *DurableAgent) result(fn func(*agentState) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), a.timeout)
+	defer cancel()
+	return a.change(ctx, fn)
+}
+func (a *DurableAgent) unknown(id string) {
+	_ = a.result(func(st *agentState) error {
+		r, ok := st.Records[id]
+		if !ok {
+			return ErrQuarantined
+		}
+		r.Status = "unknown"
+		st.Records[id] = r
+		return nil
+	})
+}
+func (a *DurableAgent) current(st *agentState, o Owner) bool {
+	return o.StoreID == a.pins.BrokerStoreID && o.Epoch == st.Epoch && st.Ready
+}
+
+func (a *DurableAgent) Fence(ctx context.Context, o Owner, l *Lease) (FenceProof, error) {
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	if a.enter(ctx) != nil {
+		return FenceProof{}, ErrQuarantined
+	}
+	defer a.leave()
+	localKnown := true
+	err := a.change(ctx, func(st *agentState) error {
+		if !validOwner(o) || o.StoreID != a.pins.BrokerStoreID || o.Epoch < st.Epoch || o.Epoch > math.MaxInt64 {
+			return ErrFenced
+		}
+		st.Epoch = o.Epoch
+		st.Ready = false
+		st.NoUntracked = false
+		return nil
+	})
+	if err != nil {
+		return FenceProof{}, err
+	}
+	err = a.change(ctx, func(st *agentState) error {
+		if l != nil {
+			if !a.pins.allows(*l) || l.Key.Epoch > o.Epoch {
+				return ErrQuarantined
+			}
+			if r, ok := st.Records[l.Key.RequestID]; ok {
+				if !sameBinding(r.Lease, *l) {
+					return ErrQuarantined
+				}
+			} else {
+				if st.Active != "" || l.RunnerID != 0 {
+					return ErrQuarantined
+				}
+				for _, r := range st.Records {
+					if r.Lease.Key.LeaseID == l.Key.LeaseID || r.Lease.Receipt.JobID == l.Receipt.JobID {
+						return ErrReplay
+					}
+				}
+				st.Records[l.Key.RequestID] = agentRecord{Lease: *l, Status: "unseen"}
+				st.Active = l.Key.RequestID
+			}
+		}
+		if st.Active != "" && (l == nil || l.Key.RequestID != st.Active) {
+			localKnown = false
+		}
+		return nil
+	})
+	if err != nil {
+		return FenceProof{}, err
+	}
+	proof, err := a.backend.Fence(ctx, o, l)
+	if err != nil || ctx.Err() != nil || proof.Owner != o || !proof.OldRequestsFenced {
+		return FenceProof{}, ErrQuarantined
+	}
+	proof.NoUntrackedWork = proof.NoUntrackedWork && localKnown
+	if err = a.result(func(st *agentState) error { st.Ready = true; st.NoUntracked = proof.NoUntrackedWork; return nil }); err != nil {
+		return FenceProof{}, err
+	}
+	return proof, nil
+}
+
+func (a *DurableAgent) Configure(ctx context.Context, l Lease, input io.Reader) (BootstrapProof, error) {
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	if a.enter(ctx) != nil {
+		return BootstrapProof{}, ErrQuarantined
+	}
+	defer a.leave()
+	if !validConfigureLease(l) || !a.pins.allows(l) || l.TokenExpiresUnix <= a.now().Unix() || l.TokenExpiresUnix > a.now().Add(time.Hour).Unix() {
+		return BootstrapProof{}, ErrQuarantined
+	}
+	err := a.change(ctx, func(st *agentState) error {
+		if !a.current(st, Owner{l.Key.StoreID, l.Key.Epoch}) {
+			return ErrFenced
+		}
+		if !st.NoUntracked {
+			return ErrQuarantined
+		}
+		for _, r := range st.Records {
+			if r.Lease.Key.RequestID == l.Key.RequestID || r.Lease.Key.LeaseID == l.Key.LeaseID || r.Lease.Receipt.JobID == l.Receipt.JobID {
+				return ErrReplay
+			}
+		}
+		if st.Active != "" {
+			return ErrBusy
+		}
+		st.Records[l.Key.RequestID] = agentRecord{Lease: l, Status: "configuring"}
+		st.Active = l.Key.RequestID
+		return nil
+	})
+	if err != nil {
+		return BootstrapProof{}, err
+	}
+	proof, err := a.backend.Configure(ctx, l, input)
+	if err != nil || ctx.Err() != nil || !validBootstrap(proof, l.Key) {
+		a.unknown(l.Key.RequestID)
+		return BootstrapProof{}, ErrQuarantined
+	}
+	err = a.result(func(st *agentState) error {
+		r := st.Records[l.Key.RequestID]
+		r.Status = "configured"
+		r.Bootstrap = proof
+		st.Records[l.Key.RequestID] = r
+		return nil
+	})
+	if err != nil {
+		return BootstrapProof{}, err
+	}
+	return proof, nil
+}
+func (a *DurableAgent) Start(ctx context.Context, k Key) error {
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	if a.enter(ctx) != nil {
+		return ErrQuarantined
+	}
+	defer a.leave()
+	err := a.change(ctx, func(st *agentState) error {
+		if !a.current(st, Owner{k.StoreID, k.Epoch}) {
+			return ErrFenced
+		}
+		r, ok := st.Records[k.RequestID]
+		if !ok || r.Lease.Key != k || r.Status != "configured" || st.Active != k.RequestID || !st.NoUntracked {
+			return ErrReplay
+		}
+		r.Status = "starting"
+		st.Records[k.RequestID] = r
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err = a.backend.Start(ctx, k); err != nil || ctx.Err() != nil {
+		a.unknown(k.RequestID)
+		return ErrQuarantined
+	}
+	return a.result(func(st *agentState) error {
+		r := st.Records[k.RequestID]
+		r.Status = "running"
+		st.Records[k.RequestID] = r
+		return nil
+	})
+}
+func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof, error) {
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	if a.enter(ctx) != nil {
+		return ExitProof{}, ErrQuarantined
+	}
+	defer a.leave()
+	if !a.pins.allows(l) {
+		return ExitProof{}, ErrQuarantined
+	}
+	var old agentRecord
+	err := a.change(ctx, func(st *agentState) error {
+		if !a.current(st, o) {
+			return ErrFenced
+		}
+		r, ok := st.Records[l.Key.RequestID]
+		if !ok || !sameBinding(r.Lease, l) {
+			return ErrQuarantined
+		}
+		old = r
+		if r.Status == "retired" {
+			return nil
+		}
+		if st.Active != l.Key.RequestID {
+			return ErrQuarantined
+		}
+		if l.RunnerID > 0 && l.RunnerID != r.Bootstrap.RunnerID {
+			return ErrQuarantined
+		}
+		r.Status = "cleaning"
+		st.Records[l.Key.RequestID] = r
+		return nil
+	})
+	if err != nil {
+		return ExitProof{}, err
+	}
+	if old.Status == "retired" {
+		p := old.Exit
+		p.Owner = o
+		return p, nil
+	}
+	if old.Bootstrap.RunnerID > 0 {
+		l.RunnerID = old.Bootstrap.RunnerID
+	}
+	proof, err := a.backend.Cleanup(ctx, o, l)
+	if err != nil || ctx.Err() != nil || !validExit(proof, o, l.Key) {
+		a.unknown(l.Key.RequestID)
+		return ExitProof{}, ErrQuarantined
+	}
+	err = a.result(func(st *agentState) error {
+		r := st.Records[l.Key.RequestID]
+		r.Status = "retired"
+		r.Exit = proof
+		st.Records[l.Key.RequestID] = r
+		st.Active = ""
+		return nil
+	})
+	if err != nil {
+		return ExitProof{}, err
+	}
+	return proof, nil
+}

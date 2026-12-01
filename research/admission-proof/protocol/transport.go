@@ -150,7 +150,15 @@ func authorizedPeer(c TransportConfig, r *http.Request) bool {
 	return r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].VerifyHostname(c.PeerName) == nil
 }
 func boundedServer(c TransportConfig, tc *tls.Config, h http.Handler) *http.Server {
-	return &http.Server{Handler: h, TLSConfig: tc, ReadHeaderTimeout: c.Timeout, ReadTimeout: c.Timeout, WriteTimeout: c.Timeout, IdleTimeout: c.Timeout, MaxHeaderBytes: 4096}
+	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recover() != nil {
+				http.Error(w, "quarantined", http.StatusServiceUnavailable)
+			}
+		}()
+		h.ServeHTTP(w, r)
+	})
+	return &http.Server{Handler: guarded, TLSConfig: tc, ReadHeaderTimeout: c.Timeout, ReadTimeout: c.Timeout, WriteTimeout: c.Timeout, IdleTimeout: c.Timeout, MaxHeaderBytes: 4096}
 }
 func serverTLS(c TransportConfig) *tls.Config {
 	roots := c.Roots.Clone()
