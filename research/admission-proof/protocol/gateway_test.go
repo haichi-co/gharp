@@ -520,3 +520,21 @@ func TestDurableGatewayRecoveredAssemblyUsesSuccessorEpoch(t *testing.T) {
 		t.Fatal("restored policy not usable by successor")
 	}
 }
+
+func TestDurableGatewayRecoveryFailureExposesNoAdmission(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	agent, backend, _, _, _ := transportFixture(t)
+	backend.err = ErrQuarantined
+	issuer := issuerFunc(func(context.Context, Receipt) (Secret, error) {
+		t.Fatal("recovery minted token")
+		return Secret{}, ErrQuarantined
+	})
+	gate, sup, _, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
+	if err == nil || gate != nil || sup != nil {
+		t.Fatal("failed recovery exposed admission")
+	}
+	if f.send(f.gateway, f.body, "workflow_job", "old-after-failure", noForward(t)) != 503 {
+		t.Fatal("old admission survived takeover failure")
+	}
+}
