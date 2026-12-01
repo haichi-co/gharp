@@ -194,7 +194,7 @@ func (g *DurableGateway) policyAllows(st *state, id proof.Identity) bool {
 	}
 	return slices.Contains(p.Policy.Entries, id)
 }
-func (g *DurableGateway) observe(ctx context.Context, id proof.Identity, job int64) error {
+func (g *DurableGateway) observe(ctx context.Context, id proof.Identity, job int64, owned int64) error {
 	snap, err := g.authority.Observe(ctx, id.FullName, job)
 	if err != nil {
 		return ErrStore
@@ -208,7 +208,14 @@ func (g *DurableGateway) observe(ctx context.Context, id proof.Identity, job int
 	}
 	if job > 0 {
 		labels, e := LabelDigest(snap.Labels)
-		if e != nil || labels != g.labels || snap.JobID != job || snap.JobStatus != "queued" {
+		if e != nil || labels != g.labels || snap.JobID != job {
+			return ErrQuarantined
+		}
+		allowed := snap.JobStatus == "queued" && snap.JobRunnerID == 0
+		if owned > 0 && snap.JobRunnerID == owned && (snap.JobStatus == "queued" || snap.JobStatus == "in_progress") {
+			allowed = true
+		}
+		if !allowed {
 			return ErrQuarantined
 		}
 	}
@@ -218,10 +225,23 @@ func (g *DurableGateway) observe(ctx context.Context, id proof.Identity, job int
 // Check implements Supervisor Authority. Check both before and after the API
 // observation so concurrent policy/lifecycle changes cannot reuse its old read.
 func (g *DurableGateway) Check(ctx context.Context, r Receipt) error {
+	ownedRunner := int64(0)
 	check := func(st *state) error {
+		ownedRunner = 0
 		v, ok := st.Receipts[r.JobID]
 		if !ok || v.Receipt != r || v.State == "revoked" || v.State == "terminal" || r.AppID != g.cfg.AppID || r.LabelsDigest != g.labels || r.Image != g.cfg.Image || !g.policyAllows(st, r.Identity) || r.PolicyRevision > st.Gateway.Revision {
 			return ErrQuarantined
+		}
+		if v.State == "spent" && (st.Held == nil || st.Held.Receipt != r) {
+			return ErrQuarantined
+		}
+		if st.Held != nil && st.Held.Receipt.JobID == r.JobID {
+			if st.Held.Phase == Quarantined {
+				return ErrQuarantined
+			}
+			if st.Held.Phase == StartRequested || st.Held.Phase == Running {
+				ownedRunner = st.Held.RunnerID
+			}
 		}
 		for _, d := range st.Gateway.Deliveries {
 			if d.JobID == r.JobID && d.Digest == r.AdmissionDigest {
@@ -233,7 +253,7 @@ func (g *DurableGateway) Check(ctx context.Context, r Receipt) error {
 	if err := g.store.change(ctx, &g.owner, check); err != nil {
 		return err
 	}
-	if err := g.observe(ctx, r.Identity, r.JobID); err != nil {
+	if err := g.observe(ctx, r.Identity, r.JobID, ownedRunner); err != nil {
 		return err
 	}
 	return g.store.change(ctx, &g.owner, check)
@@ -306,7 +326,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 		if err != nil || labels != g.labels || !e.Repository.Private || e.Repository.Visibility != "private" || e.Repository.Owner.Type != "Organization" {
 			return false, status
 		}
-		if err = g.observe(ctx, e.identity(), e.Job.ID); err != nil {
+		if err = g.observe(ctx, e.identity(), e.Job.ID, 0); err != nil {
 			if errors.Is(err, ErrStore) {
 				status = 503
 			}

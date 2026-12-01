@@ -31,12 +31,13 @@ type Snapshot struct {
 	AccountID                                   int64
 	OwnerType, Visibility, Selection, JobStatus string
 	Private, Selected, Suspended                bool
-	JobID                                       int64
+	JobID, JobRunnerID                          int64
 	Labels                                      []string
 	ObservedAt                                  time.Time
 }
 
-// Observe must independently resolve current repository, installation and job state.
+// Observe must independently resolve current repository, installation and job state,
+// including JobRunnerID from the fresh API response, not the requested lease.
 // In this research unit only fixture implementations exist.
 type Authority interface {
 	Observe(context.Context, string, int64) (Snapshot, error)

@@ -88,6 +88,16 @@ New overlays execute the actual pinned `ExecDocker` against a copied test execut
 
 This shim does not intercept upstream GitHub-side ghost deletion, optional maintenance commands or direct workdir cleanup. Those paths require separate configuration/authority review before deployment. Real runtime/bootstrap/registration effects remain a backend requirement; no OCI access, real credentials, service installation, actual registration or production change occurs here.
 
+## Stage-aware job binding (#31)
+
+The durable gateway previously required queued status even in the supervisor's post-start authority check, causing a correctly assigned in-progress job to be quarantined. `Snapshot.JobRunnerID` now represents the independently observed [workflow-job `runner_id`](https://docs.github.com/en/rest/actions/workflow-jobs#get-a-job-for-a-workflow-run). A real observer must populate it from a fresh API read, never from webhook hints or the requested lease. An unassigned queued job uses zero; an in-progress job with missing identity remains unknown and denied. The actual API observer remains an implementation requirement.
+
+Before start delegation, admission and authority checks still require queued and unbound. Only once the held lease is StartRequested or Running with its verified bootstrap runner ID may a queued/in-progress job be accepted on that exact runner; a still-unbound queued job also remains eligible during connection startup. Foreign assignment, terminal/other statuses and missing in-progress identity are denied. All identity/private/selected/label/freshness/policy checks remain mandatory before and after the observation. Quarantined work and spent receipts missing their held lease cannot regain launch authority.
+
+The regression was reproduced before the fix. Tests cover the owned transition during start delegation and after acknowledgement, pre-start assignment denial, foreign/missing identities, completed/cancelled status, stale authority and concurrent policy/quarantine changes. Denial retains the lease and does not repeat mint/start. This is a stage/ownership validation fix, not atomic GitHub job reservation or a zero unauthorized-binding guarantee; observation, cleanup and settlement limits remain unchanged. The original memory model remains a separate historical diagnostic, not the durable service assembly.
+
+A queued/unbound target alone does not establish which eligible job the listener actually receives. Actual-job correlation, alternate queued jobs and completion/drain mapping still need separate proof before deployment; this fix does not relax the existing per-job replay contract to assume those outcomes.
+
 ## Roles and authority
 
 | Role | Authority | Forbidden shortcut |
