@@ -269,3 +269,48 @@ func TestTransportInvalidConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestTransportSupervisorDurableLifecycle(t *testing.T) {
+	a, _, _, _, _ := transportFixture(t)
+	s, _, _ := provision(t)
+	now := time.Now()
+	sup, err := NewSupervisor(s, authorityFunc(func(context.Context, Receipt) error { return nil }), issuerFunc(func(context.Context, Receipt) (Secret, error) {
+		return Secret{[]byte(tokenCanary), now.Add(time.Hour)}, nil
+	}), a, func() time.Time { return now }, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := sup.Recover(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = sup.Launch(context.Background(), owner, 1, "tls-lease", "tls-request"); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := s.Current(context.Background())
+	if err != nil || lease == nil || lease.Phase != Running {
+		t.Fatal("durable running state absent")
+	}
+	if err = sup.Drain(context.Background(), owner); err != nil {
+		t.Fatal(err)
+	}
+	lease, err = s.Current(context.Background())
+	if err != nil || lease != nil {
+		t.Fatal("retirement not persisted")
+	}
+	if err = sup.Launch(context.Background(), owner, 1, "tls-replay", "tls-replay"); err != ErrReplay {
+		t.Fatalf("replay allowed: %v", err)
+	}
+}
+
+func TestTransportConfigureBounds(t *testing.T) {
+	a, b, _, _, _ := transportFixture(t)
+	for _, token := range []string{"", strings.Repeat("x", 4097)} {
+		if _, err := a.Configure(context.Background(), transportKey(), strings.NewReader(token)); err != ErrQuarantined {
+			t.Fatal("invalid token accepted")
+		}
+	}
+	if b.count() != 0 {
+		t.Fatal("bad token reached backend")
+	}
+}
