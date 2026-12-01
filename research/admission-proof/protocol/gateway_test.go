@@ -314,7 +314,8 @@ func TestDurableGatewayConcurrentDuplicate(t *testing.T) {
 		done <- f.send(f.gateway, f.body, "workflow_job", "concurrent", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { close(entered); <-release; w.WriteHeader(200) }))
 	}()
 	<-entered
-	if f.send(f.gateway, f.body, "workflow_job", "concurrent", noForward(t)) != 503 {
+	_, other := f.reopen()
+	if f.send(other, f.body, "workflow_job", "concurrent", noForward(t)) != 503 {
 		t.Fatal("concurrent duplicate not held")
 	}
 	close(release)

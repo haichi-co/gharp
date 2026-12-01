@@ -110,6 +110,18 @@ func validate(st *state) bool {
 	if st.Receipts == nil || st.Epoch > math.MaxInt64 || st.AckEpoch > st.Epoch {
 		return false
 	}
+	if st.Gateway != nil {
+		for _, d := range st.Gateway.Deliveries {
+			if d.Epoch > st.Epoch {
+				return false
+			}
+			if d.JobID > 0 {
+				if _, ok := st.Receipts[d.JobID]; !ok {
+					return false
+				}
+			}
+		}
+	}
 	leases, requests := map[string]bool{}, map[string]bool{}
 	for id, r := range st.Receipts {
 		if id != r.Receipt.JobID || !validReceipt(r.Receipt) || (r.State != "admitted" && r.State != "spent" && r.State != "terminal" && r.State != "revoked") {
