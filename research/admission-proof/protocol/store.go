@@ -73,6 +73,7 @@ type state struct {
 	NoUntrackedWork bool
 	Receipts        map[int64]record
 	Held            *Lease
+	Gateway         *gatewayState `json:",omitempty"`
 }
 type FenceProof struct {
 	Owner                              Owner
@@ -103,8 +104,23 @@ func validPhase(p Phase) bool {
 }
 
 func validate(st *state) bool {
+	if !validGatewayState(st.Gateway) {
+		return false
+	}
 	if st.Receipts == nil || st.Epoch > math.MaxInt64 || st.AckEpoch > st.Epoch {
 		return false
+	}
+	if st.Gateway != nil {
+		for _, d := range st.Gateway.Deliveries {
+			if d.Epoch > st.Epoch {
+				return false
+			}
+			if d.JobID > 0 {
+				if _, ok := st.Receipts[d.JobID]; !ok {
+					return false
+				}
+			}
+		}
 	}
 	leases, requests := map[string]bool{}, map[string]bool{}
 	for id, r := range st.Receipts {

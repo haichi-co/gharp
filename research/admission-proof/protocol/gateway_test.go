@@ -1,0 +1,540 @@
+package protocol
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	proof "gharp.local/admissionproof"
+)
+
+type gatewayAuthority struct {
+	mu        sync.Mutex
+	snapshot  proof.Snapshot
+	err       error
+	onObserve func()
+}
+
+func (a *gatewayAuthority) Observe(context.Context, string, int64) (proof.Snapshot, error) {
+	a.mu.Lock()
+	s, e, fn := a.snapshot, a.err, a.onObserve
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return s, e
+}
+func (a *gatewayAuthority) fail() {
+	a.mu.Lock()
+	a.err = errors.New("offline authority")
+	a.mu.Unlock()
+}
+
+type gatewayFixture struct {
+	t         *testing.T
+	store     *Store
+	path      string
+	owner     Owner
+	gateway   *DurableGateway
+	cfg       proof.Config
+	authority *gatewayAuthority
+	now       time.Time
+	id        proof.Identity
+	body      []byte
+}
+
+func newGatewayFixture(t *testing.T) *gatewayFixture {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	s, err := Provision(ctx, path, storeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	o, err := s.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AckFence(ctx, o, FenceProof{o, true, true}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+	id := testReceipt(4).Identity
+	cfg := proof.Config{AppID: 55, Namespace: "fixture-", Image: testReceipt(4).Image, PilotLabel: "pilot", Labels: []string{"self-hosted", "linux", "pilot"}, WebhookSecret: []byte("synthetic-webhook-secret"), MaxSnapshotAge: time.Minute}
+	authority := &gatewayAuthority{snapshot: proof.Snapshot{Identity: id, AppID: 55, AccountID: id.OrgID, OwnerType: "Organization", Visibility: "private", Selection: "selected", JobStatus: "queued", Private: true, Selected: true, JobID: 4, Labels: cfg.Labels, ObservedAt: now}}
+	f := &gatewayFixture{t: t, store: s, path: path, owner: o, cfg: cfg, authority: authority, now: now, id: id}
+	f.gateway, err = NewDurableGateway(ctx, s, o, cfg, authority, func() time.Time { return f.now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.gateway.ReplacePolicy(ctx, proof.Policy{Version: 1, ExpiresAt: now.Add(time.Hour), Entries: []proof.Identity{id}}); err != nil {
+		t.Fatal(err)
+	}
+	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"fixture-org/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","pilot"]}}`)
+	return f
+}
+func (f *gatewayFixture) send(g *DurableGateway, body []byte, kind, delivery string, next http.Handler) int {
+	f.t.Helper()
+	r := httptest.NewRequest("POST", "/github/webhook", bytes.NewReader(body))
+	r.Header.Set("X-Hub-Signature-256", proof.Sign(f.cfg.WebhookSecret, body))
+	r.Header.Set("X-GitHub-Event", kind)
+	r.Header.Set("X-GitHub-Delivery", delivery)
+	w := httptest.NewRecorder()
+	g.Handler(next).ServeHTTP(w, r)
+	return w.Code
+}
+func (f *gatewayFixture) reopen() (*Store, *DurableGateway) {
+	f.t.Helper()
+	s, e := Open(context.Background(), f.path, storeID)
+	if e != nil {
+		f.t.Fatal(e)
+	}
+	f.t.Cleanup(func() { _ = s.Close() })
+	g, e := NewDurableGateway(context.Background(), s, f.owner, f.cfg, f.authority, func() time.Time { return f.now })
+	if e != nil {
+		f.t.Fatal(e)
+	}
+	return s, g
+}
+func noForward(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected downstream effect") })
+}
+
+func TestDurableGatewayCommitBeforeForwardAndReopen(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	calls := 0
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		body, _ := io.ReadAll(r.Body)
+		if !bytes.Equal(body, f.body) || r.Header.Get("X-Hub-Signature-256") != proof.Sign(f.cfg.WebhookSecret, f.body) {
+			t.Fatal("signed bytes changed")
+		}
+		s, _ := f.reopen()
+		receipt, e := s.Receipt(ctx, 4)
+		if e != nil || receipt.Identity != f.id {
+			t.Fatal("receipt absent before effect")
+		}
+		if e = s.change(ctx, nil, func(st *state) error {
+			if st.Gateway.Deliveries["delivery"].Status != "pending" {
+				t.Fatal("intent absent before effect")
+			}
+			return nil
+		}); e != nil {
+			t.Fatal(e)
+		}
+		w.WriteHeader(202)
+	})
+	if code := f.send(f.gateway, f.body, "workflow_job", "delivery", next); code != 202 {
+		t.Fatal(code)
+	}
+	_, g := f.reopen()
+	if code := f.send(g, f.body, "workflow_job", "delivery", noForward(t)); code != 200 || calls != 1 {
+		t.Fatal("duplicate forwarded")
+	}
+	changed := bytes.Replace(f.body, []byte(`"queued"`), []byte(`"completed"`), 1)
+	if code := f.send(g, changed, "workflow_job", "delivery", noForward(t)); code != 409 {
+		t.Fatal("delivery collision not denied")
+	}
+}
+func TestDurableGatewayObservedFailureRetryAndUnknownPending(t *testing.T) {
+	t.Run("observed-failure", func(t *testing.T) {
+		f := newGatewayFixture(t)
+		if f.send(f.gateway, f.body, "workflow_job", "retry", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(502) })) != 502 {
+			t.Fatal("failure hidden")
+		}
+		_, g := f.reopen()
+		if f.send(g, f.body, "workflow_job", "retry", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })) != 204 {
+			t.Fatal("observed failure could not retry")
+		}
+	})
+	t.Run("unknown-pending", func(t *testing.T) {
+		f := newGatewayFixture(t)
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected downstream interruption")
+				}
+			}()
+			f.send(f.gateway, f.body, "workflow_job", "pending", http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("synthetic interruption after committed intent") }))
+		}()
+		_, g := f.reopen()
+		if f.send(g, f.body, "workflow_job", "pending", noForward(t)) != 503 || f.send(g, f.body, "workflow_job", "other-delivery", noForward(t)) != 503 {
+			t.Fatal("uncertain delivery replayed")
+		}
+	})
+}
+func TestDurableGatewayLifecycleOutageRetainsLease(t *testing.T) {
+	for _, kind := range []string{"completed", "removed", "deleted", "suspend"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newGatewayFixture(t)
+			ctx := context.Background()
+			if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+				t.Fatal("queue failed")
+			}
+			l, e := f.store.Reserve(ctx, f.owner, 4, "lease", "request")
+			if e != nil {
+				t.Fatal(e)
+			}
+			f.authority.fail()
+			s, g := f.reopen()
+			body := bytes.Replace(f.body, []byte(`"queued"`), []byte(`"completed"`), 1)
+			event := "workflow_job"
+			if kind != "completed" {
+				event = "installation"
+				body = []byte(`{"action":"` + kind + `","installation":{"id":30}}`)
+				if kind == "removed" {
+					event = "installation_repositories"
+					body = []byte(`{"action":"removed","installation":{"id":30},"repositories_removed":[{"id":20}]}`)
+				}
+			}
+			if f.send(g, body, event, "cleanup", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+				t.Fatal("cleanup outage failed")
+			}
+			held, e := s.Current(ctx)
+			if e != nil || held == nil || held.Key != l.Key || held.Phase != Quarantined {
+				t.Fatal("cleanup released physical lease")
+			}
+			if _, e = s.Reserve(ctx, f.owner, 4, "replay", "replay"); e != ErrReplay {
+				t.Fatal("revoked replay allowed")
+			}
+		})
+	}
+}
+func TestDurableGatewayPolicyPoisonAndPinsSurviveReopen(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	stale := proof.Policy{Version: 1, ExpiresAt: f.now.Add(time.Hour), Entries: []proof.Identity{f.id}}
+	if f.gateway.ReplacePolicy(ctx, stale) != ErrQuarantined {
+		t.Fatal("stale reload accepted")
+	}
+	_, g := f.reopen()
+	if f.send(g, f.body, "workflow_job", "denied", noForward(t)) != 200 {
+		t.Fatal("poison not retained")
+	}
+	stale.Version = 2
+	if e := g.ReplacePolicy(ctx, stale); e != nil {
+		t.Fatal(e)
+	}
+	if f.send(g, f.body, "workflow_job", "allowed", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+		t.Fatal("higher revision failed")
+	}
+	cfg := f.cfg
+	cfg.Image = "other@sha256:" + strings.Repeat("d", 64)
+	if _, e := NewDurableGateway(ctx, f.store, f.owner, cfg, f.authority, func() time.Time { return f.now }); e != ErrStore {
+		t.Fatal("config pin changed")
+	}
+}
+func TestDurableGatewayRejectsSignedPolicyAndAuthorityNegatives(t *testing.T) {
+	for _, mode := range []string{"public", "wrong-labels", "unapproved", "stale", "authority-error", "selection", "identity", "duplicate-json"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGatewayFixture(t)
+			body := bytes.Clone(f.body)
+			switch mode {
+			case "public":
+				body = bytes.Replace(body, []byte(`"private":true`), []byte(`"private":false`), 1)
+			case "wrong-labels":
+				body = bytes.Replace(body, []byte(`"pilot"`), []byte(`"other"`), 1)
+			case "unapproved":
+				_ = f.gateway.ReplacePolicy(context.Background(), proof.Policy{Version: 2, ExpiresAt: f.now.Add(time.Hour)})
+			case "stale":
+				f.authority.snapshot.ObservedAt = f.now.Add(-time.Hour)
+			case "authority-error":
+				f.authority.fail()
+			case "selection":
+				f.authority.snapshot.Selected = false
+			case "identity":
+				f.authority.snapshot.RepoID++
+			case "duplicate-json":
+				body = append(bytes.TrimSuffix(body, []byte("}")), []byte(`,"action":"queued"}`)...)
+			}
+			code := f.send(f.gateway, body, "workflow_job", "denied", noForward(t))
+			if code != 200 && code != 400 && code != 503 {
+				t.Fatal(code)
+			}
+			if _, e := f.store.Receipt(context.Background(), 4); e != ErrReplay {
+				t.Fatal("negative created receipt")
+			}
+		})
+	}
+}
+func TestDurableGatewaySupervisorCommandIntegration(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	remote, _, _, _, _ := transportFixture(t)
+	mints := 0
+	sup, e := NewSupervisor(f.store, f.gateway, issuerFunc(func(context.Context, Receipt) (Secret, error) {
+		mints++
+		return Secret{[]byte(tokenCanary), f.now.Add(time.Hour)}, nil
+	}), remote, func() time.Time { return f.now }, 5*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	adapter, e := NewCommandAdapter(sup, f.cfg.Namespace)
+	if e != nil {
+		t.Fatal(e)
+	}
+	command := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: "pilot,linux,self-hosted", Image: f.cfg.Image}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if e := adapter.Launch(r.Context(), f.owner, command, "integrated", "integrated"); e != nil {
+			t.Fatal(e)
+		}
+		w.WriteHeader(202)
+	})
+	if code := f.send(f.gateway, f.body, "workflow_job", "integrated", next); code != 202 || mints != 1 {
+		t.Fatal("integrated launch failed")
+	}
+	if e = sup.Drain(ctx, f.owner); e != nil {
+		t.Fatal(e)
+	}
+	_, g := f.reopen()
+	if f.send(g, f.body, "workflow_job", "new-delivery", noForward(t)) != 200 {
+		t.Fatal("spent replay response")
+	}
+	if adapter.Launch(ctx, f.owner, command, "replay", "replay") == nil || mints != 1 {
+		t.Fatal("command replay minted")
+	}
+}
+func TestDurableGatewayConcurrentDuplicate(t *testing.T) {
+	f := newGatewayFixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		done <- f.send(f.gateway, f.body, "workflow_job", "concurrent", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { close(entered); <-release; w.WriteHeader(200) }))
+	}()
+	<-entered
+	_, other := f.reopen()
+	if f.send(other, f.body, "workflow_job", "concurrent", noForward(t)) != 503 {
+		t.Fatal("concurrent duplicate not held")
+	}
+	close(release)
+	if <-done != 200 {
+		t.Fatal("original forwarding failed")
+	}
+}
+func TestDurableGatewayInvalidSignatureAndHeaders(t *testing.T) {
+	f := newGatewayFixture(t)
+	for _, mode := range []string{"signature", "duplicate-signature", "route", "query", "encoding", "delivery"} {
+		t.Run(mode, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/github/webhook", bytes.NewReader(f.body))
+			r.Header.Set("X-Hub-Signature-256", proof.Sign(f.cfg.WebhookSecret, f.body))
+			r.Header.Set("X-GitHub-Event", "workflow_job")
+			r.Header.Set("X-GitHub-Delivery", "x")
+			switch mode {
+			case "signature":
+				r.Header.Set("X-Hub-Signature-256", "bad")
+			case "duplicate-signature":
+				r.Header.Add("X-Hub-Signature-256", "bad")
+			case "route":
+				r.URL.Path = "/other"
+			case "query":
+				r.URL.RawQuery = "x=1"
+			case "encoding":
+				r.Header.Set("Content-Encoding", "gzip")
+			case "delivery":
+				r.Header.Del("X-GitHub-Delivery")
+			}
+			w := httptest.NewRecorder()
+			f.gateway.Handler(noForward(t)).ServeHTTP(w, r)
+			if w.Code < 400 {
+				t.Fatal("invalid ingress accepted")
+			}
+		})
+	}
+}
+func TestDurableGatewaySchemaRejectsCorruptExtension(t *testing.T) {
+	f := newGatewayFixture(t)
+	raw, _ := json.Marshal(state{Receipts: map[int64]record{}, Gateway: &gatewayState{ConfigDigest: "invalid"}})
+	if _, e := f.store.db.Exec("UPDATE journal SET state=?", raw); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := Open(context.Background(), f.path, storeID); e != ErrStore {
+		t.Fatal("invalid gateway extension accepted")
+	}
+}
+
+func gatewayCrashProcess(t *testing.T, s *Store, o Owner) {
+	t.Helper()
+	// Construct the same pinned fixture configuration, but use the parent's store.
+	f := newGatewayFixture(t)
+	g, err := NewDurableGateway(context.Background(), s, o, f.cfg, f.authority, func() time.Time { return f.now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.send(g, f.body, "workflow_job", "killed", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		fmt.Println("ready")
+		for {
+			time.Sleep(time.Second)
+		}
+	}))
+}
+func TestDurableGatewayKilledForwardingKeepsPendingAndPolicy(t *testing.T) {
+	f := newGatewayFixture(t)
+	cmd, _, _ := helper(t, "gateway-pending", f.path)
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("child not killed")
+	}
+	s, g := f.reopen()
+	r, err := s.Receipt(context.Background(), 4)
+	if err != nil || r.PolicyRevision != 1 {
+		t.Fatal("admission/policy lost")
+	}
+	if f.send(g, f.body, "workflow_job", "killed", noForward(t)) != 503 {
+		t.Fatal("killed forwarding replayed")
+	}
+}
+
+func TestDurableGatewayTakeoverFencesOldCompletion(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	o, err := f.store.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both an old owner's admission and late forwarding acknowledgement are fenced.
+	if f.send(f.gateway, f.body, "workflow_job", "old", noForward(t)) != 503 {
+		t.Fatal("old admission not fenced")
+	}
+	if f.gateway.finish(ctx, "old", strings.Repeat("a", 64), true) != ErrFenced {
+		t.Fatal("old ack not fenced")
+	}
+	g, err := NewDurableGateway(ctx, f.store, o, f.cfg, f.authority, func() time.Time { return f.now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.send(g, f.body, "workflow_job", "new", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+		t.Fatal("successor lost policy")
+	}
+}
+
+func TestDurableGatewayPolicyChangeDuringObservation(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	f.authority.onObserve = func() {
+		if err := f.gateway.ReplacePolicy(ctx, proof.Policy{Version: 2, ExpiresAt: f.now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.send(f.gateway, f.body, "workflow_job", "removed-during-observe", noForward(t)) != 200 {
+		t.Fatal("unexpected response")
+	}
+	if _, err := f.store.Receipt(ctx, 4); err != ErrReplay {
+		t.Fatal("stale observation created receipt")
+	}
+}
+
+func TestDurableGatewayExpiryAndInvalidPolicyAreDurable(t *testing.T) {
+	for _, mode := range []string{"expired", "duplicate-entry", "stale-version"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGatewayFixture(t)
+			ctx := context.Background()
+			if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+				t.Fatal("positive control failed")
+			}
+			if mode == "expired" {
+				f.now = f.now.Add(time.Hour)
+			} else {
+				p := proof.Policy{Version: 2, ExpiresAt: f.now.Add(time.Hour), Entries: []proof.Identity{f.id, f.id}}
+				if mode == "stale-version" {
+					p.Version = 1
+					p.Entries = p.Entries[:1]
+				}
+				if f.gateway.ReplacePolicy(ctx, p) != ErrQuarantined {
+					t.Fatal("invalid policy accepted")
+				}
+			}
+			s, g := f.reopen()
+			r, err := s.Receipt(ctx, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.Check(ctx, r) == nil {
+				t.Fatal("expired/poisoned admission authorized")
+			}
+			if f.send(g, f.body, "workflow_job", "replay", noForward(t)) != 200 {
+				t.Fatal("denial response")
+			}
+		})
+	}
+}
+
+func TestDurableGatewayMixedRemovalCannotGrant(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }))
+	body := []byte(`{"action":"added","installation":{"id":30},"repositories_removed":[{"id":20}],"repositories_added":[{"id":99,"full_name":"fixture-org/unlisted"}]}`)
+	if f.send(f.gateway, body, "installation_repositories", "mixed", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+		t.Fatal("mixed cleanup lost")
+	}
+	r, err := f.store.Receipt(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.gateway.Check(ctx, r) == nil {
+		t.Fatal("mixed removal left admission valid")
+	}
+}
+
+func TestDurableGatewayRecoveredAssemblyUsesSuccessorEpoch(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	agent, _, _, _, _ := transportFixture(t)
+	mints := 0
+	issuer := issuerFunc(func(context.Context, Receipt) (Secret, error) {
+		mints++
+		return Secret{[]byte(tokenCanary), f.now.Add(time.Hour)}, nil
+	})
+	gate, sup, owner, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
+	if err != nil || owner.Epoch != f.owner.Epoch+1 {
+		t.Fatalf("recovery assembly: %v", err)
+	}
+	if f.send(f.gateway, f.body, "workflow_job", "stale-owner", noForward(t)) != 503 {
+		t.Fatal("old owner authorized")
+	}
+	command, err := NewCommandAdapter(sup, f.cfg.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: "pilot,linux,self-hosted", Image: f.cfg.Image}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := command.Launch(r.Context(), owner, q, "recovered-lease", "recovered-request"); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(202)
+	})
+	if f.send(gate, f.body, "workflow_job", "successor", next) != 202 || mints != 1 {
+		t.Fatal("restored policy not usable by successor")
+	}
+}
+
+func TestDurableGatewayRecoveryFailureExposesNoAdmission(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	agent, backend, _, _, _ := transportFixture(t)
+	backend.err = ErrQuarantined
+	issuer := issuerFunc(func(context.Context, Receipt) (Secret, error) {
+		t.Fatal("recovery minted token")
+		return Secret{}, ErrQuarantined
+	})
+	gate, sup, _, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
+	if err == nil || gate != nil || sup != nil {
+		t.Fatal("failed recovery exposed admission")
+	}
+	if f.send(f.gateway, f.body, "workflow_job", "old-after-failure", noForward(t)) != 503 {
+		t.Fatal("old admission survived takeover failure")
+	}
+}
