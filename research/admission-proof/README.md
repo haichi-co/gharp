@@ -1,5 +1,7 @@
 # Admission and dispatch feasibility proof
 
+The constrained reconciler CLI (#29) projects only known protected claims and settled history through a manager-authenticated broker endpoint. It implements the pinned upstream inspect/list/remove forms with no native Docker fallback; unknown state remains unavailable. The upstream runner now also tests the actual reconciler wrapper against real shim child processes.
+
 The independent agent controller (#27) adds a separate pinned SQLite journal, lifetime Linux/Windows ownership lock, durable manifest/effect tracking and retirement history. Its external runtime/bootstrap backend remains synthetic. See [the protocol contract](protocol/PROTOCOL.md) for restart, fencing and settlement limits.
 
 Later reference increments add mutually authenticated Agent transport (#17), durable command binding (#19), and a separate SQLite-backed verified gateway (#21). See [the protocol contract](protocol/PROTOCOL.md). Gateway policy, delivery intents, receipts and known lifecycle revocations survive reopen; tests connect signed admission through command binding and the supervisor to loopback TLS, plus the real pinned upstream webhook handler. These components remain reference code with synthetic GitHub/runtime backends; deployed services, independent durable agent fencing and registration settlement are still required.

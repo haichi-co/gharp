@@ -118,7 +118,7 @@ func (s *Supervisor) launch(ctx context.Context, owner Owner, jobID int64, lease
 	if s.Authority.Check(ctx, r) != nil {
 		return ErrQuarantined
 	}
-	l, err := s.Store.reserve(ctx, owner, jobID, leaseID, requestID, manifest)
+	l, err := s.Store.reserve(ctx, owner, jobID, leaseID, requestID, manifest, s.Now())
 	if err != nil {
 		return err
 	}
@@ -176,6 +176,12 @@ func (s *Supervisor) launch(ctx context.Context, owner Owner, jobID int64, lease
 // Drain is explicit completion/revocation/recovery, not a healthy-job poll. It
 // never retries token mint or bootstrap from an uncertain durable phase.
 func (s *Supervisor) Drain(ctx context.Context, owner Owner) error {
+	return s.drain(ctx, owner, nil)
+}
+func (s *Supervisor) DrainKey(ctx context.Context, owner Owner, key Key) error {
+	return s.drain(ctx, owner, &key)
+}
+func (s *Supervisor) drain(ctx context.Context, owner Owner, expected *Key) error {
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	l, err := s.Store.Current(ctx)
@@ -183,7 +189,13 @@ func (s *Supervisor) Drain(ctx context.Context, owner Owner) error {
 		return err
 	}
 	if l == nil {
+		if expected != nil {
+			return ErrPhase
+		}
 		return nil
+	}
+	if expected != nil && l.Key != *expected {
+		return ErrPhase
 	}
 	if err = s.Store.Quarantine(ctx, owner, l.Key); err != nil {
 		return err

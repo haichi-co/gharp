@@ -37,7 +37,9 @@ jobs:
         run: go -C research/admission-proof mod verify
       - name: Vet model
         run: go -C research/admission-proof vet ./...
-      - name: Build ARM64 command client
-        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "$RUNNER_TEMP/gharp-launch-linux-arm64" ./cmd/gharp-launch
+      - name: Build ARM64 command clients
+        run: |
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "$RUNNER_TEMP/gharp-launch-linux-arm64" ./cmd/gharp-launch
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "$RUNNER_TEMP/gharp-docker-linux-arm64" ./cmd/gharp-docker
       - name: Pinned upstream integration and race checks
         run: python3 research/admission-proof/upstream/run.py --race

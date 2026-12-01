@@ -1,0 +1,90 @@
+package reconciler
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"gharp.local/admissionproof/fixture"
+	"gharp.local/admissionproof/protocol"
+)
+
+// The copied test executable acts as the shim child only for this fixture.
+// Production source is unmodified; no native Docker process is invoked.
+func TestMain(m *testing.M) {
+	if os.Getenv("GHARP_PROOF_RECONCILER_SHIM") == "1" {
+		os.Exit(protocol.RunReconcilerCommand(context.Background(), os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+func TestProofConstrainedDockerCLI(t *testing.T) {
+	h := fixture.NewReconciler(t)
+	dir := t.TempDir()
+	name := "docker"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	raw, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, name), raw, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GHARP_PROOF_RECONCILER_SHIM", "1")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	for k, v := range h.Env {
+		t.Setenv(k, v)
+	}
+	ctx := context.Background()
+	docker := NewExecDocker()
+	exists, err := docker.Inspect(ctx, h.Name)
+	if err != nil || !exists {
+		t.Fatal("actual ExecDocker lost held claim", err)
+	}
+	claims, err := docker.ListByPrefix(ctx, h.Namespace)
+	if err != nil || len(claims) != 1 || claims[0].Name != h.Name || !claims[0].CreatedAt.Equal(h.Now) {
+		t.Fatal("actual ExecDocker could not parse claims", err)
+	}
+	if _, err = docker.Inspect(ctx, h.Namespace+"99-1234abcd"); err == nil {
+		t.Fatal("unknown claim became gone")
+	}
+	if _, err = docker.ListByPrefix(ctx, "fixture"); err == nil {
+		t.Fatal("broad prefix granted")
+	}
+	if err = docker.ForceRemove(ctx, h.Namespace+"99-1234abcd"); err == nil {
+		t.Fatal("unknown claim removed")
+	}
+	if err = exec.CommandContext(ctx, "docker", "run", "--privileged").Run(); err == nil {
+		t.Fatal("native fallback permitted")
+	}
+	h.Backend.AllowCleanup.Store(false)
+	if err = docker.ForceRemove(ctx, h.Name); err == nil {
+		t.Fatal("uncertain settlement reported success")
+	}
+	exists, err = docker.Inspect(ctx, h.Name)
+	if err != nil || !exists {
+		t.Fatal("uncertain claim became gone")
+	}
+	h.Backend.AllowCleanup.Store(true)
+	if err = docker.ForceRemove(ctx, h.Name); err != nil {
+		t.Fatal(err)
+	}
+	exists, err = docker.Inspect(ctx, h.Name)
+	if err != nil || exists {
+		t.Fatal("settled claim not gone", err)
+	}
+	claims, err = docker.ListByPrefix(ctx, h.Namespace)
+	if err != nil || len(claims) != 0 {
+		t.Fatal("settled claim still listed", err)
+	}
+	before := h.Backend.Cleanups.Load()
+	if err = docker.ForceRemove(ctx, h.Name); err != nil || h.Backend.Cleanups.Load() != before {
+		t.Fatal("terminal removal repeated effect")
+	}
+}

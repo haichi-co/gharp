@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	proof "gharp.local/admissionproof"
 	_ "modernc.org/sqlite"
@@ -60,6 +61,8 @@ type Receipt struct {
 type record struct {
 	Receipt                   Receipt
 	State, LeaseID, RequestID string
+	Manifest                  *LaunchManifest `json:",omitempty"`
+	BoundAtUnix               int64           `json:",omitempty"`
 }
 type Lease struct {
 	Key              Key
@@ -129,6 +132,12 @@ func validate(st *state) bool {
 	}
 	leases, requests := map[string]bool{}, map[string]bool{}
 	for id, r := range st.Receipts {
+		if r.Manifest != nil && (!validLaunchManifest(r.Receipt, *r.Manifest) || r.BoundAtUnix <= 0) {
+			return false
+		}
+		if r.Manifest == nil && r.BoundAtUnix != 0 {
+			return false
+		}
 		if id != r.Receipt.JobID || !validReceipt(r.Receipt) || (r.State != "admitted" && r.State != "spent" && r.State != "terminal" && r.State != "revoked") {
 			return false
 		}
@@ -147,6 +156,9 @@ func validate(st *state) bool {
 			return false
 		}
 		r, ok := st.Receipts[l.Receipt.JobID]
+		if r.Manifest != nil && (l.Manifest == nil || *r.Manifest != *l.Manifest) {
+			return false
+		}
 		if !ok || l.Receipt != r.Receipt || l.Key.Epoch == 0 || l.Key.Epoch > st.Epoch || !validPhase(l.Phase) || l.Key.LeaseID != r.LeaseID || l.Key.RequestID != r.RequestID || r.State == "admitted" || r.State == "terminal" {
 			return false
 		}
@@ -353,7 +365,7 @@ func (s *Store) Current(ctx context.Context) (*Lease, error) {
 func (s *Store) Reserve(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string) (Lease, error) {
 	return s.reserve(ctx, owner, jobID, leaseID, requestID, nil)
 }
-func (s *Store) reserve(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string, manifest *LaunchManifest) (Lease, error) {
+func (s *Store) reserve(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string, manifest *LaunchManifest, boundAt ...time.Time) (Lease, error) {
 	var l Lease
 	if !identifier.MatchString(leaseID) || !identifier.MatchString(requestID) {
 		return l, ErrStore
@@ -381,6 +393,12 @@ func (s *Store) reserve(ctx context.Context, owner Owner, jobID int64, leaseID, 
 		if manifest != nil {
 			copy := *manifest
 			l.Manifest = &copy
+			r.Manifest = &copy
+			now := time.Now()
+			if len(boundAt) > 0 {
+				now = boundAt[0]
+			}
+			r.BoundAtUnix = now.Unix()
 		}
 		st.Held = &l
 		r.State = "spent"

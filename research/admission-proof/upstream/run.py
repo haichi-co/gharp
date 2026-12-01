@@ -18,6 +18,7 @@ OVERLAYS = {
     "handlers_overlay_test.go.txt": "internal/httpapi/handlers/gharp_proof_test.go",
     "scheduler_overlay_test.go.txt": "internal/scheduler/gharp_proof_test.go",
     "launcher_overlay_test.go.txt": "internal/runner/gharp_proof_test.go",
+    "reconciler_overlay_test.go.txt": "internal/reconciler/gharp_proof_test.go",
 }
 
 
@@ -71,6 +72,15 @@ def main():
             command.append("-race")
         command += ["./internal/httpapi/handlers", "./internal/scheduler", "./internal/runner", "./internal/github", "./internal/store"]
         run(command, checkout)
+        reconcile_command = [args.go, "test", "-count=1", "-timeout=90s"]
+        if args.race:
+            reconcile_command.append("-race")
+        # Upstream's preexisting Docker tests use POSIX shell fixtures. Windows
+        # executes our cross-platform real ExecDocker/shim proof; Linux runs all.
+        if os.name == "nt":
+            reconcile_command += ["-run", "^TestProofConstrained"]
+        reconcile_command.append("./internal/reconciler")
+        run(reconcile_command, checkout)
         changed = run(["git", "diff", "--name-only"], checkout, capture=True).splitlines()
         assert set(changed) <= {"go.mod", "go.sum"}, changed
         print(json.dumps({"upstream_commit": PIN, "production_source_changed": False, "race": args.race, "overlay_files": list(OVERLAYS.values())}))

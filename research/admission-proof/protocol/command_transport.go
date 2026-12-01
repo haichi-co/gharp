@@ -111,24 +111,11 @@ func RunLaunchCommand(ctx context.Context, args []string, getenv func(string) st
 			return ErrQuarantined
 		}
 	}
-	timeout := 30 * time.Second
-	if raw := getenv("GHARP_COMMAND_TIMEOUT"); raw != "" {
-		var err error
-		timeout, err = time.ParseDuration(raw)
-		if err != nil || timeout <= 0 || timeout > 2*time.Minute {
-			return ErrQuarantined
-		}
-	}
-	roots := x509.NewCertPool()
-	pem, err := os.ReadFile(getenv("GHARP_COMMAND_CA"))
-	if err != nil || !roots.AppendCertsFromPEM(pem) {
-		return ErrQuarantined
-	}
-	cert, err := tls.LoadX509KeyPair(getenv("GHARP_COMMAND_CERT"), getenv("GHARP_COMMAND_KEY"))
+	endpoint, cfg, err := loadTransportEnv(getenv, "GHARP_COMMAND_")
 	if err != nil {
 		return ErrQuarantined
 	}
-	c, err := NewRemoteCommand(getenv("GHARP_COMMAND_ENDPOINT"), TransportConfig{cert, roots, getenv("GHARP_COMMAND_SERVER_NAME"), timeout})
+	c, err := NewRemoteCommand(endpoint, cfg)
 	if err != nil {
 		return ErrQuarantined
 	}
@@ -137,7 +124,31 @@ func RunLaunchCommand(ctx context.Context, args []string, getenv func(string) st
 	if _, err = rand.Read(random[:]); err != nil {
 		return ErrQuarantined
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 	return c.Launch(ctx, proof.LaunchRequest{RepoURL: args[0], RunnerName: args[1], ContainerName: args[2], Labels: args[3], Image: args[4]}, hex.EncodeToString(random[:16]), hex.EncodeToString(random[16:]))
+}
+
+func loadTransportEnv(getenv func(string) string, prefix string) (string, TransportConfig, error) {
+	if getenv == nil {
+		return "", TransportConfig{}, ErrQuarantined
+	}
+	timeout := 30 * time.Second
+	if raw := getenv(prefix + "TIMEOUT"); raw != "" {
+		var err error
+		timeout, err = time.ParseDuration(raw)
+		if err != nil || timeout <= 0 || timeout > 2*time.Minute {
+			return "", TransportConfig{}, ErrQuarantined
+		}
+	}
+	roots := x509.NewCertPool()
+	pem, err := os.ReadFile(getenv(prefix + "CA"))
+	if err != nil || !roots.AppendCertsFromPEM(pem) {
+		return "", TransportConfig{}, ErrQuarantined
+	}
+	cert, err := tls.LoadX509KeyPair(getenv(prefix+"CERT"), getenv(prefix+"KEY"))
+	if err != nil {
+		return "", TransportConfig{}, ErrQuarantined
+	}
+	return getenv(prefix + "ENDPOINT"), TransportConfig{cert, roots, getenv(prefix + "SERVER_NAME"), timeout}, nil
 }
