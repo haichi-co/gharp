@@ -490,7 +490,7 @@ func runProbe(ctx context.Context, mode string, key Key, input io.Reader) error 
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPrivatePipeHelper$", "--", key.LeaseID)
 	cmd.Env = append(childEnv(), "GHARP_PIPE_PROBE="+mode, "GORACE=atexit_sleep_ms=0")
 	cmd.Stdin = input
-	raw, err := cmd.Output()
+	raw, err := cmd.CombinedOutput()
 	if err != nil {
 		return errors.New("private probe failed")
 	}
