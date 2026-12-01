@@ -1,0 +1,106 @@
+package handlers
+
+import (
+	"errors"
+	"net/http"
+	"testing"
+
+	"gharp.local/admissionproof/fixture"
+)
+
+// Added only to an isolated pinned checkout by the research runner.
+func TestProofGatewayRealWebhook(t *testing.T) {
+	for _, scenario := range []string{"allowed", "unapproved-org", "all-mode", "internal", "stale", "api-down", "no-pilot"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := fixture.New(t)
+			body := h.Body(1, "queued")
+			s := h.Authority.Get(1)
+			switch scenario {
+			case "unapproved-org":
+				s.OrgID = 999
+			case "all-mode":
+				s.Selection = "all"
+			case "internal":
+				s.Visibility = "internal"
+			case "stale":
+				s.ObservedAt = h.Now.Add(-h.Config.MaxSnapshotAge)
+			case "api-down":
+				h.Authority.Fail(errors.New("fixture API unavailable"))
+			case "no-pilot":
+				s.Labels = []string{"self-hosted", "Linux", "trusted"}
+				h.Authority.Set(1, s)
+				body = h.Body(1, "queued")
+			}
+			h.Authority.Set(1, s)
+			st := storeWithSecret(string(h.Config.WebhookSecret))
+			sch := &spyEnqueuer{}
+			upstream := newWebhookHandlerWithDynamicPrefixes(t, st, sch, h.Config.Labels, nil)
+			gateway := h.Controller.Gateway(http.HandlerFunc(upstream.Post))
+			response := h.Post(gateway, "workflow_job", "fixture", body)
+			if scenario == "allowed" {
+				if response.Code != 200 || sch.calls.Load() != 1 || len(st.insertedJobs) != 1 {
+					t.Fatalf("allowed status=%d enqueues=%d jobs=%d", response.Code, sch.calls.Load(), len(st.insertedJobs))
+				}
+				if st.insertedJobs[0].PayloadJSON != string(body) {
+					t.Fatal("gateway changed signed bytes")
+				}
+			} else if sch.calls.Load() != 0 || len(st.insertedJobs) != 0 || len(st.upsertedRepoInstallation) != 0 {
+				t.Fatal("denied event changed upstream job/mapping state")
+			}
+		})
+	}
+}
+
+func TestProofGatewayRealCompletionAfterRevocation(t *testing.T) {
+	h := fixture.New(t)
+	st := storeWithSecret(string(h.Config.WebhookSecret))
+	sch := &spyEnqueuer{}
+	upstream := newWebhookHandlerWithDynamicPrefixes(t, st, sch, h.Config.Labels, nil)
+	gateway := h.Controller.Gateway(http.HandlerFunc(upstream.Post))
+	if h.Post(gateway, "workflow_job", "queued", h.Body(1, "queued")).Code != 200 || sch.calls.Load() != 1 {
+		t.Fatal("positive control did not enqueue")
+	}
+	p := h.Policy
+	p.Version++
+	p.Entries = nil
+	if err := h.Controller.ReplacePolicy(p); err != nil {
+		t.Fatal(err)
+	}
+	h.Authority.Fail(errors.New("fixture offline"))
+	if h.Post(gateway, "workflow_job", "completed", h.Body(1, "completed")).Code != 200 {
+		t.Fatal("known cleanup blocked")
+	}
+	if len(st.markedCompleted) != 1 || st.markedCompleted[0].jobID != 1 {
+		t.Fatal("cleanup never reached real upstream handler")
+	}
+	h.Post(gateway, "workflow_job", "replayed-queued", h.Body(1, "queued"))
+	if sch.calls.Load() != 1 {
+		t.Fatal("revoked replay re-enqueued")
+	}
+}
+
+func TestProofMixedRemovalCannotGrantNewAdmission(t *testing.T) {
+	h := fixture.New(t)
+	st := storeWithSecret(string(h.Config.WebhookSecret))
+	sch := &spyEnqueuer{}
+	upstream := newWebhookHandlerWithDynamicPrefixes(t, st, sch, h.Config.Labels, nil)
+	gateway := h.Controller.Gateway(http.HandlerFunc(upstream.Post))
+	h.Post(gateway, "workflow_job", "queued", h.Body(1, "queued"))
+	body := fixture.JSON(map[string]any{"action": "added", "installation": map[string]any{"id": 30}, "repositories_removed": []map[string]any{{"id": 20, "full_name": "fixture-org/repo"}}, "repositories_added": []map[string]any{{"id": 99, "full_name": "fixture-org/unlisted"}}})
+	if h.Post(gateway, "installation_repositories", "mixed", body).Code != 200 || len(st.cancelledForRepo) != 1 {
+		t.Fatal("mixed lifecycle dropped cleanup")
+	}
+	// Upstream caches the addition from the original signed payload. That cache
+	// is not authority: the external controller still requires a policy receipt.
+	if st.upsertedRepoInstallation["fixture-org/unlisted"] != 30 {
+		t.Fatal("fixture did not exercise non-authoritative mapping")
+	}
+	other := h.Policy.Entries[0]
+	other.RepoID = 99
+	other.FullName = "fixture-org/unlisted"
+	h.SetJob(2, other)
+	h.Post(gateway, "workflow_job", "unlisted-job", h.Body(2, "queued"))
+	if sch.calls.Load() != 1 || h.Runtime.Starts() != 0 {
+		t.Fatal("cache mutation expanded authorized admission")
+	}
+}

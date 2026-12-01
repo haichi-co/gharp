@@ -1,0 +1,118 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	proof "gharp.local/admissionproof"
+	"gharp.local/admissionproof/fixture"
+	"github.com/muhac/actions-runner-pool/internal/config"
+)
+
+type proofCommandResult struct {
+	Args   []string
+	Starts int
+	Error  string
+}
+
+func TestProofGuardHelper(t *testing.T) {
+	mode := os.Getenv("GHARP_PROOF_HELPER_MODE")
+	if mode == "" {
+		return
+	}
+	args := os.Args
+	for len(args) > 0 && args[0] != "--" {
+		args = args[1:]
+	}
+	if len(args) != 6 {
+		os.Exit(9)
+	}
+	args = args[1:]
+	h := fixture.New(t)
+	if mode != "missing" {
+		h.Admit(t, 1)
+	}
+	if mode == "revoked" || mode == "slow-denial" {
+		p := h.Policy
+		p.Version++
+		p.Entries = nil
+		_ = h.Controller.ReplacePolicy(p)
+	}
+	if mode == "unavailable" {
+		h.Authority.Fail(errors.New("fixture unavailable"))
+	}
+	if mode == "slow-denial" {
+		time.Sleep(2400 * time.Millisecond)
+	}
+	err := h.Controller.Launch(context.Background(), proof.LaunchRequest{RepoURL: args[0], RunnerName: args[1], ContainerName: args[2], Labels: args[3], Image: args[4]})
+	result := proofCommandResult{Args: args, Starts: h.Runtime.Starts()}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	data, _ := json.Marshal(result)
+	target := os.Getenv("GHARP_PROOF_HELPER_RESULT")
+	if os.WriteFile(target+".tmp", data, 0600) != nil || os.Rename(target+".tmp", target) != nil {
+		os.Exit(10)
+	}
+	if err != nil {
+		os.Exit(3)
+	}
+	os.Exit(0)
+}
+
+func TestProofRealCommandSeamAndTwoSecondObservation(t *testing.T) {
+	for _, mode := range []string{"accepted", "revoked", "missing", "unavailable", "slow-denial"} {
+		t.Run(mode, func(t *testing.T) {
+			h := fixture.New(t)
+			request := h.Request(1)
+			resultFile := filepath.Join(t.TempDir(), "result.json")
+			t.Setenv("GHARP_PROOF_HELPER_MODE", mode)
+			t.Setenv("GHARP_PROOF_HELPER_RESULT", resultFile)
+			t.Setenv("GORACE", "atexit_sleep_ms=0")
+			cfg := &config.Config{RunnerImage: h.Config.Image, RunnerCommand: []string{os.Args[0], "-test.run=^TestProofGuardHelper$", "--", "{{.RepoURL}}", "{{.RunnerName}}", "{{.ContainerName}}", "{{.Labels}}", "{{.Image}}"}}
+			launcher := NewLauncher(cfg)
+			spec := Spec{RepoURL: request.RepoURL, RunnerName: request.RunnerName, ContainerName: request.ContainerName, Labels: request.Labels, Image: request.Image, RegistrationToken: "synthetic-never-pass-to-guard"}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			err := launcher.Launch(ctx, spec)
+			if mode == "accepted" && err != nil {
+				t.Fatal(err)
+			}
+			if mode == "slow-denial" && err != nil {
+				t.Fatalf("expected observation-window success before later denial: %v", err)
+			}
+			if mode != "accepted" && mode != "slow-denial" && err == nil {
+				t.Fatal("fast guard denial not observed")
+			}
+			var data []byte
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				data, _ = os.ReadFile(resultFile)
+				if len(data) > 0 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			var result proofCommandResult
+			if json.Unmarshal(data, &result) != nil {
+				t.Fatalf("missing helper result: %s", data)
+			}
+			if strings.Contains(strings.Join(result.Args, " "), spec.RegistrationToken) {
+				t.Fatal("registration token exposed in guard argv")
+			}
+			if mode == "accepted" {
+				if result.Starts != 1 || result.Error != "" {
+					t.Fatalf("positive control=%+v", result)
+				}
+			} else if result.Starts != 0 || result.Error == "" {
+				t.Fatalf("denied helper=%+v", result)
+			}
+		})
+	}
+}
