@@ -240,6 +240,10 @@ func TestJournalProcessHelper(t *testing.T) {
 	}
 	owner := Owner{storeID, 1}
 	ctx := context.Background()
+	if mode == "gateway-pending" {
+		gatewayCrashProcess(t, s, owner)
+		return
+	}
 	if mode == "compete" {
 		fmt.Println("ready")
 		for {

@@ -73,6 +73,7 @@ type state struct {
 	NoUntrackedWork bool
 	Receipts        map[int64]record
 	Held            *Lease
+	Gateway         *gatewayState `json:",omitempty"`
 }
 type FenceProof struct {
 	Owner                              Owner
@@ -103,6 +104,9 @@ func validPhase(p Phase) bool {
 }
 
 func validate(st *state) bool {
+	if !validGatewayState(st.Gateway) {
+		return false
+	}
 	if st.Receipts == nil || st.Epoch > math.MaxInt64 || st.AckEpoch > st.Epoch {
 		return false
 	}

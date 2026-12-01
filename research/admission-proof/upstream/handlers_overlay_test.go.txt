@@ -1,12 +1,101 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"gharp.local/admissionproof/fixture"
+	"gharp.local/admissionproof/protocol"
 )
+
+func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
+	for _, scenario := range []string{"allowed", "unapproved-org", "all-mode", "internal", "stale", "api-down", "no-pilot"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := fixture.New(t)
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "gateway.db")
+			journal, err := protocol.Provision(ctx, path, "upstream-gateway")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer journal.Close()
+			owner, err := journal.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateway, err := protocol.NewDurableGateway(ctx, journal, owner, h.Config, h.Authority, func() time.Time { return h.Now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = gateway.ReplacePolicy(ctx, h.Policy); err != nil {
+				t.Fatal(err)
+			}
+			body := h.Body(1, "queued")
+			s := h.Authority.Get(1)
+			switch scenario {
+			case "unapproved-org":
+				s.OrgID = 999
+			case "all-mode":
+				s.Selection = "all"
+			case "internal":
+				s.Visibility = "internal"
+			case "stale":
+				s.ObservedAt = h.Now.Add(-h.Config.MaxSnapshotAge)
+			case "api-down":
+				h.Authority.Fail(errors.New("fixture offline"))
+			case "no-pilot":
+				s.Labels = []string{"self-hosted", "Linux", "trusted"}
+				h.Authority.Set(1, s)
+				body = h.Body(1, "queued")
+			}
+			h.Authority.Set(1, s)
+			st := storeWithSecret(string(h.Config.WebhookSecret))
+			sch := &spyEnqueuer{}
+			upstream := newWebhookHandlerWithDynamicPrefixes(t, st, sch, h.Config.Labels, nil)
+			h.Post(gateway.Handler(http.HandlerFunc(upstream.Post)), "workflow_job", "queued", body)
+			if scenario != "allowed" {
+				if sch.calls.Load() != 0 || len(st.insertedJobs) != 0 || len(st.upsertedRepoInstallation) != 0 {
+					t.Fatal("durable denial reached upstream")
+				}
+				return
+			}
+			if sch.calls.Load() != 1 || len(st.insertedJobs) != 1 || st.insertedJobs[0].PayloadJSON != string(body) {
+				t.Fatal("durable positive control failed")
+			}
+			receipt, err := journal.Receipt(ctx, 1)
+			if err != nil || receipt.Identity != h.Policy.Entries[0] {
+				t.Fatal("upstream lacked durable receipt")
+			}
+			reopened, err := protocol.Open(ctx, path, "upstream-gateway")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			restored, err := protocol.NewDurableGateway(ctx, reopened, owner, h.Config, h.Authority, func() time.Time { return h.Now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Post(restored.Handler(http.HandlerFunc(upstream.Post)), "workflow_job", "queued", body)
+			if sch.calls.Load() != 1 {
+				t.Fatal("reopen replay re-enqueued")
+			}
+			p := h.Policy
+			p.Version++
+			p.Entries = nil
+			if err = restored.ReplacePolicy(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			h.Authority.Fail(errors.New("fixture offline"))
+			if h.Post(restored.Handler(http.HandlerFunc(upstream.Post)), "workflow_job", "completed", h.Body(1, "completed")).Code != 200 || len(st.markedCompleted) != 1 {
+				t.Fatal("durable known cleanup failed during outage")
+			}
+		})
+	}
+}
 
 // Added only to an isolated pinned checkout by the research runner.
 func TestProofGatewayRealWebhook(t *testing.T) {
