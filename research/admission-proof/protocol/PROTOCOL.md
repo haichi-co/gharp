@@ -98,6 +98,8 @@ The regression was reproduced before the fix. Tests cover the owned transition d
 
 A queued/unbound target alone does not establish which eligible job the listener actually receives. Actual-job correlation, alternate queued jobs and completion/drain mapping still need separate proof before deployment; this fix does not relax the existing per-job replay contract to assume those outcomes.
 
+`TestAssignmentCompletionDiagnostic` executes a synthetic lifecycle counterexample: after a launch bound to receipt 4, completion for an unknown or separately admitted job 5 leaves the held receipt-4 lease running; completion for job 4 quarantines it. The known job-5 event is forwarded and revokes its own receipt; the unknown one is not forwarded. A separate explicit drain retires the held lease using a synthetic complete settlement proof, and replay of the trigger remains denied before and after retirement. The completed known alternate also cannot be reserved. This fixture injects events rather than scheduling actual jobs; it does not establish that GitHub assigned job 5, that the workload exited, or that a real settlement certificate can be produced. Correlation and cleanup require a reviewed design and real-adapter evidence before deployment.
+
 ## Roles and authority
 
 | Role | Authority | Forbidden shortcut |
@@ -197,4 +199,4 @@ The suite kills real separate processes before commit and after each committed e
 
 Process kills do not simulate kernel/power failure, dishonest storage flushes, corrupt sector writes, privileged rollback or agent/Docker/GitHub failure. Windows runs local reference tests; Windows ACL and power-loss durability are not established. Hosted Linux CI runs the same tests with the race detector. No OCI access or real credentials/registration occurs.
 
-The original admission controller remains a memory model with its deliberate lost-journal counterexample. This protocol is not wired into that gateway/command path. Next implementation must connect authenticated admission/launch requests to the durable broker and a real fenced runtime/bootstrap agent, including the constrained upstream reconciler shim. Existing #4/#5/#6, empty live admission and pilot/deployment/publication gates remain unchanged.
+The original admission controller remains a memory model with its deliberate lost-journal counterexample. The separate durable gateway, command path, agent ledger and constrained reconciler are reference implementations. A real fenced runtime/bootstrap agent and GitHub adapters remain to be integrated and verified. Existing #4/#5/#6, empty live admission and pilot/deployment/publication gates remain unchanged.
