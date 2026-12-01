@@ -1,5 +1,5 @@
 // Package protocol is a local reference protocol, not a deployed supervisor.
-// SQLite is real; the authenticated runtime/bootstrap agent remains an interface.
+// SQLite and agent bookkeeping are real; external runtime effects need a backend.
 package protocol
 
 import (
@@ -75,6 +75,7 @@ type state struct {
 	Receipts        map[int64]record
 	Held            *Lease
 	Gateway         *gatewayState `json:",omitempty"`
+	Agent           *agentState   `json:",omitempty"`
 }
 type FenceProof struct {
 	Owner                              Owner
@@ -105,6 +106,9 @@ func validPhase(p Phase) bool {
 }
 
 func validate(st *state) bool {
+	if !validAgentState(st) {
+		return false
+	}
 	if !validGatewayState(st.Gateway) {
 		return false
 	}

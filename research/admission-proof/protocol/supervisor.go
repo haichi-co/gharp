@@ -17,8 +17,9 @@ type Authority interface {
 	Check(context.Context, Receipt) error
 }
 
-// Agent is the sole runtime/bootstrap authority. No real authenticated agent is
-// implemented here. Implementations must reject old epochs and permanently fence
+// Agent is the sole runtime/bootstrap authority. Durable bookkeeping and TLS are
+// reference implementations; external runtime/bootstrap effects need a backend.
+// Implementations must reject old epochs and permanently fence
 // a cleaned key, join pending starts and settle remote registration before proof.
 type Agent interface {
 	Fence(context.Context, Owner, *Lease) (FenceProof, error)
