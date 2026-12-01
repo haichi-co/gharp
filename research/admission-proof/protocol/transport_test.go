@@ -26,6 +26,7 @@ type transportBackend struct {
 	calls   int
 	token   []byte
 	lease   Lease
+	cleaned Lease
 	err     error
 	wait    bool
 	entered chan struct{}
@@ -62,6 +63,9 @@ func (b *transportBackend) Configure(ctx context.Context, lease Lease, r io.Read
 }
 func (b *transportBackend) Start(ctx context.Context, _ Key) error { return b.effect(ctx) }
 func (b *transportBackend) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof, error) {
+	b.mu.Lock()
+	b.cleaned = l
+	b.mu.Unlock()
 	return ExitProof{o, l.Key.LeaseID, l.Key.RequestID, true, true, true, true, true}, b.effect(ctx)
 }
 

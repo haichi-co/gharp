@@ -44,8 +44,14 @@ func TestBoundManifestPersistsAndReachesAgentUnchanged(t *testing.T) {
 	if err != nil || again.Phase != Quarantined || again.Manifest.Request != q {
 		t.Fatal("revocation lost manifest")
 	}
-	if err = f.supervisor.Drain(ctx, f.owner); err != nil {
+	if _, err = f.supervisor.Recover(ctx); err != nil {
 		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	cleaned := backend.cleaned
+	backend.mu.Unlock()
+	if cleaned.Manifest == nil || cleaned.Manifest.Request != q {
+		t.Fatal("successor cleanup lost bound manifest")
 	}
 }
 
