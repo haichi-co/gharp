@@ -23,3 +23,5 @@ Deploy with a temporary test label first. Keep the existing OCI runner available
 Prerequisite host setup and offline ARM64 validation are complete; see [the verified increment](https://github.com/haichi-co/gharp/issues/11). The pinned manager passed its internal health check and graceful shutdown, and the runner listener and bundled Node 24 executed in a dedicated rootless runtime. The smoke containers were removed, the runtime stopped, and its storage unmounted after verification.
 
 Production deployment and runner migration remain gated on admission/dispatch enforcement, networked isolation, Node/npm workflow compatibility, telemetry and rollback evidence. Follow [the isolation Decision](https://github.com/haichi-co/gharp/issues/5) and [the staging plan](https://github.com/haichi-co/gharp/issues/6) for the remaining work.
+
+The [admission and dispatch research model](research/admission-proof/README.md) provides reproducible policy, replay, lease and pinned-upstream interface tests. Its journal and runtime are simulated; production crash safety, token handoff and revocation bounds remain unproven.
