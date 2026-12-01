@@ -488,3 +488,35 @@ func TestDurableGatewayMixedRemovalCannotGrant(t *testing.T) {
 		t.Fatal("mixed removal left admission valid")
 	}
 }
+
+func TestDurableGatewayRecoveredAssemblyUsesSuccessorEpoch(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	agent, _, _, _, _ := transportFixture(t)
+	mints := 0
+	issuer := issuerFunc(func(context.Context, Receipt) (Secret, error) {
+		mints++
+		return Secret{[]byte(tokenCanary), f.now.Add(time.Hour)}, nil
+	})
+	gate, sup, owner, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
+	if err != nil || owner.Epoch != f.owner.Epoch+1 {
+		t.Fatalf("recovery assembly: %v", err)
+	}
+	if f.send(f.gateway, f.body, "workflow_job", "stale-owner", noForward(t)) != 503 {
+		t.Fatal("old owner authorized")
+	}
+	command, err := NewCommandAdapter(sup, f.cfg.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: "pilot,linux,self-hosted", Image: f.cfg.Image}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := command.Launch(r.Context(), owner, q, "recovered-lease", "recovered-request"); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(202)
+	})
+	if f.send(gate, f.body, "workflow_job", "successor", next) != 202 || mints != 1 {
+		t.Fatal("restored policy not usable by successor")
+	}
+}

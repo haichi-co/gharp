@@ -73,6 +73,33 @@ type DurableGateway struct {
 	now                  func() time.Time
 }
 
+type denyAdmission struct{}
+
+func (denyAdmission) Check(context.Context, Receipt) error { return ErrQuarantined }
+
+// RecoverGateway assembles a successor without admitting against a stale owner.
+// Recover performs only fence/cleanup operations with admission denied; attach
+// the restored policy and expose the launch-capable supervisor only afterward.
+func RecoverGateway(ctx context.Context, s *Store, c proof.Config, a proof.Authority, issuer Issuer, agent Agent, now func() time.Time, timeout time.Duration) (*DurableGateway, *Supervisor, Owner, error) {
+	recovery, err := NewSupervisor(s, denyAdmission{}, issuer, agent, now, timeout)
+	if err != nil {
+		return nil, nil, Owner{}, err
+	}
+	owner, err := recovery.Recover(ctx)
+	if err != nil {
+		return nil, nil, owner, err
+	}
+	gate, err := NewDurableGateway(ctx, s, owner, c, a, now)
+	if err != nil {
+		return nil, nil, owner, err
+	}
+	supervisor, err := NewSupervisor(s, gate, issuer, agent, now, timeout)
+	if err != nil {
+		return nil, nil, owner, err
+	}
+	return gate, supervisor, owner, nil
+}
+
 func NewDurableGateway(ctx context.Context, s *Store, o Owner, c proof.Config, a proof.Authority, now func() time.Time) (*DurableGateway, error) {
 	labels, err := LabelDigest(c.Labels)
 	if s == nil || a == nil || now == nil || err != nil || c.AppID <= 0 || len(c.WebhookSecret) == 0 || c.MaxSnapshotAge <= 0 || !image.MatchString(c.Image) || !strings.HasSuffix(c.Namespace, "-") {
