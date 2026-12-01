@@ -130,6 +130,29 @@ func NewAgentServer(c TransportConfig, backend Agent) (*http.Server, error) {
 	if !c.valid() || backend == nil {
 		return nil, ErrStore
 	}
+	tc := serverTLS(c)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !authorizedPeer(c, r) {
+			http.Error(w, "denied", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/agent/v1" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "invalid", http.StatusBadRequest)
+			return
+		}
+		serveAgent(c, backend, w, r)
+	})
+	return boundedServer(c, tc, h), nil
+}
+
+func authorizedPeer(c TransportConfig, r *http.Request) bool {
+	return r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].VerifyHostname(c.PeerName) == nil
+}
+func boundedServer(c TransportConfig, tc *tls.Config, h http.Handler) *http.Server {
+	return &http.Server{Handler: h, TLSConfig: tc, ReadHeaderTimeout: c.Timeout, ReadTimeout: c.Timeout, WriteTimeout: c.Timeout, IdleTimeout: c.Timeout, MaxHeaderBytes: 4096}
+}
+func serverTLS(c TransportConfig) *tls.Config {
 	roots := c.Roots.Clone()
 	tc := &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, Certificates: []tls.Certificate{c.Certificate}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert}
 	tc.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -138,51 +161,42 @@ func NewAgentServer(c TransportConfig, backend Agent) (*http.Server, error) {
 		}
 		return nil
 	}
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 || r.TLS.PeerCertificates[0].VerifyHostname(c.PeerName) != nil {
-			http.Error(w, "denied", http.StatusForbidden)
-			return
+	return tc
+}
+func serveAgent(c TransportConfig, backend Agent, w http.ResponseWriter, r *http.Request) {
+	var q agentRequest
+	if strictFrame(r.Body, &q) != nil {
+		wipe(q.Token)
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	defer wipe(q.Token)
+	if !validAgentRequest(q) {
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), c.Timeout)
+	defer cancel()
+	out := agentResponse{Version: 1, Code: "ok"}
+	var err error
+	switch q.Method {
+	case "fence":
+		out.Fence, err = backend.Fence(ctx, q.Owner, q.Lease)
+	case "configure":
+		out.Bootstrap, err = backend.Configure(ctx, q.Key, bytes.NewReader(q.Token))
+	case "start":
+		err = backend.Start(ctx, q.Key)
+	case "cleanup":
+		out.Exit, err = backend.Cleanup(ctx, q.Owner, *q.Lease)
+	}
+	if err != nil {
+		out = agentResponse{Version: 1, Code: "quarantined"}
+		if errors.Is(err, ErrFenced) {
+			out.Code = "fenced"
 		}
-		if r.Method != http.MethodPost || r.URL.Path != "/agent/v1" || r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
-			http.Error(w, "invalid", http.StatusBadRequest)
-			return
-		}
-		var q agentRequest
-		if strictFrame(r.Body, &q) != nil {
-			wipe(q.Token)
-			http.Error(w, "invalid", http.StatusBadRequest)
-			return
-		}
-		defer wipe(q.Token)
-		if !validAgentRequest(q) {
-			http.Error(w, "invalid", http.StatusBadRequest)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), c.Timeout)
-		defer cancel()
-		out := agentResponse{Version: 1, Code: "ok"}
-		var err error
-		switch q.Method {
-		case "fence":
-			out.Fence, err = backend.Fence(ctx, q.Owner, q.Lease)
-		case "configure":
-			out.Bootstrap, err = backend.Configure(ctx, q.Key, bytes.NewReader(q.Token))
-		case "start":
-			err = backend.Start(ctx, q.Key)
-		case "cleanup":
-			out.Exit, err = backend.Cleanup(ctx, q.Owner, *q.Lease)
-		}
-		if err != nil {
-			out = agentResponse{Version: 1, Code: "quarantined"}
-			if errors.Is(err, ErrFenced) {
-				out.Code = "fenced"
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(out)
-	})
-	return &http.Server{Handler: h, TLSConfig: tc, ReadHeaderTimeout: c.Timeout, ReadTimeout: c.Timeout, WriteTimeout: c.Timeout, IdleTimeout: c.Timeout, MaxHeaderBytes: 4096}, nil
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 type RemoteAgent struct {
