@@ -25,6 +25,7 @@ type transportBackend struct {
 	mu      sync.Mutex
 	calls   int
 	token   []byte
+	lease   Lease
 	err     error
 	wait    bool
 	entered chan struct{}
@@ -48,15 +49,16 @@ func (b *transportBackend) count() int { b.mu.Lock(); defer b.mu.Unlock(); retur
 func (b *transportBackend) Fence(ctx context.Context, o Owner, _ *Lease) (FenceProof, error) {
 	return FenceProof{o, true, true}, b.effect(ctx)
 }
-func (b *transportBackend) Configure(ctx context.Context, k Key, r io.Reader) (BootstrapProof, error) {
+func (b *transportBackend) Configure(ctx context.Context, lease Lease, r io.Reader) (BootstrapProof, error) {
 	v, e := io.ReadAll(r)
 	if e != nil {
 		return BootstrapProof{}, e
 	}
 	b.mu.Lock()
 	b.token = v
+	b.lease = lease
 	b.mu.Unlock()
-	return BootstrapProof{k, 1, true, true, true, true}, b.effect(ctx)
+	return BootstrapProof{lease.Key, 1, true, true, true, true}, b.effect(ctx)
 }
 func (b *transportBackend) Start(ctx context.Context, _ Key) error { return b.effect(ctx) }
 func (b *transportBackend) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof, error) {
@@ -133,6 +135,18 @@ func transportFixture(t *testing.T) (*RemoteAgent, *transportBackend, TransportC
 }
 func transportKey() Key { return Key{"store", 1, "lease", "request"} }
 
+func transportLease() Lease {
+	r := testReceipt(4)
+	r.LabelsDigest, _ = LabelDigest([]string{"pilot", "linux", "self-hosted"})
+	m := LaunchManifest{Namespace: "fixture-"}
+	m.Request.RepoURL = "https://github.com/" + r.Identity.FullName
+	m.Request.RunnerName = "fixture-4-1234abcd"
+	m.Request.ContainerName = m.Request.RunnerName
+	m.Request.Labels = "pilot,linux,self-hosted"
+	m.Request.Image = r.Image
+	return Lease{Key: transportKey(), Receipt: r, Phase: Bootstrapping, TokenExpiresUnix: time.Now().Add(time.Hour).Unix(), Manifest: &m}
+}
+
 func TestTransportRoundTrip(t *testing.T) {
 	a, b, _, _, _ := transportFixture(t)
 	ctx := context.Background()
@@ -143,7 +157,7 @@ func TestTransportRoundTrip(t *testing.T) {
 	if e != nil || f.Owner != o || !f.OldRequestsFenced {
 		t.Fatalf("fence: %v", e)
 	}
-	p, e := a.Configure(ctx, k, strings.NewReader("synthetic-canary"))
+	p, e := a.Configure(ctx, transportLease(), strings.NewReader("synthetic-canary"))
 	if e != nil || p.Key != k || !p.TokenRemoved {
 		t.Fatalf("configure: %v", e)
 	}
@@ -182,7 +196,7 @@ func TestTransportPeerDenial(t *testing.T) {
 			tr := &http.Transport{TLSClientConfig: tc}
 			defer tr.CloseIdleConnections()
 			client := &http.Client{Transport: tr, Timeout: time.Second}
-			resp, e := client.Post(endpoint+"/agent/v1", "application/json", strings.NewReader(`{"Version":1,"Method":"start","Key":{"StoreID":"store","Epoch":1,"LeaseID":"lease","RequestID":"request"}}`))
+			resp, e := client.Post(endpoint+"/agent/v2", "application/json", strings.NewReader(`{"Version":1,"Method":"start","Key":{"StoreID":"store","Epoch":1,"LeaseID":"lease","RequestID":"request"}}`))
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
@@ -198,11 +212,11 @@ func TestTransportPeerDenial(t *testing.T) {
 
 func TestTransportFrameDenial(t *testing.T) {
 	a, b, _, _, _ := transportFixture(t)
-	good, _ := json.Marshal(agentRequest{Version: 1, Method: "start", Key: transportKey()})
-	cases := []struct{ name, body, path, method string }{{"unknown-field", strings.TrimSuffix(string(good), "}") + `,"Extra":true}`, "/agent/v1", "POST"}, {"duplicate", strings.TrimSuffix(string(good), "}") + `,"version":1}`, "/agent/v1", "POST"}, {"trailing", string(good) + ` {}`, "/agent/v1", "POST"}, {"oversize", strings.Repeat(" ", frameLimit+1), "/agent/v1", "POST"}, {"version", strings.Replace(string(good), `"Version":1`, `"Version":2`, 1), "/agent/v1", "POST"}, {"method", strings.Replace(string(good), `"start"`, `"admit"`, 1), "/agent/v1", "POST"}, {"route", string(good), "/launch", "POST"}, {"verb", string(good), "/agent/v1", "GET"}, {"query", string(good), "/agent/v1?token=bad", "POST"}, {"empty-key", `{"Version":1,"Method":"start"}`, "/agent/v1", "POST"}}
+	good, _ := json.Marshal(agentRequest{Version: 2, Method: "start", Key: transportKey()})
+	cases := []struct{ name, body, path, method string }{{"unknown-field", strings.TrimSuffix(string(good), "}") + `,"Extra":true}`, "/agent/v2", "POST"}, {"duplicate", strings.TrimSuffix(string(good), "}") + `,"version":1}`, "/agent/v2", "POST"}, {"trailing", string(good) + ` {}`, "/agent/v2", "POST"}, {"oversize", strings.Repeat(" ", frameLimit+1), "/agent/v2", "POST"}, {"version", strings.Replace(string(good), `"Version":2`, `"Version":1`, 1), "/agent/v2", "POST"}, {"method", strings.Replace(string(good), `"start"`, `"admit"`, 1), "/agent/v2", "POST"}, {"route", string(good), "/launch", "POST"}, {"verb", string(good), "/agent/v2", "GET"}, {"query", string(good), "/agent/v2?token=bad", "POST"}, {"empty-key", `{"Version":1,"Method":"start"}`, "/agent/v2", "POST"}}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req, e := http.NewRequest(tc.method, strings.TrimSuffix(a.endpoint, "/agent/v1")+tc.path, strings.NewReader(tc.body))
+			req, e := http.NewRequest(tc.method, strings.TrimSuffix(a.endpoint, "/agent/v2")+tc.path, strings.NewReader(tc.body))
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -271,42 +285,35 @@ func TestTransportInvalidConfiguration(t *testing.T) {
 }
 
 func TestTransportSupervisorDurableLifecycle(t *testing.T) {
-	a, _, _, _, _ := transportFixture(t)
-	s, _, _ := provision(t)
-	now := time.Now()
-	sup, err := NewSupervisor(s, authorityFunc(func(context.Context, Receipt) error { return nil }), issuerFunc(func(context.Context, Receipt) (Secret, error) {
-		return Secret{[]byte(tokenCanary), now.Add(time.Hour)}, nil
-	}), a, func() time.Time { return now }, 5*time.Second)
+	remote, _, _, _, _ := transportFixture(t)
+	f, adapter, q := commandFixture(t)
+	f.supervisor.Agent = remote
+	owner, err := f.supervisor.Recover(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner, err := sup.Recover(context.Background())
-	if err != nil {
+	if err = adapter.Launch(context.Background(), owner, q, "tls-lease", "tls-request"); err != nil {
 		t.Fatal(err)
 	}
-	if err = sup.Launch(context.Background(), owner, 1, "tls-lease", "tls-request"); err != nil {
+	lease, err := f.store.Current(context.Background())
+	if err != nil || lease == nil || lease.Phase != Running || lease.Manifest == nil {
+		t.Fatal("durable bound running state absent")
+	}
+	if err = f.supervisor.Drain(context.Background(), owner); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := s.Current(context.Background())
-	if err != nil || lease == nil || lease.Phase != Running {
-		t.Fatal("durable running state absent")
-	}
-	if err = sup.Drain(context.Background(), owner); err != nil {
-		t.Fatal(err)
-	}
-	lease, err = s.Current(context.Background())
+	lease, err = f.store.Current(context.Background())
 	if err != nil || lease != nil {
 		t.Fatal("retirement not persisted")
 	}
-	if err = sup.Launch(context.Background(), owner, 1, "tls-replay", "tls-replay"); err != ErrReplay {
+	if err = adapter.Launch(context.Background(), owner, q, "tls-replay", "tls-replay"); err != ErrReplay {
 		t.Fatalf("replay allowed: %v", err)
 	}
 }
-
 func TestTransportConfigureBounds(t *testing.T) {
 	a, b, _, _, _ := transportFixture(t)
 	for _, token := range []string{"", strings.Repeat("x", 4097)} {
-		if _, err := a.Configure(context.Background(), transportKey(), strings.NewReader(token)); err != ErrQuarantined {
+		if _, err := a.Configure(context.Background(), transportLease(), strings.NewReader(token)); err != ErrQuarantined {
 			t.Fatal("invalid token accepted")
 		}
 	}

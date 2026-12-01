@@ -43,6 +43,31 @@ type CommandAdapter struct {
 	namespace  string
 }
 
+type LaunchManifest struct {
+	Namespace string
+	Request   proof.LaunchRequest
+}
+
+func validLaunchManifest(r Receipt, m LaunchManifest) bool {
+	if !strings.HasSuffix(m.Namespace, "-") || len(m.Namespace) > 128 || m.Namespace != strings.ToLower(m.Namespace) {
+		return false
+	}
+	if _, err := LabelDigest([]string{m.Namespace}); err != nil {
+		return false
+	}
+	q := m.Request
+	job, err := proof.JobIDFromName(m.Namespace, q.RunnerName)
+	if err != nil || job != r.JobID || q.RunnerName != q.ContainerName || q.RepoURL != "https://github.com/"+r.Identity.FullName || q.Image != r.Image {
+		return false
+	}
+	labels, err := LabelDigest(strings.Split(q.Labels, ","))
+	return err == nil && labels == r.LabelsDigest
+}
+
+func validConfigureLease(l Lease) bool {
+	return validKey(l.Key) && validReceipt(l.Receipt) && l.Manifest != nil && validLaunchManifest(l.Receipt, *l.Manifest) && l.Phase == Bootstrapping && l.TokenExpiresUnix > 0 && l.RunnerID == 0
+}
+
 func NewCommandAdapter(s *Supervisor, namespace string) (*CommandAdapter, error) {
 	if s == nil || s.Store == nil || !strings.HasSuffix(namespace, "-") || len(namespace) > 128 {
 		return nil, ErrStore
@@ -65,5 +90,5 @@ func (a *CommandAdapter) Launch(ctx context.Context, o Owner, q proof.LaunchRequ
 	if err != nil || labels != receipt.LabelsDigest || q.Image != receipt.Image || q.RepoURL != "https://github.com/"+receipt.Identity.FullName {
 		return ErrQuarantined
 	}
-	return a.supervisor.Launch(ctx, o, job, leaseID, requestID)
+	return a.supervisor.launch(ctx, o, job, leaseID, requestID, &LaunchManifest{a.namespace, q})
 }

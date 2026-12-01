@@ -103,7 +103,8 @@ func (a *testAgent) Fence(_ context.Context, o Owner, _ *Lease) (FenceProof, err
 	a.epoch = o.Epoch
 	return FenceProof{o, true, a.noUntracked}, nil
 }
-func (a *testAgent) Configure(ctx context.Context, key Key, input io.Reader) (BootstrapProof, error) {
+func (a *testAgent) Configure(ctx context.Context, lease Lease, input io.Reader) (BootstrapProof, error) {
+	key := lease.Key
 	a.f.assertPhase(Bootstrapping)
 	if key.Epoch != a.epoch {
 		return BootstrapProof{}, ErrFenced

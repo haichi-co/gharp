@@ -46,6 +46,16 @@ The client generates independent random 128-bit lease/request IDs and makes one 
 
 Tests run the command entry function in actual child processes using synthetic PEM files and a minimal environment, through the authenticated manager endpoint, SQLite receipt, supervisor and separate authenticated agent test endpoint. They check valid launch, replay, extra token rejection, wrong-role same-CA certificates, agent/token frames, cancellation after mint entry, plaintext denial and stale server ownership. The executable itself is compiled natively and for Linux ARM64; ARM64 ELF header validation establishes compilation only, not host execution, bootstrap or installation. Hosted CI repeats race checks and the ARM64 build. No real credentials, OCI access, production command template or service was installed.
 
+## Bound agent configure manifest (#25)
+
+The agent reference wire contract is now explicitly v2 at `/agent/v2`. Configure carries the full committed bootstrapping lease, including its validated namespace and exact token-free manager launch fields. V1 routes/frames, missing manifests and inconsistent job/name/container/repository/image/label metadata are rejected before consuming token input or calling the backend. There is no automatic downgrade. The manager command endpoint remains `/launch/v1`; its external request contract is unchanged.
+
+`CommandAdapter` validates and atomically reserves a `LaunchManifest` with the receipt and global lease. The journal validates it on every read/write; the supervisor reloads the committed bootstrapping lease before configure. That exact metadata accompanies token delivery and remains present through running/quarantine/recovery until physical retirement. The agent can configure the bound repository/image/names without access to the broker database. A real agent must additionally pin its runtime policy, record the manifest under the exact key in its independent durable ledger, reject conflicting reuse, fence epochs and use the same binding for start/cleanup. An authenticated broker remains trusted to attest the receipt; structural consistency is not an independent GitHub signature.
+
+The old direct `Supervisor.Launch` remains a local unbound diagnostic API. It does not carry a manifest and cannot complete remote configure; if invoked with a remote agent it can mint once before configure denies and retains a quarantined lease. Use the bound command path for the intended service assembly. Existing unbound local model tests are not evidence of a usable remote bootstrap path. Old strict journal readers reject the optional Manifest field when present; no production migration/downgrade is performed.
+
+Tests verify the full committed manifest arrives unchanged over authenticated TLS, survives SQLite reopen and revocation, and cannot be changed by mutating a returned value. Both client and authenticated server deny metadata tampering; client denial occurs before reading the private token stream. Legacy v1 frames and unbound remote attempts are denied, while the existing gateway/command/child-process integration remains functional with v2 agent messages. This still does not implement a real runtime/bootstrap agent or registration settlement.
+
 ## Roles and authority
 
 | Role | Authority | Forbidden shortcut |

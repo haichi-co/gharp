@@ -67,6 +67,7 @@ type Lease struct {
 	Phase            Phase
 	TokenExpiresUnix int64
 	RunnerID         int64
+	Manifest         *LaunchManifest `json:",omitempty"`
 }
 type state struct {
 	Epoch, AckEpoch uint64
@@ -138,6 +139,9 @@ func validate(st *state) bool {
 		}
 	}
 	if l := st.Held; l != nil {
+		if l.Manifest != nil && !validLaunchManifest(l.Receipt, *l.Manifest) {
+			return false
+		}
 		r, ok := st.Receipts[l.Receipt.JobID]
 		if !ok || l.Receipt != r.Receipt || l.Key.Epoch == 0 || l.Key.Epoch > st.Epoch || !validPhase(l.Phase) || l.Key.LeaseID != r.LeaseID || l.Key.RequestID != r.RequestID || r.State == "admitted" || r.State == "terminal" {
 			return false
@@ -343,6 +347,9 @@ func (s *Store) Current(ctx context.Context) (*Lease, error) {
 }
 
 func (s *Store) Reserve(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string) (Lease, error) {
+	return s.reserve(ctx, owner, jobID, leaseID, requestID, nil)
+}
+func (s *Store) reserve(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string, manifest *LaunchManifest) (Lease, error) {
 	var l Lease
 	if !identifier.MatchString(leaseID) || !identifier.MatchString(requestID) {
 		return l, ErrStore
@@ -355,6 +362,9 @@ func (s *Store) Reserve(ctx context.Context, owner Owner, jobID int64, leaseID, 
 		if !ok || r.State != "admitted" {
 			return ErrReplay
 		}
+		if manifest != nil && !validLaunchManifest(r.Receipt, *manifest) {
+			return ErrQuarantined
+		}
 		if st.Held != nil {
 			return ErrBusy
 		}
@@ -364,6 +374,10 @@ func (s *Store) Reserve(ctx context.Context, owner Owner, jobID int64, leaseID, 
 			}
 		}
 		l = Lease{Key: Key{s.id, owner.Epoch, leaseID, requestID}, Receipt: r.Receipt, Phase: Reserved}
+		if manifest != nil {
+			copy := *manifest
+			l.Manifest = &copy
+		}
 		st.Held = &l
 		r.State = "spent"
 		r.LeaseID = leaseID
