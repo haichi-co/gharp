@@ -22,7 +22,7 @@ type Authority interface {
 // a cleaned key, join pending starts and settle remote registration before proof.
 type Agent interface {
 	Fence(context.Context, Owner, *Lease) (FenceProof, error)
-	Configure(context.Context, Key, io.Reader) (BootstrapProof, error)
+	Configure(context.Context, Lease, io.Reader) (BootstrapProof, error)
 	Start(context.Context, Key) error
 	Cleanup(context.Context, Owner, Lease) (ExitProof, error)
 }
@@ -81,11 +81,11 @@ func wipe(value []byte) {
 // configure uses a synchronous private stream: token is not an argument, env
 // variable, journal value or temporary file. Real process/runner translation is
 // still an agent responsibility. Tests exercise an actual child stdin pipe.
-func (s *Supervisor) configure(ctx context.Context, key Key, token []byte) (BootstrapProof, error) {
+func (s *Supervisor) configure(ctx context.Context, lease Lease, token []byte) (BootstrapProof, error) {
 	reader, writer := io.Pipe()
 	done := make(chan error, 1)
 	go func() { _, err := writer.Write(token); _ = writer.CloseWithError(err); done <- err }()
-	p, err := s.Agent.Configure(ctx, key, reader)
+	p, err := s.Agent.Configure(ctx, lease, reader)
 	_ = reader.Close()
 	writeErr := <-done
 	if err != nil || writeErr != nil {
@@ -105,6 +105,9 @@ func (s *Supervisor) fail(ctx context.Context, owner Owner, key Key, err error) 
 }
 
 func (s *Supervisor) Launch(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string) error {
+	return s.launch(ctx, owner, jobID, leaseID, requestID, nil)
+}
+func (s *Supervisor) launch(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string, manifest *LaunchManifest) error {
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	r, err := s.Store.Receipt(ctx, jobID)
@@ -114,7 +117,7 @@ func (s *Supervisor) Launch(ctx context.Context, owner Owner, jobID int64, lease
 	if s.Authority.Check(ctx, r) != nil {
 		return ErrQuarantined
 	}
-	l, err := s.Store.Reserve(ctx, owner, jobID, leaseID, requestID)
+	l, err := s.Store.reserve(ctx, owner, jobID, leaseID, requestID, manifest)
 	if err != nil {
 		return err
 	}
@@ -139,7 +142,11 @@ func (s *Supervisor) Launch(ctx context.Context, owner Owner, jobID int64, lease
 	if err = s.Store.Advance(ctx, owner, key, TokenReady, Bootstrapping, 0); err != nil {
 		return err
 	}
-	p, err := s.configure(ctx, key, secret.Value)
+	committed, err := s.Store.Current(ctx)
+	if err != nil || committed == nil || committed.Key != key || committed.Phase != Bootstrapping {
+		return s.fail(ctx, owner, key, ErrQuarantined)
+	}
+	p, err := s.configure(ctx, *committed, secret.Value)
 	wipe(secret.Value)
 	if err != nil {
 		return s.fail(ctx, owner, key, err)

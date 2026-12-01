@@ -108,14 +108,14 @@ func validKey(k Key) bool {
 	return validOwner(Owner{k.StoreID, k.Epoch}) && identifier.MatchString(k.LeaseID) && identifier.MatchString(k.RequestID)
 }
 func validAgentRequest(q agentRequest) bool {
-	if q.Version != 1 {
+	if q.Version != 2 {
 		return false
 	}
 	switch q.Method {
 	case "fence":
 		return validOwner(q.Owner) && q.Key == (Key{}) && len(q.Token) == 0 && (q.Lease == nil || validKey(q.Lease.Key) && q.Lease.Key.StoreID == q.Owner.StoreID && q.Lease.Key.Epoch <= q.Owner.Epoch)
 	case "configure":
-		return validKey(q.Key) && q.Owner == (Owner{}) && q.Lease == nil && len(q.Token) > 0 && len(q.Token) <= 4096
+		return q.Key == (Key{}) && q.Owner == (Owner{}) && q.Lease != nil && validConfigureLease(*q.Lease) && len(q.Token) > 0 && len(q.Token) <= 4096
 	case "start":
 		return validKey(q.Key) && q.Owner == (Owner{}) && q.Lease == nil && len(q.Token) == 0
 	case "cleanup":
@@ -137,7 +137,7 @@ func NewAgentServer(c TransportConfig, backend Agent) (*http.Server, error) {
 			http.Error(w, "denied", http.StatusForbidden)
 			return
 		}
-		if r.Method != http.MethodPost || r.URL.Path != "/agent/v1" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
+		if r.Method != http.MethodPost || r.URL.Path != "/agent/v2" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
 			http.Error(w, "invalid", http.StatusBadRequest)
 			return
 		}
@@ -177,20 +177,20 @@ func serveAgent(c TransportConfig, backend Agent, w http.ResponseWriter, r *http
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), c.Timeout)
 	defer cancel()
-	out := agentResponse{Version: 1, Code: "ok"}
+	out := agentResponse{Version: 2, Code: "ok"}
 	var err error
 	switch q.Method {
 	case "fence":
 		out.Fence, err = backend.Fence(ctx, q.Owner, q.Lease)
 	case "configure":
-		out.Bootstrap, err = backend.Configure(ctx, q.Key, bytes.NewReader(q.Token))
+		out.Bootstrap, err = backend.Configure(ctx, *q.Lease, bytes.NewReader(q.Token))
 	case "start":
 		err = backend.Start(ctx, q.Key)
 	case "cleanup":
 		out.Exit, err = backend.Cleanup(ctx, q.Owner, *q.Lease)
 	}
 	if err != nil {
-		out = agentResponse{Version: 1, Code: "quarantined"}
+		out = agentResponse{Version: 2, Code: "quarantined"}
 		if errors.Is(err, ErrFenced) {
 			out.Code = "fenced"
 		}
@@ -213,12 +213,12 @@ func NewRemoteAgent(endpoint string, c TransportConfig) (*RemoteAgent, error) {
 		return nil, ErrStore
 	}
 	tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, RootCAs: c.Roots.Clone(), Certificates: []tls.Certificate{c.Certificate}, ServerName: c.PeerName}, TLSHandshakeTimeout: c.Timeout, ResponseHeaderTimeout: c.Timeout, DisableKeepAlives: true, MaxResponseHeaderBytes: 4096}
-	return &RemoteAgent{endpoint: endpoint + "/agent/v1", transport: tr, client: &http.Client{Transport: tr, Timeout: c.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &RemoteAgent{endpoint: endpoint + "/agent/v2", transport: tr, client: &http.Client{Transport: tr, Timeout: c.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (a *RemoteAgent) Close() { a.transport.CloseIdleConnections() }
 func (a *RemoteAgent) call(ctx context.Context, q agentRequest) (agentResponse, error) {
 	var out agentResponse
-	q.Version = 1
+	q.Version = 2
 	if !validAgentRequest(q) {
 		return out, ErrQuarantined
 	}
@@ -239,7 +239,7 @@ func (a *RemoteAgent) call(ctx context.Context, q agentRequest) (agentResponse, 
 		return out, ErrQuarantined
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" || strictFrame(resp.Body, &out) != nil || out.Version != 1 {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" || strictFrame(resp.Body, &out) != nil || out.Version != 2 {
 		return agentResponse{}, ErrQuarantined
 	}
 	switch out.Code {
@@ -255,13 +255,16 @@ func (a *RemoteAgent) Fence(ctx context.Context, o Owner, l *Lease) (FenceProof,
 	r, e := a.call(ctx, agentRequest{Method: "fence", Owner: o, Lease: l})
 	return r.Fence, e
 }
-func (a *RemoteAgent) Configure(ctx context.Context, k Key, input io.Reader) (BootstrapProof, error) {
+func (a *RemoteAgent) Configure(ctx context.Context, lease Lease, input io.Reader) (BootstrapProof, error) {
+	if !validConfigureLease(lease) {
+		return BootstrapProof{}, ErrQuarantined
+	}
 	token, e := io.ReadAll(io.LimitReader(input, 4097))
 	defer wipe(token)
 	if e != nil || len(token) == 0 || len(token) > 4096 {
 		return BootstrapProof{}, ErrQuarantined
 	}
-	r, e := a.call(ctx, agentRequest{Method: "configure", Key: k, Token: token})
+	r, e := a.call(ctx, agentRequest{Method: "configure", Lease: &lease, Token: token})
 	return r.Bootstrap, e
 }
 func (a *RemoteAgent) Start(ctx context.Context, k Key) error {

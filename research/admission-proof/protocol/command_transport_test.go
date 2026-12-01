@@ -103,7 +103,7 @@ func TestCommandTransportRejectsAgentRoleAndTokenFrames(t *testing.T) {
 			case "token":
 				body = strings.TrimSuffix(body, "}") + `,"Token":"` + tokenCanary + `"}`
 			case "agent-route":
-				path = "/agent/v1"
+				path = "/agent/v2"
 			case "agent-method":
 				body = `{"Version":1,"Method":"start","Key":{"StoreID":"fixture-journal","Epoch":1,"LeaseID":"lease","RequestID":"request"}}`
 			case "oversize":
