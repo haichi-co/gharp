@@ -13,7 +13,6 @@ import (
 	"io"
 	"io/fs"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,7 +21,9 @@ import (
 )
 
 const (
-	defaultUpstream = "https://api.github.com"
+	// The only host that ever receives the App JWT. It is deliberately not
+	// configurable: a changed policy file must not be able to redirect it.
+	apiBase = "https://api.github.com"
 	// DefaultKeyEnv is the environment variable read when no key file is given.
 	DefaultKeyEnv = "GHARP_APP_PRIVATE_KEY"
 	inputLimit    = 64 << 10
@@ -41,9 +42,8 @@ var (
 
 // Policy is the reviewed, non-secret allowlist, keyed by numeric GitHub IDs.
 type Policy struct {
-	AppID           int64          `json:"appId"`
-	UpstreamAPIBase string         `json:"upstreamApiBase,omitempty"`
-	Installations   []Installation `json:"installations"`
+	AppID         int64          `json:"appId"`
+	Installations []Installation `json:"installations"`
 }
 
 type Installation struct {
@@ -81,14 +81,6 @@ func ParsePolicy(r io.Reader) (Policy, error) {
 }
 
 func (p *Policy) validate() error {
-	if p.UpstreamAPIBase == "" {
-		p.UpstreamAPIBase = defaultUpstream
-	}
-	u, err := url.Parse(p.UpstreamAPIBase)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" {
-		return errPolicy
-	}
-	p.UpstreamAPIBase = strings.TrimRight(p.UpstreamAPIBase, "/")
 	if p.AppID <= 0 || len(p.Installations) == 0 {
 		return errPolicy
 	}

@@ -50,6 +50,8 @@ gharp-ghapi -policy policy.json -listen 127.0.0.1:8081 -key-file /run/credential
 # without -key-file the key is read from GHARP_APP_PRIVATE_KEY (or -key-env NAME)
 ```
 
+The mediator sends the App JWT only to `https://api.github.com`. Neither the policy nor a flag can change that host; tests substitute the HTTP transport. The policy still grants repository access, so only reviewed changes may write it and the mediator's service account should have read-only access to the file.
+
 The policy is non-secret JSON, decoded strictly:
 
 ```json
@@ -68,6 +70,7 @@ Residual gates before any pilot:
 - Deny the manager's own network access to GitHub at the host. Without that, the fence covers only what the manager sends to the mediator, though its unregistered PEM still grants nothing.
 - Confirm live that GitHub enforces `repository_ids` and `permissions` on the minted token.
 - Restrict who can reach the listener. By design the mediator does not authenticate the manager, so any local process that reaches it can obtain the read-only token. Job runners must not.
+- Show that the manager recovers after a mediator restart once its cached token expires.
 - Re-audit the manager's GitHub calls on every pin bump.
 - Ghost registrations are no longer cleaned up by the manager. Cleanup rests on the broker's settlement path.
 
@@ -172,7 +175,7 @@ This shim does not intercept upstream GitHub-side ghost deletion, optional maint
 
 These are protocol roles. Exact UIDs, paths, instance namespace, admission IDs and credentials remain private configuration. A production Unix-socket implementation must pin socket ownership and authenticate peer UIDs (for example with Linux peer credentials), separate receipt submission from launch/agent capabilities, and reject oversized or version-mismatched frames. The Go method interfaces in this reference are trusted in-process calls, not authenticated messages. Their structs are not bearer capabilities or signatures.
 
-The upstream manager still pre-mints its own registration token before invoking `RUNNER_COMMAND`, and needs its existing App credential. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. The reference exercises synthetic adapters only.
+The upstream manager still requests a registration token before invoking `RUNNER_COMMAND` and needs an App credential to start. Give it only the unregistered PEM and point it at the [API mediator](#github-api-mediator-43), which alone holds the real App key and answers that request with a placeholder. Never give the manager the real key. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. The reference exercises synthetic adapters only.
 
 ## Journal and ownership
 

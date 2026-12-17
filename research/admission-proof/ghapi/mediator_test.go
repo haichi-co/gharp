@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,8 +33,8 @@ var testKey = func() *rsa.PrivateKey {
 	return k
 }()
 
-func testPolicy(base string) Policy {
-	return Policy{AppID: 7, UpstreamAPIBase: base, Installations: []Installation{
+func testPolicy() Policy {
+	return Policy{AppID: 7, Installations: []Installation{
 		{InstallationID: 11, OwnerID: 101, Owner: "acme", Repositories: []Repository{{ID: 1001, FullName: "acme/one"}, {ID: 1002, FullName: "acme/two"}}},
 		{InstallationID: 22, OwnerID: 202, Owner: "other", Repositories: []Repository{{ID: 2001, FullName: "other/repo"}}},
 	}}
@@ -121,12 +122,33 @@ func setup(t *testing.T) (*Mediator, *upstream, *strings.Builder) {
 	}))
 	t.Cleanup(server.Close)
 	logs := &strings.Builder{}
-	m, err := New(Config{Policy: testPolicy(server.URL), Key: testKey, Transport: server.Client().Transport, Now: u.now, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	m, err := New(Config{Policy: testPolicy(), Key: testKey, Transport: toFake(t, server), Now: u.now, Logger: slog.New(slog.NewTextHandler(logs, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return m, u, logs
 }
+
+// toFake stands in for api.github.com and fails on any other destination.
+func toFake(t *testing.T, server *httptest.Server) http.RoundTripper {
+	t.Helper()
+	target, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Scheme != "https" || r.URL.Host != "api.github.com" {
+			t.Error("unexpected destination", r.URL)
+		}
+		r = r.Clone(r.Context())
+		r.URL.Host, r.Host = target.Host, ""
+		return server.Client().Transport.RoundTrip(r)
+	})
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func do(m *Mediator, method, target, token, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, target, strings.NewReader(body))
@@ -237,8 +259,12 @@ func TestBroaderTokenDiscarded(t *testing.T) {
 		return map[string]any{"id": id, "full_name": name, "owner": map[string]any{"id": owner}}
 	}
 	for name, mutate := range map[string]func(map[string]any){
-		"write permission":   perms("administration", "write"),
-		"extra permission":   perms("contents", "read"),
+		"write permission": perms("administration", "write"),
+		"extra permission": perms("contents", "read"),
+		"empty extra":      perms("contents", ""),
+		"null extra": func(out map[string]any) {
+			out["permissions"] = map[string]any{"metadata": "read", "actions": "read", "administration": "read", "contents": nil}
+		},
 		"missing permission": func(out map[string]any) { delete(out["permissions"].(map[string]string), "actions") },
 		"no permissions":     func(out map[string]any) { delete(out, "permissions") },
 		"all repositories":   set("repository_selection", "all"),
@@ -269,7 +295,7 @@ func TestBroaderTokenDiscarded(t *testing.T) {
 func TestPolicyFailsClosed(t *testing.T) {
 	good := `{"appId":7,"installations":[{"installationId":11,"ownerId":101,"owner":"acme","repositories":[{"id":1,"fullName":"acme/one"}]}]}`
 	p, err := ParsePolicy(strings.NewReader(good))
-	if err != nil || p.UpstreamAPIBase != defaultUpstream {
+	if err != nil {
 		t.Fatal(err)
 	}
 	second := `,{"installationId":22,"ownerId":202,"owner":"b","repositories":[{"id":2,"fullName":"b/two"}]}]}`
@@ -286,9 +312,7 @@ func TestPolicyFailsClosed(t *testing.T) {
 		"duplicate key":        strings.Replace(good, `"appId":7`, `"appId":7,"AppID":8`, 1),
 		"trailing data":        good + `{}`,
 		"trailing brace":       good + `}`,
-		"plain http":           strings.Replace(good, `"appId":7`, `"appId":7,"upstreamApiBase":"http://api.github.com"`, 1),
-		"credentials in url":   strings.Replace(good, `"appId":7`, `"appId":7,"upstreamApiBase":"https://u:p@api.github.com"`, 1),
-		"url query":            strings.Replace(good, `"appId":7`, `"appId":7,"upstreamApiBase":"https://api.github.com?x=1"`, 1),
+		"configured upstream":  strings.Replace(good, `"appId":7`, `"appId":7,"upstreamApiBase":"https://example.test"`, 1),
 		"foreign owner":        strings.Replace(good, `"acme/one"`, `"other/one"`, 1),
 		"dot repository":       strings.Replace(good, `"acme/one"`, `"acme/.."`, 1),
 		"nested name":          strings.Replace(good, `"acme/one"`, `"acme/one/two"`, 1),

@@ -58,7 +58,6 @@ type Config struct {
 // to expire before it can read again.
 type Mediator struct {
 	appID         int64
-	base          string
 	installations map[int64]Installation
 	repositories  map[string]int64 // lower-case full name -> installation ID
 	key           *rsa.PrivateKey
@@ -97,7 +96,7 @@ func New(c Config) (*Mediator, error) {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
 	m := &Mediator{
-		appID: p.AppID, base: p.UpstreamAPIBase, key: c.Key, now: c.Now, log: c.Logger,
+		appID: p.AppID, key: c.Key, now: c.Now, log: c.Logger,
 		installations: map[int64]Installation{}, repositories: map[string]int64{},
 		minted: map[[sha256.Size]byte]grant{},
 		client: &http.Client{
@@ -210,7 +209,7 @@ func (m *Mediator) requestToken(ctx context.Context, in Installation) (string, t
 	if err != nil {
 		return "", time.Time{}, refused
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.base+"/app/installations/"+strconv.FormatInt(in.InstallationID, 10)+"/access_tokens", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiBase+"/app/installations/"+strconv.FormatInt(in.InstallationID, 10)+"/access_tokens", bytes.NewReader(body))
 	if err != nil {
 		return "", time.Time{}, refused
 	}
@@ -248,7 +247,8 @@ func (m *Mediator) requestToken(ctx context.Context, in Installation) (string, t
 		return "", time.Time{}, refused
 	}
 	for name, level := range out.Permissions {
-		if readPermissions[name] != level {
+		// Presence matters: an unknown name with "" or null must not match.
+		if want, ok := readPermissions[name]; !ok || level != want {
 			return "", time.Time{}, refused
 		}
 	}
@@ -328,7 +328,7 @@ func (m *Mediator) read(w http.ResponseWriter, r *http.Request, route, owner, na
 		message(w, http.StatusServiceUnavailable, "denied by gharp mediator: token is not live")
 		return
 	}
-	target := m.base + r.URL.Path
+	target := apiBase + r.URL.Path
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
