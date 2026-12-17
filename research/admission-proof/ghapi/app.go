@@ -77,11 +77,31 @@ func (a *App) JWT() (string, error) {
 	return signing + "." + enc.EncodeToString(signature), nil
 }
 
-// Call makes one request to api.github.com. It never retries. The response body
-// is returned only for the expected status and within the size cap.
+// DecodeResponse decodes a GitHub answer. Duplicate keys are rejected, and each
+// required key must be present (null is allowed), so that an omitted fact is
+// not read as its zero value.
+func DecodeResponse(raw []byte, dst any, required ...string) error {
+	var fields map[string]json.RawMessage
+	if uniqueKeys(json.NewDecoder(bytes.NewReader(raw))) != nil || json.Unmarshal(raw, &fields) != nil {
+		return ErrRefused
+	}
+	for _, key := range required {
+		if _, ok := fields[key]; !ok {
+			return ErrRefused
+		}
+	}
+	if json.Unmarshal(raw, dst) != nil {
+		return ErrRefused
+	}
+	return nil
+}
+
+// Call makes one request to api.github.com and does not retry it itself. The
+// response body is returned only for the expected status and within the size cap.
 func (a *App) Call(ctx context.Context, method, pathAndQuery, bearer string, body []byte, status int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, apiBase+pathAndQuery, bytes.NewReader(body))
-	if err != nil {
+	// The path cannot move the bearer to another host or port.
+	if err != nil || !strings.HasPrefix(pathAndQuery, "/") || req.URL.Host != strings.TrimPrefix(apiBase, "https://") || req.URL.User != nil {
 		return nil, ErrRefused
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)

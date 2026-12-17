@@ -109,7 +109,7 @@ func (g *github) RoundTrip(r *http.Request) (*http.Response, error) {
 				list = append(list, obj{"id": run})
 			}
 		}
-		out = obj{"workflow_runs": list}
+		out = obj{"total_count": len(g.runs[query.Get("status")]), "workflow_runs": list}
 	case strings.HasSuffix(path, "/jobs"):
 		route = "run-jobs"
 		if query.Get("filter") != "all" {
@@ -118,7 +118,7 @@ func (g *github) RoundTrip(r *http.Request) (*http.Response, error) {
 		run, _ := strconv.ParseInt(strings.Split(path, "/")[6], 10, 64)
 		page, _ := strconv.Atoi(query.Get("page"))
 		all := g.jobs[run]
-		out = obj{"jobs": append([]any{}, all[min((page-1)*100, len(all)):min(page*100, len(all))]...)}
+		out = obj{"total_count": len(all), "jobs": append([]any{}, all[min((page-1)*100, len(all)):min(page*100, len(all))]...)}
 	case path == "/repos/haichi-co/repo/actions/runners/registration-token":
 		route, status = "registration", http.StatusCreated
 		out = obj{"token": "registration-secret", "expires_at": now.Add(time.Hour)}
@@ -174,6 +174,29 @@ func fail(route string, status int) func(string, obj) (int, obj) {
 			return 0, nil
 		}
 		return status, obj{"message": "upstream-detail"}
+	}
+}
+
+// drop removes one field of one route's successful answer.
+func drop(route, key string) func(string, obj) (int, obj) {
+	return func(r string, out obj) (int, obj) {
+		if r != route {
+			return 0, nil
+		}
+		delete(out, key)
+		return http.StatusOK, out
+	}
+}
+
+func TestShortListsAreIncomplete(t *testing.T) {
+	for _, route := range []string{"runs", "run-jobs"} {
+		g := newGitHub(t)
+		g.runs["in_progress"], g.jobs[500] = []int64{500}, []any{jobAnswer(7, 500, "in_progress", 9, "runner")}
+		g.override = set(route, "total_count", 2)
+		scan, err := adapter(t, g, now).FindAssignments(context.Background(), id, 9, time.Time{})
+		if err != nil || scan.Complete || len(scan.Candidates) != 0 {
+			t.Error(route, scan, err)
+		}
 	}
 }
 
@@ -242,6 +265,11 @@ func TestFailuresAreUnavailableAndNeverRetried(t *testing.T) {
 		call   func(*ghrepo.Adapter) error
 		calls  int
 	}{
+		"suspension omitted":   {drop("installation", "suspended_at"), scope, 1},
+		"runner id omitted":    {drop("job", "runner_id"), job, 2},
+		"runner name omitted":  {drop("job", "runner_name"), job, 2},
+		"duplicate alias":      {set("job", "Runner_ID", 5), job, 2},
+		"run total omitted":    {drop("runs", "total_count"), scan, 2},
 		"not installed":        {fail("installation", 404), scope, 1},
 		"not selected":         {fail("token", 422), scope, 2},
 		"rate limited":         {fail("repository", 429), scope, 3},
@@ -281,7 +309,7 @@ func TestUntrustedIdentityMakesNoCall(t *testing.T) {
 	for name, c := range map[string]struct {
 		id    proof.Identity
 		clock time.Time
-	}{"other name": {other, now}, "other installation": {foreign, now}, "expired": {id, now.Add(24 * time.Hour)}} {
+	}{"not yet reviewed": {id, now.Add(-2 * time.Hour)}, "other name": {other, now}, "other installation": {foreign, now}, "expired": {id, now.Add(24 * time.Hour)}} {
 		g := newGitHub(t)
 		a := adapter(t, g, c.clock)
 		r := receipt()

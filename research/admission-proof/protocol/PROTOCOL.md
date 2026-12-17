@@ -80,7 +80,7 @@ No App, key, live GitHub call, egress rule or service installation is part of th
 
 `ghrepo` implements the gateway's `RepoAuthority` and `Issuer` against GitHub. It holds the App key **with write authority**, so it must run in a process apart from the upstream manager and the read-only mediator. It is a library: no broker service assembles it yet.
 
-Each operation mints a fresh token for one repository and nothing else. Nothing is cached or retried.
+Each operation mints a fresh token for one repository and nothing else. The adapter caches nothing and does not retry a failed call; Go's HTTP transport may still resend a GET after a reused connection breaks. A response that omits a required field or repeats a key is refused.
 
 | Operation | Credential and calls | Permissions beyond `metadata: read` |
 | --- | --- | --- |
@@ -99,13 +99,13 @@ Trust is an operator's recorded review, not an inspection. Repository fingerprin
   "reviewedAt": "2026-01-01T00:00:00Z", "expiresAt": "2026-02-01T00:00:00Z"}]}
 ```
 
-`Records.Policy` derives the gateway policy from this file, and the adapter reports the digest of the matching record. An identity without a current exact record makes no GitHub call. **A workflow, branch protection or settings change after the review is not detected.** Only expiry forces another look, so keep it short, and remove the record to revoke. Load the adapter and the policy from the same file; a record changed on one side only is denied.
+`Records.Policy` derives the gateway policy from this file, and the adapter reports the digest of the matching record. An identity without an exact record that is between `reviewedAt` and `expiresAt` makes no GitHub call. **A workflow, branch protection or settings change after the review is not detected.** Only expiry forces another look, so keep it short, and remove the record to revoke. Load the adapter and the policy from the same file; a record changed on one side only is denied.
 
 Installing the App on a repository is what enrolls it. The adapter therefore reports a repository runner as allowed for a repository selected in an active installation, and reads no runner policy setting. Repositories without the App keep using whatever runners they have. An optional fallback to those runners after a timeout is not part of this adapter.
 
 ### Assignment scan limits
 
-A scan uses at most 10 list requests and examines at most 1000 jobs. Over budget it reports incomplete with no candidates, so the lease stays held. Four requests go to the run lists, so a repository with more than about six active runs cannot complete a scan. A run that already finished is not searched; its signed completion event settles that job. Run creation time is not filtered, because a job can queue long before its runner registers.
+A scan uses at most 10 list requests and examines at most 1000 jobs. Over budget, or when the entries seen differ from GitHub's `total_count`, it reports incomplete with no candidates, so nothing is bound from that scan. Four requests go to the run lists, so a repository with more than about six active runs cannot complete a scan. A run that already finished is not searched, so `Complete` covers active runs only. If a job finished and its webhooks were lost, the scan does not bind it: the gateway treats that the same as an incomplete scan, the assignment wait drains the lease, and release still needs `ExitProof`. Run creation time is not filtered, because a job can queue long before its runner registers.
 
 ### Pilot gates
 
@@ -215,7 +215,7 @@ This shim does not intercept upstream GitHub-side ghost deletion, optional maint
 
 These are protocol roles. Exact UIDs, paths, instance namespace, admission IDs and credentials remain private configuration. A production Unix-socket implementation must pin socket ownership and authenticate peer UIDs (for example with Linux peer credentials), separate receipt submission from launch/agent capabilities, and reject oversized or version-mismatched frames. The Go method interfaces in this reference are trusted in-process calls, not authenticated messages. Their structs are not bearer capabilities or signatures.
 
-The upstream manager still requests a registration token before invoking `RUNNER_COMMAND` and needs an App credential to start. Give it only the unregistered PEM and point it at the [API mediator](#github-api-mediator-43), which alone holds the real App key and answers that request with a placeholder. Never give the manager the real key. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. The reference exercises synthetic adapters only.
+The upstream manager still requests a registration token before invoking `RUNNER_COMMAND` and needs an App credential to start. Give it only the unregistered PEM and point it at the [API mediator](#github-api-mediator-43), which holds the App key on the manager's behalf and answers that request with a placeholder. The [repository adapter](#github-repository-adapter-45) is the other holder of the key, in its own process. Never give the manager the real key. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. The reference exercises synthetic adapters only.
 
 ## Journal and ownership
 

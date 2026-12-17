@@ -82,7 +82,8 @@ func New(c Config) (*Adapter, error) {
 // trusted returns the current record that names exactly this identity.
 func (a *Adapter) trusted(id proof.Identity) (Record, error) {
 	r, ok := a.records[id.RepoID]
-	if !ok || r.identity() != id || !a.now().Before(r.ExpiresAt) {
+	now := a.now()
+	if !ok || r.identity() != id || now.Before(r.ReviewedAt) || !now.Before(r.ExpiresAt) {
 		return Record{}, errUntrusted
 	}
 	return r, nil
@@ -105,9 +106,9 @@ func (a *Adapter) token(ctx context.Context, id proof.Identity, permissions map[
 	return token.Value, nil
 }
 
-func (a *Adapter) get(ctx context.Context, path, bearer string, dst any) error {
+func (a *Adapter) get(ctx context.Context, path, bearer string, dst any, required ...string) error {
 	raw, err := a.app.Call(ctx, http.MethodGet, path, bearer, nil, http.StatusOK)
-	if err != nil || json.Unmarshal(raw, dst) != nil {
+	if err != nil || ghapi.DecodeResponse(raw, dst, required...) != nil {
 		return errUnavailable
 	}
 	return nil
@@ -139,7 +140,7 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 		Selection   string     `json:"repository_selection"`
 		SuspendedAt *time.Time `json:"suspended_at"`
 	}
-	if err = a.get(ctx, "/app/installations/"+strconv.FormatInt(id.InstallationID, 10), jwt, &install); err != nil {
+	if err = a.get(ctx, "/app/installations/"+strconv.FormatInt(id.InstallationID, 10), jwt, &install, "suspended_at"); err != nil {
 		return none, err
 	}
 	token, err := a.token(ctx, id, readScope)
@@ -187,6 +188,15 @@ type job struct {
 	Labels     []string `json:"labels"`
 }
 
+// decodeJob requires GitHub to state the runner, even when there is none.
+func decodeJob(raw []byte) (job, error) {
+	var v job
+	if ghapi.DecodeResponse(raw, &v, "runner_id", "runner_name") != nil {
+		return job{}, errUnavailable
+	}
+	return v, nil
+}
+
 // observation reports a job GitHub returned for this repository. The App and
 // installation are those that just minted the single-repository token.
 func (a *Adapter) observation(id proof.Identity, v job, at time.Time) (protocol.JobObservation, error) {
@@ -211,11 +221,12 @@ func (a *Adapter) ObserveJob(ctx context.Context, id proof.Identity, jobID int64
 	if err != nil {
 		return none, err
 	}
-	var v job
-	if err = a.get(ctx, "/repos/"+id.FullName+"/actions/jobs/"+strconv.FormatInt(jobID, 10), token, &v); err != nil {
+	var raw json.RawMessage
+	if err = a.get(ctx, "/repos/"+id.FullName+"/actions/jobs/"+strconv.FormatInt(jobID, 10), token, &raw); err != nil {
 		return none, err
 	}
-	if v.ID != jobID {
+	v, err := decodeJob(raw)
+	if err != nil || v.ID != jobID {
 		return none, errUnavailable
 	}
 	return a.observation(id, v, at)
@@ -223,8 +234,9 @@ func (a *Adapter) ObserveJob(ctx context.Context, id proof.Identity, jobID int64
 
 // FindAssignments looks for the runner among the jobs of active runs. It does
 // not filter by time, because a job may have queued long before the runner
-// registered. A scan over budget is incomplete and carries no candidates. A job
-// whose run already finished is left to its signed completion event.
+// registered. A scan over budget, or one that did not see as many entries as
+// GitHub counted, is incomplete and carries no candidates. Runs that already
+// finished are not searched, so their jobs are not bound by a scan.
 func (a *Adapter) FindAssignments(ctx context.Context, id proof.Identity, runnerID int64, _ time.Time) (protocol.AssignmentScan, error) {
 	var none protocol.AssignmentScan
 	at := a.now().UTC()
@@ -241,50 +253,63 @@ func (a *Adapter) FindAssignments(ctx context.Context, id proof.Identity, runner
 	var runs []int64
 	seen := map[int64]bool{}
 	for _, status := range activeRuns {
+		listed := map[int64]bool{}
 		for page := 1; ; page++ {
 			if pages++; pages > scanPages {
 				return incomplete, nil
 			}
 			var out struct {
-				Runs []struct {
+				Total int `json:"total_count"`
+				Runs  []struct {
 					ID int64 `json:"id"`
 				} `json:"workflow_runs"`
 			}
 			query := "?status=" + status + "&per_page=" + strconv.Itoa(pageSize) + "&page=" + strconv.Itoa(page)
-			if a.get(ctx, base+query, token, &out) != nil || out.Runs == nil {
+			if a.get(ctx, base+query, token, &out, "total_count") != nil || out.Runs == nil {
 				return none, errUnavailable
 			}
 			for _, run := range out.Runs {
 				if run.ID <= 0 {
 					return none, errUnavailable
 				}
+				listed[run.ID] = true
 				if !seen[run.ID] {
 					seen[run.ID] = true
 					runs = append(runs, run.ID)
 				}
 			}
-			if len(out.Runs) < pageSize {
+			if len(out.Runs) < pageSize || len(listed) >= out.Total {
+				if len(listed) != out.Total {
+					return incomplete, nil
+				}
 				break
 			}
 		}
 	}
 	scan := protocol.AssignmentScan{Complete: true, ObservedAt: at}
 	for _, run := range runs {
+		listed := map[int64]bool{}
 		for page := 1; ; page++ {
 			if pages++; pages > scanPages {
 				return incomplete, nil
 			}
 			var out struct {
-				Jobs []job `json:"jobs"`
+				Total int               `json:"total_count"`
+				Jobs  []json.RawMessage `json:"jobs"`
 			}
 			path := base + "/" + strconv.FormatInt(run, 10) + "/jobs?filter=all&per_page=" + strconv.Itoa(pageSize) + "&page=" + strconv.Itoa(page)
-			if a.get(ctx, path, token, &out) != nil || out.Jobs == nil {
+			if a.get(ctx, path, token, &out, "total_count") != nil || out.Jobs == nil {
 				return none, errUnavailable
 			}
 			if examined += len(out.Jobs); examined > scanJobs {
 				return incomplete, nil
 			}
-			for _, v := range out.Jobs {
+			for _, raw := range out.Jobs {
+				v, err := decodeJob(raw)
+				if err != nil || v.ID <= 0 {
+					return none, errUnavailable
+				}
+				listed[v.ID] = true
 				if v.RunnerID != runnerID {
 					continue
 				}
@@ -294,7 +319,10 @@ func (a *Adapter) FindAssignments(ctx context.Context, id proof.Identity, runner
 				}
 				scan.Candidates = append(scan.Candidates, observed)
 			}
-			if len(out.Jobs) < pageSize {
+			if len(out.Jobs) < pageSize || len(listed) >= out.Total {
+				if len(listed) != out.Total {
+					return incomplete, nil
+				}
 				break
 			}
 		}
@@ -319,7 +347,7 @@ func (a *Adapter) Mint(ctx context.Context, r protocol.Receipt) (protocol.Secret
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	if err != nil || json.Unmarshal(raw, &out) != nil || out.Token == "" || !out.ExpiresAt.After(a.now()) {
+	if err != nil || ghapi.DecodeResponse(raw, &out) != nil || out.Token == "" || !out.ExpiresAt.After(a.now()) {
 		return none, errUnavailable
 	}
 	return protocol.Secret{Value: []byte(out.Token), ExpiresAt: out.ExpiresAt}, nil
