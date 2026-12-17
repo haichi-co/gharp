@@ -36,6 +36,8 @@ type Record struct {
 
 // Records is the reviewed, non-secret file of manual trust records.
 type Records struct {
+	// Version orders policy installs. The gateway only accepts a higher one.
+	Version      uint64   `json:"version"`
 	AppID        int64    `json:"appId"`
 	Repositories []Record `json:"repositories"`
 }
@@ -65,7 +67,7 @@ func ParseRecords(in io.Reader) (Records, error) {
 }
 
 func (r Records) validate() error {
-	if r.AppID <= 0 {
+	if r.Version == 0 || r.AppID <= 0 {
 		return errRecords
 	}
 	ids, names := map[int64]bool{}, map[string]bool{}
@@ -85,13 +87,12 @@ func (r Records) validate() error {
 
 // Policy derives the gateway policy from the records, so the two cannot
 // disagree unless one is replaced without the other. No records admits nothing.
-func (r Records) Policy(version uint64) protocol.RepoPolicy {
-	p := protocol.RepoPolicy{Version: version}
+// Each entry expires with its record, so the policy as a whole does not: an
+// empty or fully expired list is a valid policy that denies everything.
+func (r Records) Policy() protocol.RepoPolicy {
+	p := protocol.RepoPolicy{Version: r.Version, ExpiresAt: time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)}
 	for _, v := range r.Repositories {
-		p.Entries = append(p.Entries, protocol.RepoTrust{Identity: v.identity(), Digest: v.Digest(), ExpiresAt: v.ExpiresAt.UTC()})
-		if v.ExpiresAt.After(p.ExpiresAt) {
-			p.ExpiresAt = v.ExpiresAt.UTC()
-		}
+		p.Entries = append(p.Entries, protocol.RepoTrust{Identity: v.identity(), Digest: v.Digest(), ExpiresAt: v.ExpiresAt.UTC(), ReviewedAt: v.ReviewedAt.UTC()})
 	}
 	return p
 }

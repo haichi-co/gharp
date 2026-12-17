@@ -147,10 +147,21 @@ func uniqueKeys(d *json.Decoder) error {
 	return err
 }
 
-// LoadKey reads the App private key from a file, or from the named environment
-// variable when file is empty. The variable is removed from this process's
-// environment after it is read. Errors never include key material.
+// LoadKey reads the App private key with ReadSecret. Errors never include key
+// material.
 func LoadKey(file, env string) (*rsa.PrivateKey, error) {
+	raw, err := ReadSecret(file, env)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(raw)
+	return parseKey(raw)
+}
+
+// ReadSecret reads one bounded secret from a file that only its owner can read,
+// or from the named environment variable when file is empty. The variable is
+// removed from this process's environment after it is read.
+func ReadSecret(file, env string) ([]byte, error) {
 	if (file == "") == (env == "") {
 		return nil, errKey
 	}
@@ -174,11 +185,11 @@ func LoadKey(file, env string) (*rsa.PrivateKey, error) {
 			return nil, errKey
 		}
 	}
-	defer clear(raw)
-	if len(raw) > inputLimit {
+	if len(raw) == 0 || len(raw) > inputLimit {
+		clear(raw)
 		return nil, errKey
 	}
-	return parseKey(raw)
+	return raw, nil
 }
 
 // keyFileAllowed accepts a regular file or a named pipe (secret managers mount
