@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,7 +72,9 @@ type env struct {
 
 	mu        sync.Mutex
 	forwarded []string // Bodies the manager received.
-	launches  []error
+	// overridden counts denying GitHub answers actually served.
+	overridden atomic.Int64
+	launches   []error
 }
 
 func newEnv(t *testing.T) *env {
@@ -320,6 +323,7 @@ func (e *env) override(route string, status int, fields object) {
 		if r != route {
 			return 0, nil
 		}
+		e.overridden.Add(1)
 		code := status
 		if code == 0 {
 			code = http.StatusOK
@@ -411,6 +415,25 @@ func TestAllowAdmitsLaunchesOnceAndBinds(t *testing.T) {
 	}
 }
 
+// restart installs the current records under a new version.
+func (e *env) restart() {
+	e.t.Helper()
+	e.stop()
+	e.records.Version++
+	e.writeRecords()
+	e.start()
+}
+
+// record adds the missing manual record for one repository.
+func record(repo fixture.Repo) func(*env) {
+	return func(e *env) {
+		now := time.Now().UTC()
+		e.records.Repositories = append(e.records.Repositories, ghrepo.Record{InstallationID: repo.InstallationID, OwnerID: repo.OwnerID,
+			RepositoryID: repo.ID, FullName: repo.FullName, ReviewedBy: "operator", ReviewedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour)})
+		e.restart()
+	}
+}
+
 func TestDenyMatrix(t *testing.T) {
 	missingLabel := labels[:3]
 	noLabelBody := fixture.JSON(event("queued", mainRepo, object{"id": 1, "labels": missingLabel}))
@@ -421,13 +444,14 @@ func TestDenyMatrix(t *testing.T) {
 		prepare func(*env)
 		status  int
 		asked   bool // Whether GitHub is consulted before denying.
-		// Admitted afterwards: the same job once the condition is lifted, or
-		// the control repository where only a new record could lift it.
+		// Admitted afterwards: the same job once the GitHub condition is lifted,
+		// or a second job in the same repository once lift changes its record.
 		sameJob bool
+		lift    func(*env)
 	}{
 		"bad signature":         {secret: "wrong-secret", status: 401, sameJob: true},
 		"unlisted organization": {repo: otherOrg, status: 200},
-		"unlisted repository":   {repo: unlisted, status: 200},
+		"unlisted repository":   {repo: unlisted, status: 200, lift: record(unlisted)},
 		"internal visibility": {prepare: func(e *env) { e.override("repository", 0, object{"visibility": "internal"}) },
 			status: 200, asked: true, sameJob: true},
 		"public visibility": {prepare: func(e *env) { e.override("repository", 0, object{"private": false, "visibility": "public"}) },
@@ -445,10 +469,25 @@ func TestDenyMatrix(t *testing.T) {
 			if code := e.send("installation_repositories", "removal", webhookSecret, fixture.JSON(removal)); code != 200 {
 				e.t.Fatal("removal", code)
 			}
-		}, status: 200},
-		"expired record":          {repo: expired, status: 200},
-		"not yet reviewed record": {repo: future, status: 503},
-		"missing pilot label":     {body: noLabelBody, status: 200, sameJob: true},
+		}, status: 200, lift: func(e *env) {
+			e.restart() // A newer version alone must not lift the revocation.
+			if code := e.send("workflow_job", "unrelated", webhookSecret, queued(mainRepo, 3)); code != 200 {
+				e.t.Fatal("unrelated version lifted revocation", code)
+			}
+			e.assertNothing()
+			e.records.Repositories[0].ReviewedBy = "second reviewer"
+			e.restart()
+			e.restart() // The lifted revocation stays lifted.
+		}},
+		"expired record": {repo: expired, status: 200, lift: func(e *env) {
+			e.records.Repositories[2].ExpiresAt = time.Now().UTC().Add(time.Hour)
+			e.restart()
+		}},
+		"not yet reviewed record": {repo: future, status: 503, lift: func(e *env) {
+			e.records.Repositories[3].ReviewedAt = time.Now().UTC().Add(-time.Minute)
+			e.restart()
+		}},
+		"missing pilot label": {body: noLabelBody, status: 200, sameJob: true},
 		"pilot label gone at GitHub": {prepare: func(e *env) { e.override("job", 0, object{"labels": missingLabel}) },
 			status: 200, asked: true, sameJob: true},
 		"newly installed without record": {repo: newInstal, prepare: func(e *env) {
@@ -456,13 +495,13 @@ func TestDenyMatrix(t *testing.T) {
 			if code := e.send("installation", "created", webhookSecret, fixture.JSON(created)); code != 200 {
 				e.t.Fatal("created", code)
 			}
-		}, status: 200},
+		}, status: 200, lift: record(newInstal)},
 		"newly added without record": {repo: unlisted, prepare: func(e *env) {
 			added := object{"action": "added", "installation": object{"id": 30}, "repositories_added": []any{object{"id": unlisted.ID, "full_name": unlisted.FullName}}}
 			if code := e.send("installation_repositories", "added", webhookSecret, fixture.JSON(added)); code != 200 {
 				e.t.Fatal("added", code)
 			}
-		}, status: 200},
+		}, status: 200, lift: record(unlisted)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
@@ -486,11 +525,18 @@ func TestDenyMatrix(t *testing.T) {
 				t.Error("GitHub calls", e.github.Calls())
 			}
 			e.assertNothing()
-			// Positive control in the same broker.
+			if c.asked && e.overridden.Load() == 0 {
+				t.Error("the denying GitHub answer was never served", e.github.Calls())
+			}
+			// Positive control: lift only the stated condition.
 			e.restoreGitHub()
 			repo, job := control, int64(2)
-			if c.sameJob {
+			switch {
+			case c.sameJob:
 				repo, job = mainRepo, 1
+			case c.lift != nil:
+				c.lift(e)
+				repo = c.repo
 			}
 			body := queued(repo, job)
 			if code := e.send("workflow_job", "control", webhookSecret, body); code != http.StatusAccepted {
@@ -614,6 +660,9 @@ func TestStartupFailsClosed(t *testing.T) {
 		{"expired certificate", "command certificates", func() {
 			e.config.Command.TLS.Cert, e.config.Command.TLS.Key, _ = e.ca.Write(t, e.dir, "old", e.ca.ExpiredLeaf(t, "broker.test"))
 		}},
+		{"client-only server certificate", "command certificates", func() {
+			e.config.Command.TLS.Cert, e.config.Command.TLS.Key, _ = e.ca.Write(t, e.dir, "clientonly", e.ca.ClientOnlyLeaf(t, "broker.test"))
+		}},
 		{"agent is manager", "names the manager", func() { e.config.Agent.TLS = e.tls("dual", "manager.test", "agent.test") }},
 		{"agent plaintext", "agent endpoint", func() { e.config.Agent.URL = "http://127.0.0.1:1" }},
 		{"unspecified bind", "listener", func() { e.config.Command.Listen = "0.0.0.0:0" }},
@@ -655,10 +704,16 @@ func TestStartupFailsClosed(t *testing.T) {
 	}
 	e.assertLaunched(mainRepo, 1, body)
 
-	// A second instance stops at the listeners and does not fence the first.
-	if err := e.tryStart(); err == nil || !strings.Contains(err.Error(), "listener") {
+	// A second instance with its own listeners and a different pin must stop
+	// before recovery, so the first keeps its epoch.
+	serving := e.config
+	e.config.Webhook.Listen, e.config.Command.Listen, e.config.Reconciler.Listen = freeAddress(t), freeAddress(t), freeAddress(t)
+	e.config.Image = "ghcr.io/example/other@sha256:" + strings.Repeat("d", 64)
+	first := e.broker
+	if err := e.tryStart(); err == nil || !strings.Contains(err.Error(), "another instance") {
 		t.Fatal("second instance", err)
 	}
+	e.broker, e.config = first, serving
 	e.finishJob()
 }
 

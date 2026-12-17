@@ -125,7 +125,7 @@ gharp-broker -config broker.json -provision   # once; refuses an existing path
 gharp-broker -config broker.json              # serves an existing store only
 ```
 
-The configuration is strict JSON: unknown keys, duplicate keys and case aliases are refused. It holds no secret. Relative paths resolve from the working directory.
+The configuration is strict JSON: unknown keys and duplicate keys, including ones that differ only in case, are refused. It holds no secret. Relative paths resolve from the working directory.
 
 ```json
 {"store": {"path": "/var/lib/gharp/broker.db", "id": "broker-1"},
@@ -154,6 +154,10 @@ Secret files must grant nothing to group or others on Unix. Environment secrets 
 Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot settle keeps the whole service down, lifecycle webhooks included. Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
 
 **Changed records need a higher `version`.** An unchanged restart keeps the stored policy, which `DurableGateway.Installed` reads without altering it. Any difference at the same or a lower version is treated as poison by `ReplacePolicy`: the start fails, the stored policy is cleared and known receipts are revoked. An empty record list is valid and admits nothing; raise `version` when removing records.
+
+**A revocation from a removal or suspension webhook outlives version changes.** It lapses only when a newer policy re-reviews, in place, every record it covers (a changed digest). An installation-wide revocation therefore needs all of that installation's records re-reviewed in the same version. A record that is removed and added back stays revoked until a later version changes it.
+
+A lifetime lock beside the store admits one instance. Manager-facing certificates must permit server authentication and the agent certificate client authentication. Role separation still depends on issuing distinct identities.
 
 A record that is not yet reviewed is part of the derived policy, but the adapter refuses it without calling GitHub, and the delivery is answered 503. A newly installed App or newly added repository has no record and is denied without a GitHub call.
 

@@ -224,6 +224,14 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 			for i := range p.Entries {
 				p.Entries[i].ExpiresAt = p.Entries[i].ExpiresAt.UTC()
 			}
+			// A newer version alone does not lift a revocation.
+			for key := range gate.Revocations {
+				if rereviewed(old, p.Entries, key) {
+					delete(gate.Revocations, key)
+				} else {
+					gate.Revocations[key] = p.Version
+				}
+			}
 			gate.Policy = &p
 		} else {
 			gate.Policy = nil
@@ -246,6 +254,25 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 		return ErrQuarantined
 	}
 	return nil
+}
+
+// rereviewed reports whether every new entry that a revocation covers replaces
+// an entry of the stored policy with a different trust digest.
+func rereviewed(old *RepoPolicy, next []RepoTrust, key string) bool {
+	covered := false
+	for _, entry := range next {
+		id := entry.Identity
+		if key != scopeKey(id.InstallationID, 0) && key != scopeKey(id.InstallationID, id.RepoID) {
+			continue
+		}
+		if old == nil || !slices.ContainsFunc(old.Entries, func(v RepoTrust) bool {
+			return v.Identity.InstallationID == id.InstallationID && v.Identity.RepoID == id.RepoID && v.Digest != entry.Digest
+		}) {
+			return false
+		}
+		covered = true
+	}
+	return covered
 }
 
 // Installed reports whether exactly this policy, at this version, is the one

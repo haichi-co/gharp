@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log"
@@ -63,6 +64,7 @@ type Broker struct {
 	servers []*http.Server // In shutdown order: ingress first.
 	agent   *protocol.RemoteAgent
 	store   *protocol.Store
+	lock    io.Closer
 }
 
 // Start loads every input, recovers the existing store and serves. Any failure
@@ -101,15 +103,15 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if len(webhookSecret) == 0 {
 		return fail("webhook secret")
 	}
-	command, err := c.Command.TLS.transport(serverTimeout)
+	command, err := c.Command.TLS.transport(serverTimeout, x509.ExtKeyUsageServerAuth)
 	if err != nil {
 		return fail("command certificates")
 	}
-	reconciler, err := c.Reconciler.TLS.transport(serverTimeout)
+	reconciler, err := c.Reconciler.TLS.transport(serverTimeout, x509.ExtKeyUsageServerAuth)
 	if err != nil {
 		return fail("reconciler certificates")
 	}
-	supervisorTLS, err := c.Agent.TLS.transport(effectTimeout)
+	supervisorTLS, err := c.Agent.TLS.transport(effectTimeout, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return fail("agent certificates")
 	}
@@ -144,8 +146,12 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if b.store, err = protocol.Open(ctx, c.Store.Path, c.Store.ID); err != nil {
 		return abort("store")
 	}
-	// Bind before recovery takes a new epoch, so that a second instance fails
-	// here without fencing the first. Nothing is accepted until Serve.
+	// Recovery takes a new epoch and drains, so only one instance may reach it,
+	// whatever its listeners or configuration say.
+	if b.lock, err = protocol.LockService(c.Store.Path); err != nil {
+		return abort("another instance holds the store")
+	}
+	// Nothing is accepted until Serve.
 	for _, address := range []string{c.Webhook.Listen, c.Command.Listen, c.Reconciler.Listen} {
 		l, listenErr := ghapi.Listen(address)
 		if listenErr != nil {
@@ -252,5 +258,8 @@ func (b *Broker) release() {
 	}
 	if b.store != nil {
 		_ = b.store.Close()
+	}
+	if b.lock != nil { // Last, after the store is closed.
+		_ = b.lock.Close()
 	}
 }

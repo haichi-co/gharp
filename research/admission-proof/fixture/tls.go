@@ -38,6 +38,13 @@ func (c CA) Leaf(t testing.TB, name string) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key}
 }
 
+// ClientOnlyLeaf is a current leaf that may not serve TLS.
+func (c CA) ClientOnlyLeaf(t testing.TB, name string) tls.Certificate {
+	t.Helper()
+	key, cert := certificate(t, &x509.Certificate{DNSNames: []string{name}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, c.cert, c.key)
+	return tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key}
+}
+
 // ExpiredLeaf is a leaf whose validity has ended.
 func (c CA) ExpiredLeaf(t testing.TB, name string) tls.Certificate {
 	t.Helper()

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"gharp.local/admissionproof/ghapi"
@@ -100,7 +101,7 @@ func (c Config) validate() error {
 }
 
 // transport loads one TLS side and refuses a certificate outside its validity.
-func (t TLS) transport(timeout time.Duration) (protocol.TransportConfig, error) {
+func (t TLS) transport(timeout time.Duration, usage x509.ExtKeyUsage) (protocol.TransportConfig, error) {
 	var none protocol.TransportConfig
 	key, err := ghapi.ReadSecret(t.Key, "")
 	if err != nil {
@@ -117,6 +118,11 @@ func (t TLS) transport(timeout time.Duration) (protocol.TransportConfig, error) 
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if now := time.Now(); err != nil || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return none, errConfig
+	}
+	// A certificate restricted to the other role would only fail at handshake.
+	restricted := len(leaf.ExtKeyUsage)+len(leaf.UnknownExtKeyUsage) > 0
+	if restricted && !slices.Contains(leaf.ExtKeyUsage, usage) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
 		return none, errConfig
 	}
 	pair.Leaf = leaf

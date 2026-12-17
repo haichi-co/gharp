@@ -140,6 +140,20 @@ func agentLock(path string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// LockService holds an exclusive lifetime lock beside path, so that a second
+// service instance stops before it takes over the store.
+func LockService(path string) (io.Closer, error) {
+	canonical, err := canonicalAgentPath(path + ".service")
+	if err != nil {
+		return nil, err
+	}
+	f, err := agentLock(canonical)
+	if err != nil {
+		return nil, err // Never a typed nil in the interface.
+	}
+	return f, nil
+}
 func ProvisionAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, now func() time.Time, timeout time.Duration) (*DurableAgent, error) {
 	return openAgent(ctx, path, id, p, b, now, timeout, true)
 }
