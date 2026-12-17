@@ -87,13 +87,12 @@ func (r Records) validate() error {
 
 // Policy derives the gateway policy from the records, so the two cannot
 // disagree unless one is replaced without the other. No records admits nothing.
+// Each entry expires with its record, so the policy as a whole does not: an
+// empty or fully expired list is a valid policy that denies everything.
 func (r Records) Policy() protocol.RepoPolicy {
-	p := protocol.RepoPolicy{Version: r.Version}
+	p := protocol.RepoPolicy{Version: r.Version, ExpiresAt: time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)}
 	for _, v := range r.Repositories {
 		p.Entries = append(p.Entries, protocol.RepoTrust{Identity: v.identity(), Digest: v.Digest(), ExpiresAt: v.ExpiresAt.UTC()})
-		if v.ExpiresAt.After(p.ExpiresAt) {
-			p.ExpiresAt = v.ExpiresAt.UTC()
-		}
 	}
 	return p
 }

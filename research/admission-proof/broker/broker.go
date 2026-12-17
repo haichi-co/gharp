@@ -160,10 +160,15 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if err != nil {
 		return abort("recovery")
 	}
-	// The stored policy cannot be read back, and the gateway treats any version
-	// that is not higher as poison. Every start therefore needs a new version.
-	if err = gate.ReplacePolicy(ctx, records.Policy()); err != nil {
-		return abort("policy (the records version must be higher than at the last start)")
+	// An unchanged restart keeps the stored policy. Anything else must carry a
+	// higher version, or the gateway clears the policy as poison.
+	policy := records.Policy()
+	installed, err := gate.Installed(ctx, policy)
+	if err == nil && !installed {
+		err = gate.ReplacePolicy(ctx, policy)
+	}
+	if err != nil {
+		return abort("policy (changed records need a higher version)")
 	}
 	launcher, err := protocol.NewCommandAdapter(supervisor, c.Namespace)
 	if err != nil {

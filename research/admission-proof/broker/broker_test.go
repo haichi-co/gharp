@@ -533,14 +533,26 @@ func TestRestartKeepsReplayHistory(t *testing.T) {
 	}
 }
 
-// The gateway offers no way to read the installed policy, so a start with an
-// unchanged records version fails closed (see PROTOCOL.md).
-func TestRestartNeedsNewRecordsVersion(t *testing.T) {
+func TestRestartKeepsUnchangedPolicy(t *testing.T) {
 	e := newEnv(t)
 	e.start()
 	e.stop()
+	e.start() // Same records, same version.
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.assertLaunched(mainRepo, 1, body)
+}
+
+func TestChangedRecordsNeedNewVersion(t *testing.T) {
+	e := newEnv(t)
+	e.start()
+	e.stop()
+	e.records.Repositories[0].ReviewedBy = "another reviewer"
+	e.writeRecords()
 	if err := e.tryStart(); err == nil || !strings.Contains(err.Error(), "policy") {
-		t.Fatal("same version served", err)
+		t.Fatal("changed records served at the same version", err)
 	}
 	e.assertClosed()
 	e.records.Version = 2
@@ -551,6 +563,19 @@ func TestRestartNeedsNewRecordsVersion(t *testing.T) {
 		t.Fatal(code)
 	}
 	e.assertLaunched(mainRepo, 1, body)
+}
+
+func TestEmptyRecordsServeAndAdmitNothing(t *testing.T) {
+	e := newEnv(t)
+	e.records.Repositories = nil
+	e.writeRecords()
+	e.start()
+	if code := e.send("workflow_job", "d1", webhookSecret, queued(mainRepo, 1)); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	if len(e.received()) != 0 || e.github.Count("/registration-token") != 0 {
+		t.Fatal("admitted with no records")
+	}
 }
 
 func (e *env) assertClosed() {
@@ -599,7 +624,6 @@ func TestStartupFailsClosed(t *testing.T) {
 		{"mutable image", "recovery", func() { e.config.Image = "runner:latest" }},
 		{"remote manager", "configuration", func() { e.config.Webhook.Manager = "http://192.0.2.1:8080" }},
 		{"manager with path", "configuration", func() { e.config.Webhook.Manager += "/elsewhere" }},
-		{"empty records", "policy", func() { e.records.Repositories = nil; e.writeRecords() }},
 	} {
 		e.config, e.records = good, records
 		e.writeRecords()

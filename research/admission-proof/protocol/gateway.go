@@ -248,6 +248,26 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 	return nil
 }
 
+// Installed reports whether exactly this policy, at this version, is the one
+// stored. A service that restarts uses it to avoid replacing a policy with
+// itself, which ReplacePolicy rejects as poison. It changes nothing.
+func (g *DurableGateway) Installed(ctx context.Context, p RepoPolicy) (bool, error) {
+	found := false
+	err := g.store.change(ctx, &g.owner, func(st *state) error {
+		gate := st.Gateway
+		if gate == nil || gate.ConfigDigest != g.configDigest {
+			return ErrStore
+		}
+		old := gate.Policy
+		found = old != nil && old.Version == p.Version && gate.Revision == p.Version && old.ExpiresAt.Equal(p.ExpiresAt) &&
+			slices.EqualFunc(old.Entries, p.Entries, func(a, b RepoTrust) bool {
+				return a.Identity == b.Identity && a.Digest == b.Digest && a.ExpiresAt.Equal(b.ExpiresAt)
+			})
+		return nil
+	})
+	return found, err
+}
+
 func (g *DurableGateway) trust(st *state, id proof.Identity) (RepoTrust, bool) {
 	p := st.Gateway
 	if p == nil || p.ConfigDigest != g.configDigest || p.Policy == nil || !g.now().Before(p.Policy.ExpiresAt) {
