@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	proof "gharp.local/admissionproof"
@@ -57,7 +58,7 @@ func validGatewayState(g *gatewayState) bool {
 		}
 	}
 	for id, d := range g.Deliveries {
-		if len(id) == 0 || len(id) > 128 || g.Ingress[id] != d.Digest || !digest.MatchString(d.Digest) || !digest.MatchString(d.Semantic) || d.Kind == "" || d.Epoch == 0 || d.JobID < 0 || (d.Status != "pending" && d.Status != "retry" && d.Status != "done") {
+		if len(id) == 0 || len(id) > 128 || g.Ingress[id] != d.Digest || !digest.MatchString(d.Digest) || !digest.MatchString(d.Semantic) || d.Kind == "" || d.Epoch == 0 || d.JobID < 0 || (d.Status != "observed" && d.Status != "pending" && d.Status != "retry" && d.Status != "done") {
 			return false
 		}
 	}
@@ -101,7 +102,7 @@ type DurableGateway struct {
 	labels, configDigest string
 	authority            RepoAuthority
 	timing               Timing
-	wake                 chan struct{}
+	wake                 *workerSignal
 	now                  func() time.Time
 }
 
@@ -176,20 +177,32 @@ func NewDurableGateway(ctx context.Context, s *Store, o Owner, c proof.Config, a
 	}
 	c.WebhookSecret = slices.Clone(c.WebhookSecret)
 	c.Labels = slices.Clone(c.Labels)
-	return &DurableGateway{s, o, c, labels, configDigest, a, timing, make(chan struct{}, 1), now}, nil
+	return &DurableGateway{s, o, c, labels, configDigest, a, timing, &workerSignal{ch: make(chan struct{})}, now}, nil
+}
+
+// Broadcast so an exiting worker cannot consume its successor's wakeup.
+type workerSignal struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (g *DurableGateway) subscribe() <-chan struct{} {
+	g.wake.mu.Lock()
+	defer g.wake.mu.Unlock()
+	return g.wake.ch
 }
 func (g *DurableGateway) notify() {
-	select {
-	case g.wake <- struct{}{}:
-	default:
-	}
+	g.wake.mu.Lock()
+	defer g.wake.mu.Unlock()
+	close(g.wake.ch)
+	g.wake.ch = make(chan struct{})
 }
 
 func revokeRecord(st *state, id int64, at time.Time, reason string) {
-	markDemand(st, id, "revoked", at)
 	if st.Held != nil && st.Held.Receipt.JobID == id {
 		requestDrain(st, reason)
 	}
+	markDemand(st, id, "revoked", at)
 }
 
 func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error {
@@ -331,6 +344,9 @@ func (g *DurableGateway) demandPermit(ctx context.Context, r Receipt) (func(*sta
 		}
 		// Record scope only when it remains relevant to the committed launch.
 		v := st.Receipts[r.JobID]
+		if observation.scope.ObservedAt.Before(v.ScopeAt) || observation.job.ObservedAt.Before(v.LifecycleAt) {
+			return ErrStore
+		}
 		if v.Manifest != nil {
 			v.ScopeAt = observation.scope.ObservedAt.UTC()
 			st.Receipts[r.JobID] = v
@@ -345,10 +361,28 @@ func (g *DurableGateway) Check(ctx context.Context, r Receipt) error {
 
 func (g *DurableGateway) CheckDemand(ctx context.Context, r Receipt) error {
 	check, err := g.demandPermit(ctx, r)
-	if err != nil {
-		return err
+	if err == nil {
+		err = g.store.change(ctx, &g.owner, check)
 	}
-	return g.store.change(ctx, &g.owner, check)
+	if err != nil {
+		// A pre-start observation cannot revoke a lease that has since started.
+		write, cancel := context.WithTimeout(context.WithoutCancel(ctx), g.timing.OperationTimeout)
+		defer cancel()
+		if writeErr := g.store.change(write, &g.owner, func(st *state) error {
+			if l := st.Held; l != nil && l.Receipt == r && l.Key.Epoch == g.owner.Epoch && st.Receipts[r.JobID].StartedAt.IsZero() {
+				reason := "scope"
+				if err == ErrStore {
+					reason = "authority"
+				}
+				requestDrain(st, reason)
+			}
+			return nil
+		}); writeErr != nil {
+			return writeErr
+		}
+		g.notify()
+	}
+	return err
 }
 
 // Only fields necessary for admission are decoded. Real webhook payloads contain
@@ -371,6 +405,8 @@ type gatewayEvent struct {
 	Job struct {
 		ID         int64    `json:"id"`
 		RunnerID   int64    `json:"runner_id"`
+		RunID      int64    `json:"run_id"`
+		RunAttempt int64    `json:"run_attempt"`
 		RunnerName string   `json:"runner_name"`
 		Conclusion string   `json:"conclusion"`
 		Labels     []string `json:"labels"`
@@ -393,7 +429,7 @@ func deliveryStatus(gate *gatewayState, id, hash, semantic string) int {
 			switch d.Status {
 			case "pending":
 				return http.StatusServiceUnavailable
-			case "done":
+			case "done", "observed":
 				return http.StatusOK
 			}
 		}
@@ -496,16 +532,24 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 					st.Receipts[jobID] = record{Receipt: receipt, State: "admitted", Lifecycle: "queued", LifecycleAt: observation.job.ObservedAt.UTC()}
 				}
 			case "completed", "in_progress":
-				if !exists || r.Receipt.Identity != e.identity() || action == "in_progress" && r.Lifecycle == "completed" ||
-					!hasQueue(gate, jobID, true) {
-					return nil
-				}
 				actual := st.Assignments[jobID]
-				if action == "in_progress" && actual.Phase == "completed" {
+				if actual.JobID != 0 && (actual.RunnerID != e.Job.RunnerID || actual.Identity != e.identity() ||
+					action == "completed" && actual.Phase != "completed" || action == "in_progress" && actual.Phase == "completed") {
 					return nil
 				}
 				if l := st.Held; l != nil && e.Job.RunnerID > 0 && l.RunnerID == e.Job.RunnerID &&
 					(actual.Key != l.Key || (action == "completed" && actual.Phase != "completed")) {
+					return nil
+				}
+				if !exists {
+					// A verified alternate without a queue has no upstream row.
+					// Deduplicate its observation without inventing a receipt.
+					if actual.JobID != 0 {
+						gate.Deliveries[delivery] = gatewayDelivery{Digest: hash, Semantic: semantic, Status: "observed", Kind: action, Epoch: g.owner.Epoch, JobID: jobID}
+					}
+					return nil
+				}
+				if r.Receipt.Identity != e.identity() || action == "in_progress" && r.Lifecycle == "completed" || !hasQueue(gate, jobID, true) {
 					return nil
 				}
 			default:
@@ -598,12 +642,17 @@ func (g *DurableGateway) lifecycle(ctx context.Context, e gatewayEvent) int {
 			status = http.StatusOK
 			return nil
 		}
-		if !e.validScope() || e.Job.ID <= 0 || e.Job.RunnerID < 0 || len(e.Job.RunnerName) > 255 {
+		if !e.validScope() || e.Job.ID <= 0 || e.Job.RunID < 0 || e.Job.RunAttempt < 0 || e.Job.RunnerID < 0 || len(e.Job.RunnerName) > 255 {
 			status = http.StatusOK
 			return nil
 		}
 		a := st.Assignments[e.Job.ID]
-		if a.JobID != 0 && a.Identity != e.identity() {
+		if a.JobID != 0 && (a.Identity != e.identity() || a.RunnerID != e.Job.RunnerID ||
+			a.RunID > 0 && e.Job.RunID != 0 && a.RunID != e.Job.RunID ||
+			a.RunAttempt > 0 && e.Job.RunAttempt != 0 && a.RunAttempt != e.Job.RunAttempt) {
+			if l != nil && a.Key == l.Key && (owned || a.Identity == e.identity() && e.Job.RunnerID > 0) {
+				requestDrain(st, "conflict")
+			}
 			status = http.StatusOK
 			return nil
 		}
@@ -619,11 +668,7 @@ func (g *DurableGateway) lifecycle(ctx context.Context, e gatewayEvent) int {
 		if l == nil || l.Key.Epoch != g.owner.Epoch {
 			return nil
 		}
-		if a.Key == l.Key && a.JobID != 0 && e.Job.RunnerID > 0 && !owned {
-			requestDrain(st, "conflict")
-			status = http.StatusOK
-			return nil
-		}
+
 		if !owned {
 			return nil
 		}
@@ -655,7 +700,7 @@ func (g *DurableGateway) lifecycle(ctx context.Context, e gatewayEvent) int {
 	if status != 0 || key == (Key{}) {
 		return status
 	}
-	err = g.reconcile(ctx, g.owner, key, e.Job.ID, e.Job.RunnerID)
+	err = g.reconcile(ctx, g.owner, key, e.Job.ID, e)
 	switch err {
 	case nil:
 		return 0

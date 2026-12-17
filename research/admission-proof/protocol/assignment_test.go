@@ -66,8 +66,9 @@ type v2Fixture struct {
 	settled         atomic.Bool
 }
 
-func newV2Fixture(t *testing.T) *v2Fixture {
-	f := &v2Fixture{gatewayFixture: newGatewayFixture(t), backend: &agentBackend{}}
+func newV2Fixture(t *testing.T) *v2Fixture { return timedFixture(t, fixtureTiming) }
+func timedFixture(t *testing.T, timing Timing) *v2Fixture {
+	f := &v2Fixture{gatewayFixture: timedGateway(t, timing), backend: &agentBackend{}}
 	f.now = func() time.Time { return f.gatewayFixture.now.Add(time.Duration(f.clock.Load())) }
 	f.gateway.now = f.now
 	f.a = &assignmentAuthority{now: f.now, jobs: map[int64]JobObservation{}, scope: ScopeSnapshot{
@@ -138,12 +139,16 @@ func (f *v2Fixture) event(id, runner int64, action, delivery string) int {
 }
 
 func (f *v2Fixture) eventScope(scope proof.Identity, id, runner int64, action, delivery string) int {
+	result := "success"
+	if action == "cancelled" {
+		action, result, runner = "completed", "cancelled", 0
+	}
 	body, err := json.Marshal(map[string]any{
 		"action": action,
 		"repository": map[string]any{"id": scope.RepoID, "full_name": scope.FullName, "private": true,
 			"visibility": "private", "owner": map[string]any{"id": scope.OrgID, "type": "Organization"}},
 		"installation": map[string]any{"id": scope.InstallationID},
-		"workflow_job": map[string]any{"id": id, "runner_id": runner, "labels": f.cfg.Labels, "conclusion": "success"},
+		"workflow_job": map[string]any{"id": id, "runner_id": runner, "labels": f.cfg.Labels, "conclusion": result},
 	})
 	if err != nil {
 		f.t.Fatal(err)
@@ -222,6 +227,10 @@ func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64
 	f.t.Helper()
 	ctx := context.Background()
 	waitV2(f.t, func() bool { return f.backend.cleanups.Load() == 1 })
+	// The effect counter advances on entry. Wait for the partial result
+	// before issuing an explicit retry, which would otherwise coalesce.
+	f.supervisor.cleanup.Lock()
+	f.supervisor.cleanup.Unlock()
 	held, err := f.store.Current(ctx)
 	r, _ := f.read()
 	if err != nil || held == nil || held.Key != l.Key || held.Receipt != l.Receipt || held.Phase != Quarantined || r.Drain != reason {
@@ -364,7 +373,7 @@ func TestV2CompletionFirst(t *testing.T) {
 }
 
 func TestV2TriggerElsewhere(t *testing.T) {
-	for _, action := range []string{"completed", "in_progress"} {
+	for _, action := range []string{"completed", "cancelled", "in_progress"} {
 		t.Run(action, func(t *testing.T) {
 			for _, cancelBeforeBinding := range []bool{false, true} {
 				t.Run(fmt.Sprint(cancelBeforeBinding), func(t *testing.T) {
@@ -394,40 +403,11 @@ func TestV2TriggerElsewhere(t *testing.T) {
 
 func TestV2PreStartDemandLost(t *testing.T) {
 	for _, phase := range []Phase{Reserved, Minting, TokenReady, Bootstrapping, Registered} {
-		for _, action := range []string{"completed", "in_progress"} {
+		for _, action := range []string{"completed", "cancelled", "in_progress"} {
 			t.Run(string(phase)+"/"+action, func(t *testing.T) {
 				f := newV2Fixture(t)
 				ctx := context.Background()
-				f.status(f.event(4, 0, "queued", "queue"), 202)
-				r, err := f.store.Receipt(ctx, 4)
-				if err != nil {
-					t.Fatal(err)
-				}
-				q := LaunchManifest{f.cfg.Namespace, f.request(4)}
-				l, err := f.store.reserve(ctx, f.owner, r.JobID, "pre", "pre", &q, f.now())
-				if err != nil {
-					t.Fatal(err)
-				}
-				step := func(from, to Phase) {
-					if err := f.store.Advance(ctx, f.owner, l.Key, from, to, f.now().Add(time.Hour).Unix()); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if phase != Reserved {
-					step(Reserved, Minting)
-				}
-				if phase == TokenReady || phase == Bootstrapping || phase == Registered {
-					step(Minting, TokenReady)
-				}
-				if phase == Bootstrapping || phase == Registered {
-					step(TokenReady, Bootstrapping)
-				}
-				if phase == Registered {
-					if err = f.store.Registered(ctx, f.owner, l.Key, BootstrapProof{l.Key, assignedRunner, true, true, true, true}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				go f.supervisor.watch(f.gateway, f.owner, l.Key)
+				l, r := f.prestart(phase)
 				f.status(f.event(4, otherRunner, action, "lost"), 202)
 				if f.gateway.CheckDemand(ctx, r) != ErrQuarantined {
 					t.Fatal("terminal demand still permits an effect")
@@ -480,7 +460,7 @@ func TestV2NoAssignmentTimeout(t *testing.T) {
 			}
 			f.effects(1, 1, 1, 0)
 			f.advance(time.Second)
-			if err := f.supervisor.Reconcile(context.Background(), f.owner, l.Key, 0); err != nil {
+			if err := f.supervisor.Reconcile(context.Background(), f.owner, l.Key, 0); err != nil && err != ErrPhase { // worker may already have committed timeout
 				t.Fatal(err)
 			}
 			_, a := f.read()
@@ -530,7 +510,13 @@ func TestV2KnownCompletionOutage(t *testing.T) {
 			if err := f.gateway.Reconcile(context.Background(), f.owner, l.Key, 5); err != nil {
 				t.Fatal(err)
 			}
-			f.advance(time.Hour) // expired policy cannot suppress an authentic known completion
+			reason := "completed"
+			if known {
+				f.advance(time.Hour)
+				f.gateway.notify()
+				waitV2(t, func() bool { return f.backend.cleanups.Load() == 1 })
+				reason = "scope" // expiry won, but completion must still be recorded
+			}
 			f.a.mu.Lock()
 			f.a.scopeErr, f.a.jobErr = errors.New(tokenCanary), errors.New(tokenCanary)
 			f.a.mu.Unlock()
@@ -539,7 +525,7 @@ func TestV2KnownCompletionOutage(t *testing.T) {
 			if a.Source != "signed-completion" || a.Phase != "completed" {
 				t.Fatal("known completion lost during outage")
 			}
-			f.drain(l, "completed", forwards, 1, 1)
+			f.drain(l, reason, forwards, 1, 1)
 		})
 	}
 }
@@ -556,4 +542,47 @@ func TestV2UnboundCompletionOutage(t *testing.T) {
 		t.Fatal("signed hint invented assignment")
 	}
 	f.drain(l, "authority", 1, 1, 1)
+}
+
+func (f *v2Fixture) bind(l *Lease, id int64) {
+	f.t.Helper()
+	f.job(id, assignedRunner, "in_progress")
+	if err := f.gateway.Reconcile(context.Background(), f.owner, l.Key, id); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *v2Fixture) prestart(phase Phase) (Lease, Receipt) {
+	ctx := context.Background()
+	f.status(f.event(4, 0, "queued", "queue"), 202)
+	r, err := f.store.Receipt(ctx, 4)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	q := LaunchManifest{f.cfg.Namespace, f.request(4)}
+	l, err := f.store.reserve(ctx, f.owner, r.JobID, "pre", "pre", &q, f.now())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	step := func(from, to Phase) {
+		if err := f.store.Advance(ctx, f.owner, l.Key, from, to, f.now().Add(time.Hour).Unix()); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if phase != Reserved {
+		step(Reserved, Minting)
+	}
+	if phase == TokenReady || phase == Bootstrapping || phase == Registered {
+		step(Minting, TokenReady)
+	}
+	if phase == Bootstrapping || phase == Registered {
+		step(TokenReady, Bootstrapping)
+	}
+	if phase == Registered {
+		if err = f.store.Registered(ctx, f.owner, l.Key, BootstrapProof{l.Key, assignedRunner, true, true, true, true}); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	go f.supervisor.watch(f.gateway, f.owner, l.Key)
+	return l, r
 }

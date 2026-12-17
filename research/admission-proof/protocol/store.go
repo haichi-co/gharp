@@ -131,10 +131,22 @@ func validate(st *state) bool {
 			if d.Epoch > st.Epoch {
 				return false
 			}
-			if d.JobID > 0 {
-				if _, ok := st.Receipts[d.JobID]; !ok {
+			switch d.Kind {
+			case "in_progress", "completed", "queued":
+				r, known := st.Receipts[d.JobID]
+				if d.Status == "observed" {
+					if known || d.Kind == "queued" || d.JobID <= 0 || st.Assignments[d.JobID].JobID != d.JobID {
+						return false
+					}
+				} else if !known || d.Kind == "queued" && d.Digest != r.Receipt.AdmissionDigest {
 					return false
 				}
+			case "installation", "installation_repositories":
+				if d.JobID != 0 || d.Status == "observed" {
+					return false
+				}
+			default:
+				return false
 			}
 		}
 	}
@@ -182,7 +194,7 @@ func validate(st *state) bool {
 			return false
 		}
 		r, ok := st.Receipts[l.Receipt.JobID]
-		if r.Manifest != nil && (l.Manifest == nil || *r.Manifest != *l.Manifest) {
+		if (r.Manifest == nil) != (l.Manifest == nil) || r.Manifest != nil && *r.Manifest != *l.Manifest {
 			return false
 		}
 		if (l.Phase == Quarantined) != (r.Drain != "") || r.RunnerID != l.RunnerID ||

@@ -72,7 +72,8 @@ type gatewayFixture struct {
 	body      []byte
 }
 
-func newGatewayFixture(t *testing.T) *gatewayFixture {
+func newGatewayFixture(t *testing.T) *gatewayFixture { return timedGateway(t, fixtureTiming) }
+func timedGateway(t *testing.T, timing Timing) *gatewayFixture {
 	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "gateway.db")
@@ -94,7 +95,7 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	cfg := proof.Config{AppID: 55, Namespace: "fixture-", Image: testReceipt(4).Image, PilotLabel: "pilot", Labels: []string{"self-hosted", "linux", "pilot"}, WebhookSecret: []byte("synthetic-webhook-secret"), MaxSnapshotAge: 30 * time.Second}
 	authority := &gatewayAuthority{snapshot: proof.Snapshot{Identity: id, AppID: 55, AccountID: id.OrgID, OwnerType: "Organization", Visibility: "private", Selection: "selected", JobStatus: "queued", Private: true, Selected: true, JobID: 4, Labels: cfg.Labels, ObservedAt: now}}
 	f := &gatewayFixture{t: t, store: s, path: path, owner: o, cfg: cfg, authority: authority, now: now, id: id}
-	f.gateway, err = NewDurableGateway(ctx, s, o, cfg, authority, fixtureTiming, func() time.Time { return f.now })
+	f.gateway, err = NewDurableGateway(ctx, s, o, cfg, authority, timing, func() time.Time { return f.now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +414,8 @@ func TestDurableGatewayKilledForwardingKeepsPendingAndPolicy(t *testing.T) {
 	if err != nil || r.PolicyRevision != 1 {
 		t.Fatal("admission/policy lost")
 	}
-	if f.send(g, f.body, "workflow_job", "killed", noForward(t)) != 503 {
+	if f.send(g, f.body, "workflow_job", "killed", noForward(t)) != 503 ||
+		f.send(g, f.body, "workflow_job", "new-after-kill", noForward(t)) != 503 {
 		t.Fatal("killed forwarding replayed")
 	}
 }
@@ -444,11 +446,11 @@ func TestDurableGatewayTakeoverFencesOldCompletion(t *testing.T) {
 func TestDurableGatewayPolicyChangeDuringObservation(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
-	f.authority.onObserve = func() {
+	f.authority.onObserve = sync.OnceFunc(func() {
 		if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour)}); err != nil {
 			t.Fatal(err)
 		}
-	}
+	})
 	if f.send(f.gateway, f.body, "workflow_job", "removed-during-observe", noForward(t)) != 200 {
 		t.Fatal("unexpected response")
 	}

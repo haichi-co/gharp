@@ -240,6 +240,10 @@ func TestJournalProcessHelper(t *testing.T) {
 	}
 	owner := Owner{storeID, 1}
 	ctx := context.Background()
+	if strings.HasPrefix(mode, "v2-") {
+		crashAssignment(t, s, mode)
+		return
+	}
 	if mode == "gateway-pending" {
 		gatewayCrashProcess(t, s, owner)
 		return

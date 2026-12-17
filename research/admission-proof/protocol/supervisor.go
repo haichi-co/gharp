@@ -132,48 +132,91 @@ func (s *Supervisor) Reconcile(ctx context.Context, owner Owner, key Key, hintJo
 // The worker belongs to the lease, independent of the command and webhook
 // contexts. A successor fences and drains instead of resuming old effects.
 func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
-	timer := time.NewTicker(gate.timing.PollInterval)
-	defer timer.Stop()
+	ticker := time.NewTicker(gate.timing.PollInterval)
+	defer ticker.Stop()
+	deadline := time.NewTimer(0)
+	defer deadline.Stop()
+	alarm := deadline.C
+	wake := gate.subscribe()
+	var last, origin time.Time
 	attempted := false
 	for {
 		poll := false
 		select {
 		case <-s.Store.done:
 			return
-		case <-timer.C:
+		case <-ticker.C:
 			poll = true
-		case <-gate.wake:
+		case <-alarm:
+			alarm = nil
+		case <-wake:
 		}
+		wake = gate.subscribe()
 		ctx, cancel := context.WithTimeout(context.Background(), s.Timeout)
 		var phase Phase
+		var remaining time.Duration
 		err := s.Store.change(ctx, &owner, func(st *state) error {
 			l, err := held(st, key)
-			if err == nil {
-				phase = l.Phase
+			if err != nil {
+				return err
 			}
-			return err
+			r := st.Receipts[l.Receipt.JobID]
+			if l.Phase == Running || l.Phase == StartRequested {
+				now := gate.now()
+				entry, ok := gate.trust(st, l.Receipt.Identity)
+				limit, reason := gate.timing.MaxRuntime, "runtime-timeout"
+				if r.ActualJobID == 0 {
+					limit, reason = gate.timing.AssignmentWait, "assignment-timeout"
+				}
+				elapsed := now.Sub(r.StartedAt)
+				if origin.IsZero() {
+					origin = time.Now().Add(-max(elapsed, 0))
+				}
+				// A frozen or backward wall clock cannot extend the lease.
+				remaining = limit - max(elapsed, time.Since(origin))
+				switch {
+				case now.Before(last) || now.Before(r.StartedAt) || now.Before(r.ScopeAt):
+					requestDrain(st, "authority")
+				case !ok:
+					requestDrain(st, "scope")
+				case remaining <= 0:
+					requestDrain(st, reason)
+				default:
+					remaining = min(remaining, entry.ExpiresAt.Sub(now), st.Gateway.Policy.ExpiresAt.Sub(now))
+				}
+				last = now
+			}
+			phase = l.Phase
+			return nil
 		})
+		cancel()
+		if err == ErrStore {
+			continue
+		}
 		if err != nil {
-			cancel()
-			if err == ErrStore {
-				continue
-			}
 			return
 		}
-		if poll && (phase == Running || phase == StartRequested) {
-			_ = gate.Reconcile(ctx, owner, key, 0)
-		}
-		// Make one cleanup attempt per tick or notification. A failed
-		// attempt retains the exact key, and the next tick provides backoff.
-		if phase == Quarantined || poll {
+		if phase == Quarantined {
 			if poll || !attempted {
-				err = s.drain(ctx, owner, &key, true)
-				if err != ErrPhase && (phase == Quarantined || err == nil) {
-					attempted = true
+				attempted = true
+				if s.drain(context.Background(), owner, &key, true) == nil {
+					return
 				}
 			}
+			continue
 		}
-		cancel()
+		if phase != Running && phase != StartRequested {
+			continue
+		}
+		deadline.Reset(remaining)
+		alarm = deadline.C
+		if poll {
+			read, stop := context.WithTimeout(context.Background(), min(remaining, s.Timeout))
+			_ = gate.Reconcile(read, owner, key, 0)
+			stop()
+			// Re-read the committed phase with a fresh cleanup budget.
+			gate.notify()
+		}
 	}
 }
 
@@ -253,6 +296,9 @@ func (s *Supervisor) launch(ctx context.Context, owner Owner, jobID int64, lease
 			return s.fail(ctx, owner, key, err)
 		}
 	}
+	if durable {
+		gate.notify()
+	}
 	if s.Agent.Start(ctx, key) != nil {
 		return s.fail(ctx, owner, key, ErrQuarantined)
 	}
@@ -280,7 +326,10 @@ func (s *Supervisor) DrainKey(ctx context.Context, owner Owner, key Key) error {
 	return s.drain(ctx, owner, &key, false)
 }
 func (s *Supervisor) drain(ctx context.Context, owner Owner, expected *Key, requireIntent bool) error {
-	s.cleanup.Lock()
+	// Do not queue another physical attempt behind an unresolved cleanup.
+	if !s.cleanup.TryLock() {
+		return ErrQuarantined
+	}
 	defer s.cleanup.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()

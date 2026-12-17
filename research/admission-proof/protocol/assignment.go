@@ -220,10 +220,20 @@ func (g *DurableGateway) snapshot(st *state, owner Owner, key Key) (reconciliati
 // Reconcile independently verifies repository scope and the job on this exact
 // key. A hint selects a job to observe and never supplies binding authority.
 func (g *DurableGateway) Reconcile(ctx context.Context, owner Owner, key Key, hintJobID int64) error {
-	return g.reconcile(ctx, owner, key, hintJobID, 0)
+	return g.reconcile(ctx, owner, key, hintJobID, gatewayEvent{})
 }
 
-func (g *DurableGateway) reconcile(ctx context.Context, owner Owner, key Key, hintJobID, claimedRunner int64) error {
+func (g *DurableGateway) reconcile(ctx context.Context, owner Owner, key Key, hintJobID int64, claim gatewayEvent) error {
+	// At most one fresh read after a competing observation. Never reuse
+	// data obtained against the previous phase or binding revision.
+	err := g.observeAndCommit(ctx, owner, key, hintJobID, claim)
+	if err == ErrPhase && ctx.Err() == nil {
+		return g.observeAndCommit(ctx, owner, key, hintJobID, claim)
+	}
+	return err
+}
+
+func (g *DurableGateway) observeAndCommit(ctx context.Context, owner Owner, key Key, hintJobID int64, claim gatewayEvent) error {
 	if owner != g.owner || key.Epoch != owner.Epoch {
 		return ErrFenced
 	}
@@ -252,7 +262,9 @@ func (g *DurableGateway) reconcile(ctx context.Context, owner Owner, key Key, hi
 		}
 		if hintJobID > 0 && observedErr == nil {
 			v, observedErr = g.job(ctx, before.lease.Receipt.Identity, hintJobID)
-			if observedErr == nil && claimedRunner != 0 && v.RunnerID != claimedRunner {
+			if observedErr == nil && claim.Job.RunnerID != 0 && (v.RunnerID != claim.Job.RunnerID ||
+				claim.Job.RunID > 0 && v.RunID > 0 && claim.Job.RunID != v.RunID ||
+				claim.Job.RunAttempt > 0 && v.RunAttempt > 0 && claim.Job.RunAttempt != v.RunAttempt) {
 				observedErr, reason = ErrStore, "conflict"
 			}
 		}
@@ -265,11 +277,20 @@ func (g *DurableGateway) reconcile(ctx context.Context, owner Owner, key Key, hi
 			return err
 		}
 		if current.policy != before.policy || current.actual != before.actual ||
-			current.demand.StartedAt != before.demand.StartedAt || current.demand.ScopeAt.After(scope.ObservedAt) && observedErr == nil {
+			current.demand.ScopeAt != before.demand.ScopeAt || current.lease.Phase != before.lease.Phase ||
+			current.demand.StartedAt != before.demand.StartedAt {
 			return ErrPhase // Another observation or policy change won the transaction.
 		}
-		if observedErr == nil {
+		if !g.policyAllows(st, current.lease.Receipt.Identity) {
+			observedErr, reason = ErrQuarantined, "scope"
+		} else if observedErr == nil {
 			observedErr = g.checkScope(st, current.lease.Receipt, scope)
+			if observedErr == ErrQuarantined {
+				reason = "scope"
+			}
+			if scope.ObservedAt.Before(current.demand.ScopeAt) || g.now().Before(current.demand.StartedAt) {
+				observedErr = ErrStore
+			}
 		}
 		if observedErr == nil && (v.JobID != 0 && !g.fresh(v.ObservedAt) || !scanAt.IsZero() && !g.fresh(scanAt)) {
 			observedErr = ErrStore
@@ -381,7 +402,10 @@ func applyAssignment(st *state, current reconciliation, v JobObservation, now ti
 		r.ActualJobID = v.JobID
 		st.Receipts[l.Receipt.JobID] = r
 	}
-	if a.Phase == "completed" || v.ObservedAt.Before(a.Latest) {
+	if v.ObservedAt.Before(a.Latest) {
+		return false
+	}
+	if a.Phase == "completed" {
 		return true
 	}
 	if v.RunID > 0 {
