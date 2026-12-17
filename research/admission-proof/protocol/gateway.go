@@ -32,6 +32,8 @@ type gatewayState struct {
 	Deliveries   map[string]gatewayDelivery
 	Ingress      map[string]string
 	Revocations  map[string]uint64
+	// RevokedAt is when each revocation was last observed.
+	RevokedAt map[string]time.Time `json:",omitempty"`
 }
 
 func validGatewayState(g *gatewayState) bool {
@@ -223,14 +225,7 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 			p.Entries = slices.Clone(p.Entries)
 			for i := range p.Entries {
 				p.Entries[i].ExpiresAt = p.Entries[i].ExpiresAt.UTC()
-			}
-			// A newer version alone does not lift a revocation.
-			for key := range gate.Revocations {
-				if rereviewed(old, p.Entries, key) {
-					delete(gate.Revocations, key)
-				} else {
-					gate.Revocations[key] = p.Version
-				}
+				p.Entries[i].ReviewedAt = p.Entries[i].ReviewedAt.UTC()
 			}
 			gate.Policy = &p
 		} else {
@@ -256,25 +251,6 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 	return nil
 }
 
-// rereviewed reports whether every new entry that a revocation covers replaces
-// an entry of the stored policy with a different trust digest.
-func rereviewed(old *RepoPolicy, next []RepoTrust, key string) bool {
-	covered := false
-	for _, entry := range next {
-		id := entry.Identity
-		if key != scopeKey(id.InstallationID, 0) && key != scopeKey(id.InstallationID, id.RepoID) {
-			continue
-		}
-		if old == nil || !slices.ContainsFunc(old.Entries, func(v RepoTrust) bool {
-			return v.Identity.InstallationID == id.InstallationID && v.Identity.RepoID == id.RepoID && v.Digest != entry.Digest
-		}) {
-			return false
-		}
-		covered = true
-	}
-	return covered
-}
-
 // Installed reports whether exactly this policy, at this version, is the one
 // stored. A service that restarts uses it to avoid replacing a policy with
 // itself, which ReplacePolicy rejects as poison. It changes nothing.
@@ -288,7 +264,7 @@ func (g *DurableGateway) Installed(ctx context.Context, p RepoPolicy) (bool, err
 		old := gate.Policy
 		found = old != nil && old.Version == p.Version && gate.Revision == p.Version && old.ExpiresAt.Equal(p.ExpiresAt) &&
 			slices.EqualFunc(old.Entries, p.Entries, func(a, b RepoTrust) bool {
-				return a.Identity == b.Identity && a.Digest == b.Digest && a.ExpiresAt.Equal(b.ExpiresAt)
+				return a.Identity == b.Identity && a.Digest == b.Digest && a.ExpiresAt.Equal(b.ExpiresAt) && a.ReviewedAt.Equal(b.ReviewedAt)
 			})
 		return nil
 	})
@@ -300,17 +276,28 @@ func (g *DurableGateway) trust(st *state, id proof.Identity) (RepoTrust, bool) {
 	if p == nil || p.ConfigDigest != g.configDigest || p.Policy == nil || !g.now().Before(p.Policy.ExpiresAt) {
 		return RepoTrust{}, false
 	}
-	for _, key := range []string{scopeKey(id.InstallationID, 0), scopeKey(id.InstallationID, id.RepoID)} {
-		if rev, ok := p.Revocations[key]; ok && rev >= p.Revision {
-			return RepoTrust{}, false
-		}
-	}
 	for _, entry := range p.Policy.Entries {
-		if entry.Identity == id && g.now().Before(entry.ExpiresAt) {
+		if entry.Identity == id && g.now().Before(entry.ExpiresAt) && reviewedSinceRevocation(p, entry) {
 			return entry, true
 		}
 	}
 	return RepoTrust{}, false
+}
+
+// reviewedSinceRevocation reports whether the entry's review is later than
+// every revocation that covers it. A revocation never lapses with a newer
+// policy version, and one with no recorded time never lapses.
+func reviewedSinceRevocation(g *gatewayState, entry RepoTrust) bool {
+	id := entry.Identity
+	for _, key := range []string{scopeKey(id.InstallationID, 0), scopeKey(id.InstallationID, id.RepoID)} {
+		if _, revoked := g.Revocations[key]; !revoked {
+			continue
+		}
+		if at, ok := g.RevokedAt[key]; !ok || !entry.ReviewedAt.After(at) {
+			return false
+		}
+	}
+	return true
 }
 
 func (g *DurableGateway) policyAllows(st *state, id proof.Identity) bool {
@@ -649,12 +636,19 @@ func (g *DurableGateway) revokeInstallation(st *state, kind string, e gatewayEve
 		return false
 	}
 	gate := st.Gateway
+	if gate.RevokedAt == nil {
+		gate.RevokedAt = map[string]time.Time{}
+	}
+	revoke := func(repo int64) {
+		key := scopeKey(e.Installation.ID, repo)
+		gate.Revocations[key], gate.RevokedAt[key] = gate.Revision, g.now().UTC()
+	}
 	if kind == "installation" {
-		gate.Revocations[scopeKey(e.Installation.ID, 0)] = gate.Revision
+		revoke(0)
 	} else {
 		for _, repo := range e.Removed {
 			if repo.ID > 0 {
-				gate.Revocations[scopeKey(e.Installation.ID, repo.ID)] = gate.Revision
+				revoke(repo.ID)
 			}
 		}
 	}

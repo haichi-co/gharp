@@ -155,9 +155,9 @@ Startup loads every input, opens the store, binds the listeners, recovers and in
 
 **Changed records need a higher `version`.** An unchanged restart keeps the stored policy, which `DurableGateway.Installed` reads without altering it. Any difference at the same or a lower version is treated as poison by `ReplacePolicy`: the start fails, the stored policy is cleared and known receipts are revoked. An empty record list is valid and admits nothing; raise `version` when removing records.
 
-**A revocation from a removal or suspension webhook outlives version changes.** It lapses only when a newer policy re-reviews, in place, every record it covers (a changed digest). An installation-wide revocation therefore needs all of that installation's records re-reviewed in the same version. A record that is removed and added back stays revoked until a later version changes it.
+**A revocation from a removal or suspension webhook does not lapse with a newer version.** A repository is admitted again only when its record's `reviewedAt` is later than the revocation, checked at every admission. Omitting, restoring or renaming a record changes nothing. After an installation-wide revocation each repository needs its own new review. Both times come from different clocks, the operator's and the broker's.
 
-A lifetime lock beside the store admits one instance. Manager-facing certificates must permit server authentication and the agent certificate client authentication. Role separation still depends on issuing distinct identities.
+A lifetime lock beside the store path admits one instance for that path; a hard link or copy of the database is a different path and is not covered, as with the agent journal. Manager-facing certificates must permit server authentication and the agent certificate client authentication. Role separation still depends on issuing distinct identities.
 
 A record that is not yet reviewed is part of the derived policy, but the adapter refuses it without calling GitHub, and the delivery is answered 503. A newly installed App or newly added repository has no record and is denied without a GitHub call.
 

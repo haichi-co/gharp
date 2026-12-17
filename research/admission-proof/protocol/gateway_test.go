@@ -99,7 +99,7 @@ func timedGateway(t *testing.T, timing Timing) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 1, ExpiresAt: now.Add(time.Hour), Entries: []RepoTrust{{id, fixtureTrust, now.Add(time.Hour)}}}); err != nil {
+	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 1, ExpiresAt: now.Add(time.Hour), Entries: []RepoTrust{{id, fixtureTrust, now.Add(time.Hour), time.Time{}}}}); err != nil {
 		t.Fatal(err)
 	}
 	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"haichi-co/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","pilot"]}}`)
@@ -236,7 +236,7 @@ func TestDurableGatewayLifecycleOutageRetainsLease(t *testing.T) {
 func TestDurableGatewayPolicyPoisonAndPinsSurviveReopen(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
-	stale := RepoPolicy{Version: 1, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour)}}}
+	stale := RepoPolicy{Version: 1, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour), time.Time{}}}}
 	if f.gateway.ReplacePolicy(ctx, stale) != ErrQuarantined {
 		t.Fatal("stale reload accepted")
 	}
@@ -470,7 +470,7 @@ func TestDurableGatewayExpiryAndInvalidPolicyAreDurable(t *testing.T) {
 			if mode == "expired" {
 				f.now = f.now.Add(time.Hour)
 			} else {
-				p := RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour)}, {f.id, fixtureTrust, f.now.Add(time.Hour)}}}
+				p := RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour), time.Time{}}, {f.id, fixtureTrust, f.now.Add(time.Hour), time.Time{}}}}
 				if mode == "stale-version" {
 					p.Version = 1
 					p.Entries = p.Entries[:1]

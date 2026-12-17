@@ -92,7 +92,7 @@ func (r Records) validate() error {
 func (r Records) Policy() protocol.RepoPolicy {
 	p := protocol.RepoPolicy{Version: r.Version, ExpiresAt: time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)}
 	for _, v := range r.Repositories {
-		p.Entries = append(p.Entries, protocol.RepoTrust{Identity: v.identity(), Digest: v.Digest(), ExpiresAt: v.ExpiresAt.UTC()})
+		p.Entries = append(p.Entries, protocol.RepoTrust{Identity: v.identity(), Digest: v.Digest(), ExpiresAt: v.ExpiresAt.UTC(), ReviewedAt: v.ReviewedAt.UTC()})
 	}
 	return p
 }

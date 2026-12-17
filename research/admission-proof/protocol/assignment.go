@@ -41,6 +41,8 @@ type RepoTrust struct {
 	Identity  proof.Identity
 	Digest    string
 	ExpiresAt time.Time
+	// ReviewedAt lets a later review lift a revocation; zero never does.
+	ReviewedAt time.Time `json:",omitzero"`
 }
 
 type RepoPolicy struct {

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	proof "gharp.local/admissionproof"
@@ -65,6 +66,7 @@ type Broker struct {
 	agent   *protocol.RemoteAgent
 	store   *protocol.Store
 	lock    io.Closer
+	serving sync.WaitGroup
 }
 
 // Start loads every input, recovers the existing store and serves. Any failure
@@ -213,7 +215,9 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 		if server.TLSConfig != nil {
 			l = tls.NewListener(l, server.TLSConfig)
 		}
+		b.serving.Add(1)
 		go func() {
+			defer b.serving.Done()
 			if err := server.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 				failed <- err
 			}
@@ -248,6 +252,9 @@ func (b *Broker) Close(ctx context.Context) error {
 			first = errors.Join(first, err)
 		}
 	}
+	// Shutdown can run before Serve has registered its listener. Serve closes
+	// the listener before it returns.
+	b.serving.Wait()
 	b.release()
 	return first
 }

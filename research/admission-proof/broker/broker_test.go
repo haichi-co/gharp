@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"io"
 	"log"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -154,15 +155,25 @@ func (e *env) file(name string, data []byte) string {
 
 func (e *env) writeRecords() { e.file("records.json", fixture.JSON(e.records)) }
 
+// freeAddress picks below both systems' ephemeral ranges, so an outgoing
+// connection cannot take the port between this probe and the broker's bind.
 func freeAddress(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 100 {
+		address := "127.0.0.1:" + strconv.Itoa(20000+mrand.IntN(10000))
+		if _, used := pickedAddresses.LoadOrStore(address, true); used {
+			continue
+		}
+		if l, err := net.Listen("tcp", address); err == nil {
+			l.Close()
+			return address
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
+	t.Fatal("no free port")
+	return ""
 }
+
+var pickedAddresses sync.Map
 
 // start goes through the strict file loader, as the command does.
 func (e *env) tryStart() error {
@@ -476,6 +487,12 @@ func TestDenyMatrix(t *testing.T) {
 			}
 			e.assertNothing()
 			e.records.Repositories[0].ReviewedBy = "second reviewer"
+			e.restart() // A changed record with the old review date is not enough.
+			if code := e.send("workflow_job", "renamed", webhookSecret, queued(mainRepo, 4)); code != 200 {
+				e.t.Fatal("changed reviewer lifted revocation", code)
+			}
+			e.assertNothing()
+			e.records.Repositories[0].ReviewedAt = time.Now().UTC()
 			e.restart()
 			e.restart() // The lifted revocation stays lifted.
 		}},
@@ -754,7 +771,9 @@ func TestSecretsFromEnvironment(t *testing.T) {
 
 func TestCloseStopsListening(t *testing.T) {
 	e := newEnv(t)
-	e.start()
-	e.stop()
-	e.assertClosed()
+	for range 50 { // Closing at once races the serving goroutines.
+		e.start()
+		e.stop()
+		e.assertClosed()
+	}
 }
