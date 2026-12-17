@@ -2,19 +2,11 @@ package fixture
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -30,12 +22,14 @@ import (
 type ReconcileBackend struct {
 	AllowCleanup atomic.Bool
 	Cleanups     atomic.Int64
+	Configures   atomic.Int64
 }
 
 func (b *ReconcileBackend) Fence(_ context.Context, o protocol.Owner, _ *protocol.Lease) (protocol.FenceProof, error) {
 	return protocol.FenceProof{Owner: o, OldRequestsFenced: true, NoUntrackedWork: true}, nil
 }
 func (b *ReconcileBackend) Configure(_ context.Context, l protocol.Lease, r io.Reader) (protocol.BootstrapProof, error) {
+	b.Configures.Add(1)
 	_, err := io.Copy(io.Discard, r)
 	return protocol.BootstrapProof{Key: l.Key, RunnerID: 1234, ProcessExited: true, InputClosed: true, TokenRemoved: true, ListenerNotStarted: true}, err
 }
@@ -92,36 +86,9 @@ func NewReconciler(t testing.TB) *ReconcilerHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "synthetic-reconcile-ca"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
-	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca, err = x509.ParseCertificate(caDER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(ca)
-	leaf := func(name string, serial int64) tls.Certificate {
-		key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if e != nil {
-			t.Fatal(e)
-		}
-		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), DNSNames: []string{name}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
-		der, e := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
-		if e != nil {
-			t.Fatal(e)
-		}
-		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-	}
-	serverCert, clientCert := leaf("reconcile.test", 2), leaf("manager.test", 3)
-	server, err := protocol.NewReconcilerServer(protocol.TransportConfig{Certificate: serverCert, Roots: pool, PeerName: "manager.test", Timeout: 5 * time.Second}, reconcile)
+	ca := NewCA(t)
+	serverCert, clientCert := ca.Leaf(t, "reconcile.test"), ca.Leaf(t, "manager.test")
+	server, err := protocol.NewReconcilerServer(protocol.TransportConfig{Certificate: serverCert, Roots: ca.Pool, PeerName: "manager.test", Timeout: 5 * time.Second}, reconcile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,17 +100,7 @@ func NewReconciler(t testing.TB) *ReconcilerHarness {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(tls.NewListener(l, server.TLSConfig)) }()
 	t.Cleanup(func() { _ = server.Close(); <-done })
-	dir := t.TempDir()
-	certPath, keyPath, caPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"), filepath.Join(dir, "ca.pem")
-	keyDER, err := x509.MarshalPKCS8PrivateKey(clientCert.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for path, b := range map[string][]byte{certPath: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert.Certificate[0]}), keyPath: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), caPath: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})} {
-		if err = os.WriteFile(path, b, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	certPath, keyPath, caPath := ca.Write(t, t.TempDir(), "manager", clientCert)
 	env := map[string]string{"GHARP_RECONCILE_ENDPOINT": "https://" + l.Addr().String(), "GHARP_RECONCILE_CERT": certPath, "GHARP_RECONCILE_KEY": keyPath, "GHARP_RECONCILE_CA": caPath, "GHARP_RECONCILE_SERVER_NAME": "reconcile.test", "GHARP_RECONCILE_TIMEOUT": "5s"}
 	return &ReconcilerHarness{store, sup, owner, name, h.Config.Namespace, h.Now, env, backend}
 }

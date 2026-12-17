@@ -32,7 +32,7 @@ Provision fresh temporary broker schema 2 with state version 2 and a configurati
 
 The [upstream webhook](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/httpapi/handlers/webhook.go) projects logical busy/finished state by name. Inspect and List still report the physical claim. Remove requires committed drain intent on the exact current key. The [upstream reconciler](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/reconciler/reconciler.go) can delete GitHub registrations directly, bypassing a Docker shim. The [API mediator](#github-api-mediator-43) removes that authority in this reference. **Deployment remains blocked** until the mediator's pilot gates are met. Upstream pre-mint remains separate from broker mint.
 
-Pilot evidence must establish actual repository-only ephemeral configure, one-job behavior, cross-repository negative routing, independently verified policy and complete registration settlement. Review every eligible ref, workflow, caller, dispatch actor, fork/PR context and pinned dependency. Exclude any repository with an untrusted scheduling path. Labels, protected main and observation after start cannot enforce that boundary. Service assembly and remaining adapters (#4), isolation (#5) and staging (#6) remain gated. No live job, runner or infrastructure evidence is claimed.
+Pilot evidence must establish actual repository-only ephemeral configure, one-job behavior, cross-repository negative routing, independently verified policy and complete registration settlement. Review every eligible ref, workflow, caller, dispatch actor, fork/PR context and pinned dependency. Exclude any repository with an untrusted scheduling path. Labels, protected main and observation after start cannot enforce that boundary. Remaining adapters (#4), isolation (#5) and staging (#6) remain gated. No live job, runner or infrastructure evidence is claimed.
 
 ## GitHub API mediator (#43)
 
@@ -78,7 +78,7 @@ No App, key, live GitHub call, egress rule or service installation is part of th
 
 ## GitHub repository adapter (#45)
 
-`ghrepo` implements the gateway's `RepoAuthority` and `Issuer` against GitHub. It holds the App key **with write authority**, so it must run in a process apart from the upstream manager and the read-only mediator. It is a library: no broker service assembles it yet.
+`ghrepo` implements the gateway's `RepoAuthority` and `Issuer` against GitHub. It holds the App key **with write authority**, so it must run in a process apart from the upstream manager and the read-only mediator. The [broker service](#broker-service-48) assembles it.
 
 Each operation mints a fresh token for one repository and nothing else. The adapter caches nothing and does not retry a failed call; Go's HTTP transport may still resend a GET after a reused connection breaks. A response that omits a required field or repeats a key is refused.
 
@@ -94,12 +94,12 @@ Each operation mints a fresh token for one repository and nothing else. The adap
 Trust is an operator's recorded review, not an inspection. Repository fingerprinting is deferred.
 
 ```json
-{"appId": 1, "repositories": [{"installationId": 2, "ownerId": 3, "repositoryId": 4,
+{"version": 1, "appId": 1, "repositories": [{"installationId": 2, "ownerId": 3, "repositoryId": 4,
   "fullName": "example-org/example-repo", "reviewedBy": "operator",
   "reviewedAt": "2026-01-01T00:00:00Z", "expiresAt": "2026-02-01T00:00:00Z"}]}
 ```
 
-`Records.Policy` derives the gateway policy from this file, and the adapter reports the digest of the matching record. An identity without an exact record that is between `reviewedAt` and `expiresAt` makes no GitHub call. **A workflow, branch protection or settings change after the review is not detected.** Only expiry forces another look, so keep it short, and remove the record to revoke. Load the adapter and the policy from the same file; a record changed on one side only is denied.
+`version` is a positive number that orders policy installs; see the [broker service](#broker-service-48). `Records.Policy` derives the gateway policy from this file, and the adapter reports the digest of the matching record. An identity without an exact record that is between `reviewedAt` and `expiresAt` makes no GitHub call. **A workflow, branch protection or settings change after the review is not detected.** Only expiry forces another look, so keep it short, and remove the record to revoke. Load the adapter and the policy from the same file; a record changed on one side only is denied.
 
 Installing the App on a repository is what enrolls it. The adapter therefore reports a repository runner as allowed for a repository selected in an active installation, and reads no runner policy setting. Repositories without the App keep using whatever runners they have. An optional fallback to those runners after a timeout is not part of this adapter.
 
@@ -115,6 +115,49 @@ A scan uses at most 10 list requests and examines at most 1000 jobs. Over budget
 - Measure the scan budget and rate limits against the pilot repository.
 
 Tests use a fake GitHub and a synthetic key. No App, key or live GitHub call is part of this reference.
+
+## Broker service (#48)
+
+`broker` and `cmd/gharp-broker` assemble the SQLite store, `RecoverGateway` with `ghrepo.Adapter` as repository authority and issuer, a `RemoteAgent` over mutual TLS, the signed webhook ingress and the manager-only command and reconciler servers. It is tested with a fake GitHub, the synthetic runtime backend behind the real agent transport and a fake manager. Nothing live is involved.
+
+```sh
+gharp-broker -config broker.json -provision   # once; refuses an existing path
+gharp-broker -config broker.json              # serves an existing store only
+```
+
+The configuration is strict JSON: unknown keys, duplicate keys and case aliases are refused. It holds no secret. Relative paths resolve from the working directory.
+
+```json
+{"store": {"path": "/var/lib/gharp/broker.db", "id": "broker-1"},
+ "records": "/etc/gharp/records.json",
+ "appKeyFile": "/run/credentials/app.pem",
+ "webhookSecretFile": "/run/credentials/webhook",
+ "namespace": "example-pool-",
+ "image": "registry.example/runner@sha256:<64 hex>",
+ "labels": ["self-hosted", "linux", "example-pilot"],
+ "pilotLabel": "example-pilot",
+ "webhook": {"listen": "127.0.0.1:8080", "manager": "http://127.0.0.1:9000"},
+ "command": {"listen": "127.0.0.1:8443", "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "manager.internal"}},
+ "reconciler": {"listen": "127.0.0.1:8444", "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "manager.internal"}},
+ "agent": {"url": "https://127.0.0.1:8445", "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "agent.internal"}}}
+```
+
+| Input | Source | Note |
+| --- | --- | --- |
+| App private key | `appKeyFile`, or `GHARP_APP_PRIVATE_KEY` when empty | Write authority; see the adapter above |
+| Webhook secret | `webhookSecretFile`, or `GHARP_WEBHOOK_SECRET` when empty | Trailing newlines are ignored |
+| TLS keys | `tls.key` files | `command` and `reconciler` are the broker's server certificates; `agent` is its client (supervisor) certificate, which must not be valid for a manager name |
+| Trust records | `records` | Read once at start |
+
+Secret files must grant nothing to group or others on Unix. Environment secrets are unset after reading. Listeners must be loopback TCP or a Unix socket; unspecified and other addresses are refused. The manager URL must be plain HTTP on a loopback IP address. The webhook listener is plain HTTP, so TLS termination and GitHub reachability belong to a separate ingress. Timings are fixed: 5s per observation, 10s poll, 30s freshness, 1m assignment wait, 1h runtime.
+
+Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot settle keeps the whole service down, lifecycle webhooks included. Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
+
+**Every start needs a higher records `version`.** `ReplacePolicy` accepts only a version above the stored one and treats any other as poison: it clears the policy and revokes known receipts. The gateway offers no way to read what is installed, so the broker cannot tell an unchanged restart apart. Starting again with the same version, or a lower one, therefore fails, and admitted but unlaunched jobs from before are revoked. Raise `version` before every start, including a restart after a crash. This is a gap in the gateway interface, not an intended operating model, and should be closed before any pilot. An empty or fully expired record list is also refused by the gateway, so the broker does not start with nothing to admit.
+
+A record that is not yet reviewed is part of the derived policy, but the adapter refuses it without calling GitHub, and the delivery is answered 503. A newly installed App or newly added repository has no record and is denied without a GitHub call.
+
+Live-only and unverified: GitHub's actual webhook payloads, permissions and token limits; delivery through a real ingress; the pinned upstream manager calling the command and reconciler clients against this process; a real runtime and bootstrap agent; registration settlement; service installation, file ACLs and host egress rules.
 
 ## Authenticated reference transport (#17)
 
@@ -297,7 +340,7 @@ go -C research/admission-proof test -count=1 -timeout=90s -run '^TestV2' ./proto
 go -C research/admission-proof test -race -count=1 -timeout=90s ./...
 go -C research/admission-proof mod verify
 go -C research/admission-proof vet ./...
-for client in gharp-launch gharp-docker gharp-ghapi; do
+for client in gharp-launch gharp-docker gharp-ghapi gharp-broker; do
  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "/tmp/$client-linux-arm64" ./cmd/$client
  file "/tmp/$client-linux-arm64"
 done
