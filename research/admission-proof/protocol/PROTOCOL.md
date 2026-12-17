@@ -30,9 +30,51 @@ Signed lifecycle events are hints. Exact signed completion of a bound A can requ
 
 Provision fresh temporary broker schema 2 with state version 2 and a configuration digest binding repository-only ephemeral mode. Broker and independent schema 1 agent journals reject one another. Keep the existing agent transport and launch manifest. Never migrate, reset, prune or restore automatically. Legacy migration would require separate authorization preserving all replay history. Strict decoding and the 8 MiB state cap fail closed.
 
-The [upstream webhook](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/httpapi/handlers/webhook.go) projects logical busy/finished state by name. Inspect and List still report the physical claim. Remove requires committed drain intent on the exact current key. **Deployment remains blocked.** The [upstream reconciler](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/reconciler/reconciler.go) can delete GitHub registrations directly with App credentials, bypassing a Docker shim. Disable or equivalently fence every direct deletion path including sweeper and API paths, or return for an architecture decision. Upstream pre-mint remains separate from broker mint.
+The [upstream webhook](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/httpapi/handlers/webhook.go) projects logical busy/finished state by name. Inspect and List still report the physical claim. Remove requires committed drain intent on the exact current key. The [upstream reconciler](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/reconciler/reconciler.go) can delete GitHub registrations directly, bypassing a Docker shim. The [API mediator](#github-api-mediator-43) removes that authority in this reference. **Deployment remains blocked** until the mediator's pilot gates are met. Upstream pre-mint remains separate from broker mint.
 
 Pilot evidence must establish actual repository-only ephemeral configure, one-job behavior, cross-repository negative routing, independently verified policy and complete registration settlement. Review every eligible ref, workflow, caller, dispatch actor, fork/PR context and pinned dependency. Exclude any repository with an untrusted scheduling path. Labels, protected main and observation after start cannot enforce that boundary. Real adapters and assembly (#4), isolation (#5) and staging (#6) remain gated. No live job, runner or infrastructure evidence is claimed.
+
+## GitHub API mediator (#43)
+
+[Decision A](https://github.com/haichi-co/gharp/issues/41) fences direct registration deletion by taking the App key away from the manager. `ghapi` and `cmd/gharp-ghapi` hold the real key. The unmodified manager gets `GITHUB_API_BASE` pointing at the mediator and a syntactically valid PEM that is registered nowhere. The sweep cannot be switched off by configuration, so its DELETE is refused instead.
+
+| Manager request | Mediator behavior |
+| --- | --- |
+| Installation token for a policy installation | Ignore the manager's JWT. Sign its own and request exactly the policy repository IDs with `metadata`, `actions` and `administration` at `read`. Discard a response with other permissions, a write level, another repository selection, a different repository set or owner, a renamed repository or an implausible expiry (502). |
+| Runner list or job read for a policy repository | Forward only with a live token the mediator minted for that installation. Pass status, body and rate-limit headers through. |
+| Registration token for a policy repository | Answer locally with a non-functional placeholder. The broker issues real registrations. |
+| Everything else, including runner DELETE and manifest conversion | 403, nothing forwarded. |
+
+```sh
+gharp-ghapi -policy policy.json -listen 127.0.0.1:8081 -key-file /run/credentials/app.pem
+# without -key-file the key is read from GHARP_APP_PRIVATE_KEY (or -key-env NAME)
+```
+
+The mediator sends the App JWT only to `https://api.github.com`. Neither the policy nor a flag can change that host; tests substitute the HTTP transport. The policy still grants repository access, so only reviewed changes may write it and the mediator's service account should have read-only access to the file.
+
+The policy is non-secret JSON, decoded strictly:
+
+```json
+{"appId": 1, "installations": [{"installationId": 2, "ownerId": 3, "owner": "example-org",
+  "repositories": [{"id": 4, "fullName": "example-org/example-repo"}]}]}
+```
+
+The key source is one file or one environment variable. On Unix a key file must grant nothing to group or others. Windows mode bits say nothing about ACLs, so protect the file separately. The listener is loopback TCP or a Unix socket. The unmodified manager cannot dial a Unix socket, so that form needs a forwarder.
+
+**A token the mediator does not know gets 503, not 401 or 403.** Upstream reads an unauthorized job lookup as an uninstalled App and marks the job cancelled. Minted tokens are held in memory as digests, so after a restart the manager's cached token is refused until upstream re-mints, up to about 55 minutes later. Reads fail as transient errors meanwhile: the stale-job sweep leaves rows alone, and the scheduler may launch without a job-state check, which the broker performs independently. A repository removed from the policy still gets 403.
+
+`upstream/mediator_overlay_test.go.txt` runs the real upstream `github.Client` and reconciler against the mediator and a fake GitHub at both pins. It shows denied deletions never reach GitHub while both sweeps continue.
+
+Residual gates before any pilot:
+
+- Deny the manager's own network access to GitHub at the host. Without that, the fence covers only what the manager sends to the mediator, though its unregistered PEM still grants nothing.
+- Confirm live that GitHub enforces `repository_ids` and `permissions` on the minted token.
+- Restrict who can reach the listener. By design the mediator does not authenticate the manager, so any local process that reaches it can obtain the read-only token. Job runners must not.
+- Show that the manager recovers after a mediator restart once its cached token expires.
+- Re-audit the manager's GitHub calls on every pin bump.
+- Ghost registrations are no longer cleaned up by the manager. Cleanup rests on the broker's settlement path.
+
+No App, key, live GitHub call, egress rule or service installation is part of this reference.
 
 ## Authenticated reference transport (#17)
 
@@ -133,7 +175,7 @@ This shim does not intercept upstream GitHub-side ghost deletion, optional maint
 
 These are protocol roles. Exact UIDs, paths, instance namespace, admission IDs and credentials remain private configuration. A production Unix-socket implementation must pin socket ownership and authenticate peer UIDs (for example with Linux peer credentials), separate receipt submission from launch/agent capabilities, and reject oversized or version-mismatched frames. The Go method interfaces in this reference are trusted in-process calls, not authenticated messages. Their structs are not bearer capabilities or signatures.
 
-The upstream manager still pre-mints its own registration token before invoking `RUNNER_COMMAND`, and needs its existing App credential. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. The reference exercises synthetic adapters only.
+The upstream manager still requests a registration token before invoking `RUNNER_COMMAND` and needs an App credential to start. Give it only the unregistered PEM and point it at the [API mediator](#github-api-mediator-43), which alone holds the real App key and answers that request with a placeholder. Never give the manager the real key. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. The reference exercises synthetic adapters only.
 
 ## Journal and ownership
 
@@ -215,7 +257,7 @@ go -C research/admission-proof test -count=1 -timeout=90s -run '^TestV2' ./proto
 go -C research/admission-proof test -race -count=1 -timeout=90s ./...
 go -C research/admission-proof mod verify
 go -C research/admission-proof vet ./...
-for client in gharp-launch gharp-docker; do
+for client in gharp-launch gharp-docker gharp-ghapi; do
  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "/tmp/$client-linux-arm64" ./cmd/$client
  file "/tmp/$client-linux-arm64"
 done
