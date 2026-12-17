@@ -32,7 +32,7 @@ type gatewayState struct {
 	Deliveries   map[string]gatewayDelivery
 	Ingress      map[string]string
 	Revocations  map[string]uint64
-	// RevokedAt is when each revocation was last observed.
+	// RevokedAt is the time a review must be later than to lift each revocation.
 	RevokedAt map[string]time.Time `json:",omitempty"`
 }
 
@@ -641,7 +641,22 @@ func (g *DurableGateway) revokeInstallation(st *state, kind string, e gatewayEve
 	}
 	revoke := func(repo int64) {
 		key := scopeKey(e.Installation.ID, repo)
-		gate.Revocations[key], gate.RevokedAt[key] = gate.Revision, g.now().UTC()
+		// No review already installed may lift this, even one dated in the
+		// future or one that a clock set back makes look later.
+		cutoff := g.now().UTC()
+		if previous := gate.RevokedAt[key]; previous.After(cutoff) {
+			cutoff = previous
+		}
+		if gate.Policy != nil {
+			for _, entry := range gate.Policy.Entries {
+				id := entry.Identity
+				covered := id.InstallationID == e.Installation.ID && (repo == 0 || id.RepoID == repo)
+				if covered && entry.ReviewedAt.After(cutoff) {
+					cutoff = entry.ReviewedAt
+				}
+			}
+		}
+		gate.Revocations[key], gate.RevokedAt[key] = gate.Revision, cutoff
 	}
 	if kind == "installation" {
 		revoke(0)
