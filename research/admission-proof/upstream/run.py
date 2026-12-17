@@ -19,6 +19,7 @@ OVERLAYS = {
     "scheduler_overlay_test.go.txt": "internal/scheduler/gharp_proof_test.go",
     "launcher_overlay_test.go.txt": "internal/runner/gharp_proof_test.go",
     "reconciler_overlay_test.go.txt": "internal/reconciler/gharp_proof_test.go",
+    "mediator_overlay_test.go.txt": "internal/reconciler/gharp_mediator_test.go",
 }
 
 
@@ -76,9 +77,10 @@ def main():
         if args.race:
             reconcile_command.append("-race")
         # Upstream's preexisting Docker tests use POSIX shell fixtures. Windows
-        # executes our cross-platform real ExecDocker/shim proof; Linux runs all.
+        # executes our cross-platform real ExecDocker/shim and mediator proofs; Linux
+        # runs all.
         if os.name == "nt":
-            reconcile_command += ["-run", "^TestProofConstrained"]
+            reconcile_command += ["-run", "^TestProof(Constrained|Mediator)"]
         reconcile_command.append("./internal/reconciler")
         run(reconcile_command, checkout)
         changed = run(["git", "diff", "--name-only"], checkout, capture=True).splitlines()

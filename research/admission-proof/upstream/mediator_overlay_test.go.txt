@@ -1,0 +1,206 @@
+package reconciler
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"gharp.local/admissionproof/ghapi"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/muhac/actions-runner-pool/internal/config"
+	"github.com/muhac/actions-runner-pool/internal/github"
+	"github.com/muhac/actions-runner-pool/internal/store"
+)
+
+type proofGitHub struct {
+	mu       sync.Mutex
+	requests []string
+	problems []string
+}
+
+func (g *proofGitHub) seen() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.requests)
+}
+
+// The real upstream github.Client and reconciler talk only to the mediator.
+// Upstream production source is unmodified and GitHub is a local TLS fake.
+func TestProofMediatorFencesDeletion(t *testing.T) {
+	appKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The manager's key is syntactically valid and registered nowhere.
+	managerKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managerPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(managerKey)})
+
+	gh := &proofGitHub{}
+	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gh.mu.Lock()
+		defer gh.mu.Unlock()
+		gh.requests = append(gh.requests, r.Method+" "+r.URL.Path)
+		authorization := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/app/installations/11/access_tokens" {
+			if _, err := jwt.Parse(authorization, func(*jwt.Token) (any, error) { return &appKey.PublicKey, nil }, jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer("7")); err != nil {
+				gh.problems = append(gh.problems, "token request without the mediator JWT")
+			}
+			if string(body) != `{"permissions":{"actions":"read","administration":"read","metadata":"read"},"repository_ids":[1001,1002]}` {
+				gh.problems = append(gh.problems, "unexpected token request "+string(body))
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "read-token", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				"permissions":          map[string]string{"metadata": "read", "actions": "read", "administration": "read"},
+				"repository_selection": "selected",
+				"repositories": []any{
+					map[string]any{"id": 1001, "full_name": "acme/one", "owner": map[string]any{"id": 101}},
+					map[string]any{"id": 1002, "full_name": "acme/two", "owner": map[string]any{"id": 101}},
+				},
+			})
+			return
+		}
+		if authorization != "read-token" {
+			gh.problems = append(gh.problems, "unexpected credential on "+r.URL.Path)
+		}
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/actions/runners"):
+			_, _ = io.WriteString(w, `{"total_count":1,"runners":[{"id":9,"name":"gharp-proof-ghost","status":"offline","busy":false,"labels":[]}]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/one/actions/jobs/5":
+			_, _ = io.WriteString(w, `{"status":"completed","conclusion":"success"}`)
+		default:
+			// A real GitHub would honor a delete; record it as a failure.
+			gh.problems = append(gh.problems, "unexpected forward "+r.Method+" "+r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer fake.Close()
+
+	policy := ghapi.Policy{AppID: 7, UpstreamAPIBase: fake.URL, Installations: []ghapi.Installation{{
+		InstallationID: 11, OwnerID: 101, Owner: "acme",
+		Repositories: []ghapi.Repository{{ID: 1001, FullName: "acme/one"}, {ID: 1002, FullName: "acme/two"}},
+	}}}
+	mediatorLog := &bytes.Buffer{}
+	newMediator := func() *ghapi.Mediator {
+		m, err := ghapi.New(ghapi.Config{Policy: policy, Key: appKey, Transport: fake.Client().Transport, Logger: slog.New(slog.NewTextHandler(mediatorLog, nil))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	var current sync.Map
+	current.Store(0, newMediator())
+	var deletesAtMediator []int
+	var mu sync.Mutex
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m, _ := current.Load(0)
+		recorder := httptest.NewRecorder()
+		m.(*ghapi.Mediator).ServeHTTP(recorder, r)
+		if r.Method == http.MethodDelete {
+			mu.Lock()
+			deletesAtMediator = append(deletesAtMediator, recorder.Code)
+			mu.Unlock()
+		}
+		for key, values := range recorder.Header() {
+			w.Header()[key] = values
+		}
+		w.WriteHeader(recorder.Code)
+		_, _ = w.Write(recorder.Body.Bytes())
+	}))
+	defer front.Close()
+
+	client := github.NewClient(&config.Config{GitHubAPIBase: front.URL})
+	installation := &store.Installation{ID: 11}
+	st := &fakeStore{
+		appCfg:        &store.AppConfig{AppID: 7, PEM: managerPEM},
+		installations: map[string]*store.Installation{"acme/one": installation, "acme/two": installation},
+		jobs:          []*store.Job{{ID: 5, Repo: "acme/one", Status: "in_progress", UpdatedAt: time.Now().Add(-2 * time.Hour)}},
+	}
+	managerLog := &bytes.Buffer{}
+	logger := slog.New(slog.NewTextHandler(managerLog, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	r := New(st, &fakeDocker{}, client, logger, time.Hour, "gharp-proof-", "gharp-", "", nil, 0)
+	ctx := context.Background()
+
+	r.sweepGitHubGhostRunners(ctx)
+	r.sweepStaleInProgressJobs(ctx)
+
+	if !slices.Equal(deletesAtMediator, []int{403, 403}) {
+		t.Fatal("expected one denied delete per repository", deletesAtMediator)
+	}
+	for _, request := range gh.seen() {
+		if strings.HasPrefix(request, "DELETE ") {
+			t.Fatal("delete reached GitHub", request)
+		}
+	}
+	// Both repositories were swept and the cycle finished despite the denials.
+	for _, want := range []string{"DeleteRepoRunner failed", "status 403", "reconciler/github: sweep complete", "deleted=0"} {
+		if !strings.Contains(managerLog.String(), want) {
+			t.Fatal("missing manager log", want, managerLog.String())
+		}
+	}
+	if len(st.jobMarks) != 1 || st.jobMarks[0] != (jobMark{5, "success"}) {
+		t.Fatal("stale job sweep failed", st.jobMarks)
+	}
+
+	// The rest of the manager's surface.
+	token, err := client.InstallationToken(ctx, "unused", 11)
+	if err != nil || token != "read-token" {
+		t.Fatal("cached token", err)
+	}
+	before := len(gh.seen())
+	registration, err := client.RegistrationToken(ctx, token, "acme/one")
+	if err != nil || !strings.HasPrefix(registration, "gharp-placeholder-") {
+		t.Fatal("placeholder registration", err)
+	}
+	if _, err = client.ConvertCode(ctx, "code"); err == nil {
+		t.Fatal("manifest conversion permitted")
+	}
+	if _, err = client.ListRepoRunners(ctx, token, "acme/outside"); err == nil {
+		t.Fatal("repository outside policy permitted")
+	}
+	if len(gh.seen()) != before {
+		t.Fatal("refused or placeholder request forwarded", gh.seen()[before:])
+	}
+
+	// A restarted mediator has forgotten the manager's cached token. The real
+	// client must see a transient error, never AuthFailed (which cancels jobs).
+	current.Store(0, newMediator())
+	status, err := client.WorkflowJob(ctx, token, "acme/one", 5)
+	if err == nil {
+		t.Fatal("forgotten token read as job state", status)
+	}
+	st.jobs[0].Status = "in_progress"
+	r.sweepStaleInProgressJobs(ctx)
+	if len(st.jobMarks) != 1 || len(gh.seen()) != before {
+		t.Fatal("restart changed job state or forwarded", st.jobMarks)
+	}
+
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if len(gh.problems) != 0 {
+		t.Fatal(gh.problems)
+	}
+	for _, secret := range []string{"read-token", "eyJ"} {
+		if strings.Contains(mediatorLog.String(), secret) {
+			t.Fatal("mediator logged a credential")
+		}
+	}
+}
