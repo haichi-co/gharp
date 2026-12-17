@@ -303,6 +303,9 @@ func TestJournalProcessHelper(t *testing.T) {
 			t.Fatal(e)
 		}
 		if mode == "retire-committed" {
+			if err = s.Quarantine(ctx, owner, l.Key); err != nil {
+				t.Fatal(err)
+			}
 			if err = s.Retire(ctx, owner, certificate(owner, l)); err != nil {
 				t.Fatal(err)
 			}

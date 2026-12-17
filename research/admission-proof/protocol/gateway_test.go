@@ -34,6 +34,25 @@ func (a *gatewayAuthority) Observe(context.Context, string, int64) (proof.Snapsh
 	}
 	return s, e
 }
+
+var fixtureTiming = Timing{5 * time.Second, 10 * time.Second, time.Minute, time.Hour}
+var fixtureTrust = strings.Repeat("b", 64)
+
+func (a *gatewayAuthority) ObserveScope(ctx context.Context, id proof.Identity) (ScopeSnapshot, error) {
+	v, err := a.Observe(ctx, "", 0)
+	return ScopeSnapshot{Identity: v.Identity, AppID: v.AppID, AccountID: v.AccountID,
+		OwnerType: v.OwnerType, Visibility: v.Visibility, Selection: v.Selection, Selected: v.Selected,
+		Suspended: v.Suspended, RepoRunnerAllowed: v.Private, TrustDigest: fixtureTrust, ObservedAt: v.ObservedAt}, err
+}
+func (a *gatewayAuthority) ObserveJob(ctx context.Context, id proof.Identity, jobID int64) (JobObservation, error) {
+	v, err := a.Observe(ctx, "", jobID)
+	return JobObservation{Identity: v.Identity, AppID: v.AppID, JobID: v.JobID, RunnerID: v.JobRunnerID,
+		Status: v.JobStatus, Labels: v.Labels, ObservedAt: v.ObservedAt}, err
+}
+func (a *gatewayAuthority) FindAssignments(context.Context, proof.Identity, int64, time.Time) (AssignmentScan, error) {
+	return AssignmentScan{}, nil
+}
+
 func (a *gatewayAuthority) fail() {
 	a.mu.Lock()
 	a.err = errors.New("offline authority")
@@ -71,17 +90,18 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	}
 	now := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
 	id := testReceipt(4).Identity
-	cfg := proof.Config{AppID: 55, Namespace: "fixture-", Image: testReceipt(4).Image, PilotLabel: "pilot", Labels: []string{"self-hosted", "linux", "pilot"}, WebhookSecret: []byte("synthetic-webhook-secret"), MaxSnapshotAge: time.Minute}
+	id.FullName = "haichi-co/repo"
+	cfg := proof.Config{AppID: 55, Namespace: "fixture-", Image: testReceipt(4).Image, PilotLabel: "pilot", Labels: []string{"self-hosted", "linux", "pilot"}, WebhookSecret: []byte("synthetic-webhook-secret"), MaxSnapshotAge: 30 * time.Second}
 	authority := &gatewayAuthority{snapshot: proof.Snapshot{Identity: id, AppID: 55, AccountID: id.OrgID, OwnerType: "Organization", Visibility: "private", Selection: "selected", JobStatus: "queued", Private: true, Selected: true, JobID: 4, Labels: cfg.Labels, ObservedAt: now}}
 	f := &gatewayFixture{t: t, store: s, path: path, owner: o, cfg: cfg, authority: authority, now: now, id: id}
-	f.gateway, err = NewDurableGateway(ctx, s, o, cfg, authority, func() time.Time { return f.now })
+	f.gateway, err = NewDurableGateway(ctx, s, o, cfg, authority, fixtureTiming, func() time.Time { return f.now })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.gateway.ReplacePolicy(ctx, proof.Policy{Version: 1, ExpiresAt: now.Add(time.Hour), Entries: []proof.Identity{id}}); err != nil {
+	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 1, ExpiresAt: now.Add(time.Hour), Entries: []RepoTrust{{id, fixtureTrust, now.Add(time.Hour)}}}); err != nil {
 		t.Fatal(err)
 	}
-	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"fixture-org/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","pilot"]}}`)
+	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"haichi-co/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","pilot"]}}`)
 	return f
 }
 func (f *gatewayFixture) send(g *DurableGateway, body []byte, kind, delivery string, next http.Handler) int {
@@ -101,7 +121,7 @@ func (f *gatewayFixture) reopen() (*Store, *DurableGateway) {
 		f.t.Fatal(e)
 	}
 	f.t.Cleanup(func() { _ = s.Close() })
-	g, e := NewDurableGateway(context.Background(), s, f.owner, f.cfg, f.authority, func() time.Time { return f.now })
+	g, e := NewDurableGateway(context.Background(), s, f.owner, f.cfg, f.authority, fixtureTiming, func() time.Time { return f.now })
 	if e != nil {
 		f.t.Fatal(e)
 	}
@@ -215,7 +235,7 @@ func TestDurableGatewayLifecycleOutageRetainsLease(t *testing.T) {
 func TestDurableGatewayPolicyPoisonAndPinsSurviveReopen(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
-	stale := proof.Policy{Version: 1, ExpiresAt: f.now.Add(time.Hour), Entries: []proof.Identity{f.id}}
+	stale := RepoPolicy{Version: 1, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour)}}}
 	if f.gateway.ReplacePolicy(ctx, stale) != ErrQuarantined {
 		t.Fatal("stale reload accepted")
 	}
@@ -232,7 +252,7 @@ func TestDurableGatewayPolicyPoisonAndPinsSurviveReopen(t *testing.T) {
 	}
 	cfg := f.cfg
 	cfg.Image = "other@sha256:" + strings.Repeat("d", 64)
-	if _, e := NewDurableGateway(ctx, f.store, f.owner, cfg, f.authority, func() time.Time { return f.now }); e != ErrStore {
+	if _, e := NewDurableGateway(ctx, f.store, f.owner, cfg, f.authority, fixtureTiming, func() time.Time { return f.now }); e != ErrStore {
 		t.Fatal("config pin changed")
 	}
 }
@@ -247,7 +267,7 @@ func TestDurableGatewayRejectsSignedPolicyAndAuthorityNegatives(t *testing.T) {
 			case "wrong-labels":
 				body = bytes.Replace(body, []byte(`"pilot"`), []byte(`"other"`), 1)
 			case "unapproved":
-				_ = f.gateway.ReplacePolicy(context.Background(), proof.Policy{Version: 2, ExpiresAt: f.now.Add(time.Hour)})
+				_ = f.gateway.ReplacePolicy(context.Background(), RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour)})
 			case "stale":
 				f.authority.snapshot.ObservedAt = f.now.Add(-time.Hour)
 			case "authority-error":
@@ -355,7 +375,7 @@ func TestDurableGatewayInvalidSignatureAndHeaders(t *testing.T) {
 }
 func TestDurableGatewaySchemaRejectsCorruptExtension(t *testing.T) {
 	f := newGatewayFixture(t)
-	raw, _ := json.Marshal(state{Receipts: map[int64]record{}, Gateway: &gatewayState{ConfigDigest: "invalid"}})
+	raw, _ := json.Marshal(state{Version: 2, Assignments: map[int64]assignment{}, Receipts: map[int64]record{}, Gateway: &gatewayState{ConfigDigest: "invalid"}})
 	if _, e := f.store.db.Exec("UPDATE journal SET state=?", raw); e != nil {
 		t.Fatal(e)
 	}
@@ -368,7 +388,7 @@ func gatewayCrashProcess(t *testing.T, s *Store, o Owner) {
 	t.Helper()
 	// Construct the same pinned fixture configuration, but use the parent's store.
 	f := newGatewayFixture(t)
-	g, err := NewDurableGateway(context.Background(), s, o, f.cfg, f.authority, func() time.Time { return f.now })
+	g, err := NewDurableGateway(context.Background(), s, o, f.cfg, f.authority, fixtureTiming, func() time.Time { return f.now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +432,7 @@ func TestDurableGatewayTakeoverFencesOldCompletion(t *testing.T) {
 	if f.gateway.finish(ctx, "old", strings.Repeat("a", 64), true) != ErrFenced {
 		t.Fatal("old ack not fenced")
 	}
-	g, err := NewDurableGateway(ctx, f.store, o, f.cfg, f.authority, func() time.Time { return f.now })
+	g, err := NewDurableGateway(ctx, f.store, o, f.cfg, f.authority, fixtureTiming, func() time.Time { return f.now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +445,7 @@ func TestDurableGatewayPolicyChangeDuringObservation(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
 	f.authority.onObserve = func() {
-		if err := f.gateway.ReplacePolicy(ctx, proof.Policy{Version: 2, ExpiresAt: f.now.Add(time.Hour)}); err != nil {
+		if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -448,7 +468,7 @@ func TestDurableGatewayExpiryAndInvalidPolicyAreDurable(t *testing.T) {
 			if mode == "expired" {
 				f.now = f.now.Add(time.Hour)
 			} else {
-				p := proof.Policy{Version: 2, ExpiresAt: f.now.Add(time.Hour), Entries: []proof.Identity{f.id, f.id}}
+				p := RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour)}, {f.id, fixtureTrust, f.now.Add(time.Hour)}}}
 				if mode == "stale-version" {
 					p.Version = 1
 					p.Entries = p.Entries[:1]
@@ -498,7 +518,7 @@ func TestDurableGatewayRecoveredAssemblyUsesSuccessorEpoch(t *testing.T) {
 		mints++
 		return Secret{[]byte(tokenCanary), f.now.Add(time.Hour)}, nil
 	})
-	gate, sup, owner, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
+	gate, sup, owner, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, fixtureTiming, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
 	if err != nil || owner.Epoch != f.owner.Epoch+1 {
 		t.Fatalf("recovery assembly: %v", err)
 	}
@@ -530,7 +550,7 @@ func TestDurableGatewayRecoveryFailureExposesNoAdmission(t *testing.T) {
 		t.Fatal("recovery minted token")
 		return Secret{}, ErrQuarantined
 	})
-	gate, sup, _, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
+	gate, sup, _, err := RecoverGateway(ctx, f.store, f.cfg, f.authority, fixtureTiming, issuer, agent, func() time.Time { return f.now }, 5*time.Second)
 	if err == nil || gate != nil || sup != nil {
 		t.Fatal("failed recovery exposed admission")
 	}

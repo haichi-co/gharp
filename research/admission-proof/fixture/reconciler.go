@@ -57,7 +57,7 @@ type ReconcilerHarness struct {
 
 func NewReconciler(t testing.TB) *ReconcilerHarness {
 	t.Helper()
-	h := New(t)
+	h := NewRepository(t)
 	ctx := context.Background()
 	store, err := protocol.Provision(ctx, filepath.Join(t.TempDir(), "broker.db"), "reconcile-fixture")
 	if err != nil {
@@ -67,11 +67,11 @@ func NewReconciler(t testing.TB) *ReconcilerHarness {
 	backend := &ReconcileBackend{}
 	backend.AllowCleanup.Store(true)
 	issuer := reconcileIssuer{now: h.Now}
-	gate, sup, owner, err := protocol.RecoverGateway(ctx, store, h.Config, h.Authority, issuer, backend, func() time.Time { return h.Now }, 5*time.Second)
+	gate, sup, owner, err := protocol.RecoverGateway(ctx, store, h.Config, RepositoryAuthority{Fixture: h.Authority}, RepositoryTiming, issuer, backend, func() time.Time { return h.Now }, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = gate.ReplacePolicy(ctx, h.Policy); err != nil {
+	if err = gate.ReplacePolicy(ctx, RepositoryPolicy(h.Policy)); err != nil {
 		t.Fatal(err)
 	}
 	adapter, err := protocol.NewCommandAdapter(sup, h.Config.Namespace)
@@ -79,7 +79,7 @@ func NewReconciler(t testing.TB) *ReconcilerHarness {
 		t.Fatal(err)
 	}
 	name := h.Config.Namespace + "1-1234abcd"
-	request := proof.LaunchRequest{RepoURL: "https://github.com/fixture-org/repo", RunnerName: name, ContainerName: name, Labels: strings.Join(h.Config.Labels, ","), Image: h.Config.Image}
+	request := proof.LaunchRequest{RepoURL: "https://github.com/" + h.Policy.Entries[0].FullName, RunnerName: name, ContainerName: name, Labels: strings.Join(h.Config.Labels, ","), Image: h.Config.Image}
 	if h.Post(gate.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := adapter.Launch(r.Context(), owner, request, "fixture-lease", "fixture-request"); err != nil {
 			t.Fatal(err)

@@ -30,6 +30,16 @@ func TestReconcilerProjectionRequiresFullSettlement(t *testing.T) {
 	if err != nil || len(claims) != 1 || claims[0].Name != q.ContainerName || claims[0].BoundAtUnix != f.now.Unix() {
 		t.Fatal("bound-time projection invalid")
 	}
+	if err := a.Remove(ctx, q.ContainerName); err != ErrQuarantined || f.agent.cleanups != 0 {
+		t.Fatal("healthy claim authorized removal", err)
+	}
+	held, err := f.store.Current(ctx)
+	if err != nil || held == nil {
+		t.Fatal("healthy claim lost", err)
+	}
+	if err = f.store.Quarantine(ctx, f.owner, held.Key); err != nil {
+		t.Fatal(err)
+	}
 	f.agent.uncertainCleanup = true
 	if err := a.Remove(ctx, q.ContainerName); err == nil {
 		t.Fatal("uncertain cleanup reported success")
