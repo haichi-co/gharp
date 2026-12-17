@@ -240,6 +240,10 @@ func TestJournalProcessHelper(t *testing.T) {
 	}
 	owner := Owner{storeID, 1}
 	ctx := context.Background()
+	if strings.HasPrefix(mode, "v2-") {
+		crashAssignment(t, s, mode)
+		return
+	}
 	if mode == "gateway-pending" {
 		gatewayCrashProcess(t, s, owner)
 		return
@@ -303,6 +307,9 @@ func TestJournalProcessHelper(t *testing.T) {
 			t.Fatal(e)
 		}
 		if mode == "retire-committed" {
+			if err = s.Quarantine(ctx, owner, l.Key); err != nil {
+				t.Fatal(err)
+			}
 			if err = s.Retire(ctx, owner, certificate(owner, l)); err != nil {
 				t.Fatal(err)
 			}

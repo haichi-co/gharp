@@ -63,6 +63,16 @@ func TestProofConstrainedDockerCLI(t *testing.T) {
 	if err = exec.CommandContext(ctx, "docker", "run", "--privileged").Run(); err == nil {
 		t.Fatal("native fallback permitted")
 	}
+	if err = docker.ForceRemove(ctx, h.Name); err == nil || h.Backend.Cleanups.Load() != 0 {
+		t.Fatal("healthy claim authorized removal")
+	}
+	held, err := h.Store.Current(ctx)
+	if err != nil || held == nil {
+		t.Fatal("held claim absent", err)
+	}
+	if err = h.Store.Quarantine(ctx, h.Owner, held.Key); err != nil {
+		t.Fatal(err)
+	}
 	h.Backend.AllowCleanup.Store(false)
 	if err = docker.ForceRemove(ctx, h.Name); err == nil {
 		t.Fatal("uncertain settlement reported success")

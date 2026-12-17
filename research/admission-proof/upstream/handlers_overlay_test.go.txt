@@ -15,7 +15,7 @@ import (
 func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
 	for _, scenario := range []string{"allowed", "unapproved-org", "all-mode", "internal", "stale", "api-down", "no-pilot"} {
 		t.Run(scenario, func(t *testing.T) {
-			h := fixture.New(t)
+			h := fixture.NewRepository(t)
 			ctx := context.Background()
 			path := filepath.Join(t.TempDir(), "gateway.db")
 			journal, err := protocol.Provision(ctx, path, "upstream-gateway")
@@ -27,11 +27,11 @@ func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			gateway, err := protocol.NewDurableGateway(ctx, journal, owner, h.Config, h.Authority, func() time.Time { return h.Now })
+			gateway, err := protocol.NewDurableGateway(ctx, journal, owner, h.Config, fixture.RepositoryAuthority{Fixture: h.Authority}, fixture.RepositoryTiming, func() time.Time { return h.Now })
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = gateway.ReplacePolicy(ctx, h.Policy); err != nil {
+			if err = gateway.ReplacePolicy(ctx, fixture.RepositoryPolicy(h.Policy)); err != nil {
 				t.Fatal(err)
 			}
 			body := h.Body(1, "queued")
@@ -75,7 +75,7 @@ func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			restored, err := protocol.NewDurableGateway(ctx, reopened, owner, h.Config, h.Authority, func() time.Time { return h.Now })
+			restored, err := protocol.NewDurableGateway(ctx, reopened, owner, h.Config, fixture.RepositoryAuthority{Fixture: h.Authority}, fixture.RepositoryTiming, func() time.Time { return h.Now })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -86,7 +86,7 @@ func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
 			p := h.Policy
 			p.Version++
 			p.Entries = nil
-			if err = restored.ReplacePolicy(ctx, p); err != nil {
+			if err = restored.ReplacePolicy(ctx, fixture.RepositoryPolicy(p)); err != nil {
 				t.Fatal(err)
 			}
 			h.Authority.Fail(errors.New("fixture offline"))

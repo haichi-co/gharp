@@ -96,7 +96,7 @@ func newAgentFixture(t *testing.T) *agentFixture {
 	}
 	t.Cleanup(func() { _ = f.agent.Close() })
 	f.backend.before = func(method string) {
-		s, e := Open(context.Background(), f.path, agentStoreID)
+		s, e := openStore(context.Background(), f.path, agentStoreID, 1)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -601,7 +601,7 @@ func TestIndependentAgentSupervisorTLSIntegration(t *testing.T) {
 	issuer := issuerFunc(func(context.Context, Receipt) (Secret, error) {
 		return Secret{[]byte(tokenCanary), f.now.Add(time.Hour)}, nil
 	})
-	gate, sup, owner, e := RecoverGateway(ctx, f.store, f.cfg, f.authority, issuer, remote, func() time.Time { return f.now }, 5*time.Second)
+	gate, sup, owner, e := RecoverGateway(ctx, f.store, f.cfg, f.authority, fixtureTiming, issuer, remote, func() time.Time { return f.now }, 5*time.Second)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -610,6 +610,7 @@ func TestIndependentAgentSupervisorTLSIntegration(t *testing.T) {
 		t.Fatal(e)
 	}
 	q := transportLease().Manifest.Request
+	q.RepoURL = "https://github.com/" + f.id.FullName
 	if f.send(gate, f.body, "workflow_job", "integrated", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if e := adapter.Launch(r.Context(), owner, q, "integrated", "integrated"); e != nil {
 			t.Fatal(e)

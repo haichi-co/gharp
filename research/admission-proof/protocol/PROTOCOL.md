@@ -1,12 +1,44 @@
 # Durable supervisor and registration protocol
 
-Reference increment: [#15](https://github.com/haichi-co/gharp/issues/15), following [#13](https://github.com/haichi-co/gharp/issues/13). This specifies a candidate protocol and executes a real temporary SQLite journal and synthetic process-pipe/crash tests. It does not provide a production daemon, authenticated IPC, GitHub issuer or Docker/bootstrap agent. It does not select or provision a production store.
+## Repository-scoped execution (#38)
+
+[Decision B](https://github.com/haichi-co/gharp/issues/36) and the [accepted contract](https://github.com/haichi-co/gharp/issues/38) govern this hermetic reference. Live admission is empty. The broker grants one repository-scoped ephemeral launch. GitHub selects the eligible job.
+
+### Why demand and assignment differ
+
+The [#33 diagnostic](https://github.com/haichi-co/gharp/issues/33) at base `088f680ee3fbd6fa97622762e791fee4b001579b` (blob `4c78d67fe8a47719f2bc4f4701d02dbda4cccb36`, `TestAssignmentCompletionDiagnostic`) injected completion for job 5 while the lease named job 4. The old broker kept running on 5's completion and quarantined on 4's. That counterexample supersedes the stage check from #31. It never demonstrated real scheduling. The memory model remains historical. The durable tests now exercise both possible assignments and their independent retirement paths.
+
+| Fact | Evidence | Consequence |
+| --- | --- | --- |
+| Demand D | Signed queued origin, positive App, organization, installation and repository IDs, canonical name, exact labels, pinned image and policy revision | Immutable receipt and token-free launch manifest. The runner name encodes D. Spend once under a unique store, epoch, lease and request key. |
+| Runner R | Settled configure proof on that key, before listener start | Only the positive numeric runner ID establishes ownership. Check the name as corroboration. |
+| Actual job A | Fresh independent repository job read for R after committed start intent | Bind one numeric job ID permanently to this lease. Preserve confirmed run and attempt, observation times, source, phase, bounded conclusion and revision. |
+| Drain | Committed quarantine reason on the launch record | Authorizes a fenced cleanup attempt. Preserve the first reason and the slot across uncertainty. |
+| Retirement | Complete current-owner ExitProof for the precise lease and request | Store proof, terminalize D and clear the slot atomically. Preserve every consumed receipt, A index and identifier tombstone. |
+
+Before reservation, broker mint, configure and start, check fresh repository scope and queued, unassigned D. A signed cancellation or other-runner assignment blocks further pre-start effects. After StartRequested it updates D alone. A can equal D, consume another admitted receipt without allocating another key, or have no receipt at all. The latter creates no manager row. Different actual labels are possible because matching may use a subset. Conflicting runner, scope, job or confirmed run/attempt evidence quarantines the existing key. A late start acknowledgement cannot restore it.
+
+### Observation, ordering and time
+
+`RepoAuthority.ObserveScope` independently supplies private organization ownership, active selected membership, repository-runner eligibility and the observed digest of the expiring trust envelope. `ObserveJob` supplies job evidence. `FindAssignments` searches across attempts including jobs queued before registration. A real observer must stop at ten pages or 1,000 candidates and report truncation. The reference also rejects oversized candidate sets. An empty or incomplete scan gives no proof of absence. Re-read a positive candidate before binding. Recheck the epoch, lease, phase, binding revision, policy, timestamps and freshness in SQLite after external reads. Discard superseded observations.
+
+A lease worker polls independently of HTTP and checks absolute deadlines. Standard fixture values are 5 s per operation, 10 s between polls, age in [0,30 s), 60 s to learn A and 1 h maximum runtime. Shortened timers exercise expiry without webhook delivery. Clock reversal, unavailable scope or unknown bound-job authority fails closed. Overlapping cleanup attempts coalesce. A later tick or explicit retry may settle an incomplete proof. After takeover, fence and drain old work before admission. These are local detection and retry limits. Remote settlement may remain unknown indefinitely.
+
+Signed lifecycle events are hints. Exact signed completion of a bound A can request drain even after expiry or during outage. An unverified owned-runner claim during observation failure returns 503 and drains without inventing A. Unrelated completion cannot free the slot. Deduplicate delivery ID plus event/body hash and semantic event plus canonical JSON digest. Record verified receiptless observations against the actual index. Only eligible known queues and their matching lifecycle bytes reach the manager. A queue read racing A must recheck the permanent index before committing intent. An already committed forward may finish once, but its stale command cannot mint. Pending ambiguous forwarding remains unavailable across reopen and new delivery IDs.
+
+### Compatibility and deployment gates
+
+Provision fresh temporary broker schema 2 with state version 2 and a configuration digest binding repository-only ephemeral mode. Broker and independent schema 1 agent journals reject one another. Keep the existing agent transport and launch manifest. Never migrate, reset, prune or restore automatically. Legacy migration would require separate authorization preserving all replay history. Strict decoding and the 8 MiB state cap fail closed.
+
+The [upstream webhook](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/httpapi/handlers/webhook.go) projects logical busy/finished state by name. Inspect and List still report the physical claim. Remove requires committed drain intent on the exact current key. **Deployment remains blocked.** The [upstream reconciler](https://github.com/muhac/actions-runner-pool/blob/057b88c2ef098a3912ad2d05eac3543e7a907b9d/internal/reconciler/reconciler.go) can delete GitHub registrations directly with App credentials, bypassing a Docker shim. Disable or equivalently fence every direct deletion path including sweeper and API paths, or return for an architecture decision. Upstream pre-mint remains separate from broker mint.
+
+Pilot evidence must establish actual repository-only ephemeral configure, one-job behavior, cross-repository negative routing, independently verified policy and complete registration settlement. Review every eligible ref, workflow, caller, dispatch actor, fork/PR context and pinned dependency. Exclude any repository with an untrusted scheduling path. Labels, protected main and observation after start cannot enforce that boundary. Real adapters and assembly (#4), isolation (#5) and staging (#6) remain gated. No live job, runner or infrastructure evidence is claimed.
 
 ## Authenticated reference transport (#17)
 
 `NewAgentServer` and `NewRemoteAgent` now implement the Agent calls over TLS 1.3 with mutual certificate verification against explicitly supplied private trust pools. Each side requires the configured peer DNS SAN; tests use synthetic certificates and loopback. This supplements the original in-process reference above. It is not a production daemon, credential provisioning system, Unix peer-UID implementation or a fenced runtime backend.
 
-The only route is POST `/agent/v1`, application/json. Version 1 messages carry exactly one fence/configure/start/cleanup operation. Admission/launch submission is not exposed. Frames are capped at 32 KiB, token bytes at 4096; unknown fields, duplicate/case-alias keys, trailing JSON, invalid version/identity shape and irrelevant operation fields are denied. Server read/write/header/idle and client handshake/response/overall timeouts are explicit. Context cancellation is cooperative inside the backend; a timeout cannot establish that an external effect did not happen.
+The current agent route is POST `/agent/v2`, application/json. Version 2 messages carry exactly one fence/configure/start/cleanup operation. Admission/launch submission is not exposed. Frames are capped at 32 KiB, token bytes at 4096; unknown fields, duplicate/case-alias keys, trailing JSON, invalid version/identity shape and irrelevant operation fields are denied. Server read/write/header/idle and client handshake/response/overall timeouts are explicit. Context cancellation is cooperative inside the backend; a timeout cannot establish that an external effect did not happen.
 
 Configure carries token bytes in the authenticated encrypted request body. Buffers owned by this adapter are cleared on return; JSON/TLS/runtime copies are not proven erased. Disable request-body capture in any later deployment. Responses contain fixed codes and typed proofs, never arbitrary backend errors or echoed token bytes. No proxy is configured, redirects are refused, keepalive reuse is disabled and requests have no replay body. Calls are never automatically retried; an uncertain result must retain the supervisor lease.
 
@@ -26,13 +58,13 @@ The signed route/header/body checks precede admission. Queued work requires curr
 
 Delivery IDs are durably bound to event/body digests. Observed success suppresses duplicate forwarding across reopen. An observed non-success can be retried while the same receipt remains admitted. A process kill, panic, canceled acknowledgement or owner change can leave pending intent; it returns 503 and is never automatically replayed under the same or another delivery ID. No timeout or policy reload clears it. Operator-reviewed delivery reconciliation is not implemented. This deliberately sacrifices automatic recovery of ambiguous forwarding. Policy revision changes can also prevent an old failed admission from retrying; they never replace spent/revoked history.
 
-Signed known completion/removal uses persisted stable identities without live API availability or active policy. Mixed installation-repository messages containing removals revoke the matching known receipts; additions in those bytes cannot create an admission receipt. A held lease becomes quarantined and remains held. Unknown lifecycle events and installation discovery/additions are not forwarded by this reference. Completion forwarding or revocation is not physical retirement: only the supervisor's full matching settlement certificate releases the slot.
+Signed known completion/removal uses persisted stable identities without live API availability or active policy. Mixed installation-repository messages containing removals revoke the matching known receipts; additions in those bytes cannot create an admission receipt. Scope removal quarantines a held lease. Demand completion follows the stage and assignment rules above. Unknown lifecycle events and installation discovery/additions are not forwarded by this reference. Completion forwarding or revocation is not physical retirement: only the supervisor's full matching settlement certificate releases the slot.
 
 The gateway implements the supervisor's `Authority` interface, checking current policy, gateway-origin receipt, persisted nonterminal state and fresh external authority before and after the API read. Integration tests connect signed gateway input through the durable command adapter and supervisor to the mutually authenticated loopback Agent transport. The pinned real upstream handler is also exercised for allowed/denied admission, unchanged bytes, reopen replay suppression and cleanup during an outage. A killed subprocess verifies that committed pending delivery and policy/receipt metadata survive normal OS process termination.
 
 Use `RecoverGateway` to assemble a successor: an admission-denying supervisor first takes the new epoch, fences the agent and drains old work; only successful recovery returns the restored gateway and launch-capable supervisor bound to that new owner. This avoids reusing a gateway's stale owner after `Supervisor.Recover`. Failure returns no gateway/supervisor for serving. An integration test executes recovery, rejects the old owner, restores policy and launches through the new owner.
 
-The journal gains an optional typed Gateway field. New code accepts historical reference stores with no gateway until explicit attachment; old strict decoders reject stores containing the extension. There is no automatic production migration, downgrade, retention pruning or missing-store provisioning. The existing 8 MiB state cap still fails closed, including delivery history. Power-loss, valid-backup rollback and storage-hardware assumptions remain outside process-crash evidence.
+The journal gains an optional typed Gateway field. Only a valid v2 broker journal can attach a gateway; old strict decoders reject stores containing the extension. There is no automatic production migration, downgrade, retention pruning or missing-store provisioning. The existing 8 MiB state cap still fails closed, including delivery history. Power-loss, valid-backup rollback and storage-hardware assumptions remain outside process-crash evidence.
 
 This does not install an HTTP service, upstream command executable or constrained reconciler shim. Production GitHub/runtime/bootstrap adapters, independent durable agent fencing, registration settlement, authenticated launch submission, bounded downstream proxying, explicit ambiguous-delivery recovery and operational rollout remain required. Upstream still pre-mints its unused token before the guard; external authorization changes are not atomic with forwarding or GitHub binding.
 
@@ -82,23 +114,11 @@ The pinned [upstream Docker wrapper](https://github.com/muhac/actions-runner-poo
 
 The broker now retains each bound manifest and bind timestamp in receipt history after physical retirement. The list prefix must exactly match the configured instance namespace; at most one protected claim is emitted. Its timestamp is the broker bind time, formatted for upstream grace handling, not a claim about physical Docker creation. Historical records missing metadata are not silently filled; unsupported projection fails closed. New strict metadata must match its receipt and held manifest. Old readers reject the optional fields when present; no automatic migration or pruning occurs.
 
-Remove is restricted to the exact recorded name. A terminal record is idempotent; a held record calls `Supervisor.DrainKey`, rechecking the expected key before quarantine and passing that same binding through cleanup. A stale request cannot drain a successor. Success still requires the full agent settlement certificate and durable broker retirement; an empty runtime listing or logical manager row is insufficient.
+Remove is restricted to the exact recorded name. A terminal record is idempotent; a held record requires pre-existing durable drain intent and a matching current key before cleanup. A stale request cannot drain a successor. Success still requires the full agent settlement certificate and durable broker retirement; an empty runtime listing or logical manager row is insufficient.
 
 New overlays execute the actual pinned `ExecDocker` against a copied test executable acting as the shim child, with synthetic PEM files and a loopback broker endpoint. They exercise inspect/list/remove, timestamp parsing, unknown scope, unsupported native commands, uncertain settlement and terminal idempotency without native Docker. Linux CI runs the entire reconciler package with race detection; Windows runs the added cross-platform proof because upstream's older Docker tests use POSIX shell fixtures. The existing five upstream package suites remain in the runner. Both CLI clients are cross-compiled for Linux ARM64; compilation is not native host execution.
 
 This shim does not intercept upstream GitHub-side ghost deletion, optional maintenance commands or direct workdir cleanup. Those paths require separate configuration/authority review before deployment. Real runtime/bootstrap/registration effects remain a backend requirement; no OCI access, real credentials, service installation, actual registration or production change occurs here.
-
-## Stage-aware job binding (#31)
-
-The durable gateway previously required queued status even in the supervisor's post-start authority check, causing a correctly assigned in-progress job to be quarantined. `Snapshot.JobRunnerID` now represents the independently observed [workflow-job `runner_id`](https://docs.github.com/en/rest/actions/workflow-jobs#get-a-job-for-a-workflow-run). A real observer must populate it from a fresh API read, never from webhook hints or the requested lease. An unassigned queued job uses zero; an in-progress job with missing identity remains unknown and denied. The actual API observer remains an implementation requirement.
-
-Before start delegation, admission and authority checks still require queued and unbound. Only once the held lease is StartRequested or Running with its verified bootstrap runner ID may a queued/in-progress job be accepted on that exact runner; a still-unbound queued job also remains eligible during connection startup. Foreign assignment, terminal/other statuses and missing in-progress identity are denied. All identity/private/selected/label/freshness/policy checks remain mandatory before and after the observation. Quarantined work and spent receipts missing their held lease cannot regain launch authority.
-
-The regression was reproduced before the fix. Tests cover the owned transition during start delegation and after acknowledgement, pre-start assignment denial, foreign/missing identities, completed/cancelled status, stale authority and concurrent policy/quarantine changes. Denial retains the lease and does not repeat mint/start. This is a stage/ownership validation fix, not atomic GitHub job reservation or a zero unauthorized-binding guarantee; observation, cleanup and settlement limits remain unchanged. The original memory model remains a separate historical diagnostic, not the durable service assembly.
-
-A queued/unbound target alone does not establish which eligible job the listener actually receives. Actual-job correlation, alternate queued jobs and completion/drain mapping still need separate proof before deployment; this fix does not relax the existing per-job replay contract to assume those outcomes.
-
-`TestAssignmentCompletionDiagnostic` executes a synthetic lifecycle counterexample: after a launch bound to receipt 4, completion for an unknown or separately admitted job 5 leaves the held receipt-4 lease running; completion for job 4 quarantines it. The known job-5 event is forwarded and revokes its own receipt; the unknown one is not forwarded. A separate explicit drain retires the held lease using a synthetic complete settlement proof, and replay of the trigger remains denied before and after retirement. The completed known alternate also cannot be reserved. This fixture injects events rather than scheduling actual jobs; it does not establish that GitHub assigned job 5, that the workload exited, or that a real settlement certificate can be produced. Correlation and cleanup require a reviewed design and real-adapter evidence before deployment.
 
 ## Roles and authority
 
@@ -113,20 +133,20 @@ A queued/unbound target alone does not establish which eligible job the listener
 
 These are protocol roles. Exact UIDs, paths, instance namespace, admission IDs and credentials remain private configuration. A production Unix-socket implementation must pin socket ownership and authenticate peer UIDs (for example with Linux peer credentials), separate receipt submission from launch/agent capabilities, and reject oversized or version-mismatched frames. The Go method interfaces in this reference are trusted in-process calls, not authenticated messages. Their structs are not bearer capabilities or signatures.
 
-The upstream manager still pre-mints its own registration token before invoking `RUNNER_COMMAND`, and needs its existing App credential. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. Neither adapter is implemented here.
+The upstream manager still pre-mints its own registration token before invoking `RUNNER_COMMAND`, and needs its existing App credential. This protocol **does not use that token**. A no-fork adapter must omit it from the command template and use the independently authorized broker path. The runtime socket must be exclusive to the agent; the upstream reconciler's Docker CLI operations also need a constrained shim through that authority. The reference exercises synthetic adapters only.
 
 ## Journal and ownership
 
 Explicit provisioning creates a new file exclusively with a pinned store identity. `Open` only accepts an existing regular, nonempty SQLite file with matching identity/schema, valid state and successful integrity/settings checks. A missing, empty, wrong or recognizably corrupt store fails closed. It never falls back to provisioning. Partial provisioning is left for inspection rather than deleted automatically.
 
-The local reference uses `modernc.org/sqlite v1.60.1`, matching pinned upstream, with `journal_mode=DELETE`, `synchronous=EXTRA`, a bounded busy timeout and `BEGIN IMMEDIATE` transactions. Critical pragmas are read back. SQLite documents [EXTRA's additional directory sync for DELETE journals](https://www.sqlite.org/pragma.html#pragma_synchronous) and the [locking/storage assumptions behind atomic commit](https://www.sqlite.org/atomiccommit.html). There are no cross-database transactions or network filesystems in the tests.
+The local reference uses `modernc.org/sqlite v1.60.1`, matching the baseline overlay pin, with `journal_mode=DELETE`, `synchronous=EXTRA`, a bounded busy timeout and `BEGIN IMMEDIATE` transactions. Critical pragmas are read back. SQLite documents [EXTRA's additional directory sync for DELETE journals](https://www.sqlite.org/pragma.html#pragma_synchronous) and the [locking/storage assumptions behind atomic commit](https://www.sqlite.org/atomiccommit.html). There are no cross-database transactions or network filesystems in the tests.
 
 A single transactional state record contains:
 
 - Store/schema identity and monotonically increasing owner epoch.
 - The agent-acknowledged epoch and whether it certified no untracked work.
 - Canonical receipt identity, App/job IDs, policy revision, admission/label digests and pinned image.
-- Durable admitted/spent/revoked/terminal state and never-reused lease/request identifiers.
+- Durable admitted/spent/consumed/revoked/terminal state and never-reused lease/request identifiers.
 - At most one held global lease, effect phase, bootstrap runner ID and token expiry metadata.
 
 There is **no token, private key, arbitrary backend error or raw webhook body field**. The snapshot is capped at 8 MiB and fails closed at capacity. This is a small reference schema, not a production retention/performance design. Tombstones are never automatically pruned. An indexed/archive-backed production layout needs its own review and replay invariant.
@@ -191,9 +211,27 @@ External visibility/installation changes can happen between the final check and 
 ## Executed tests and limits
 
 ```sh
-go -C research/admission-proof test -count=1 -timeout=90s ./protocol
+go -C research/admission-proof test -count=1 -timeout=90s -run '^TestV2' ./protocol
 go -C research/admission-proof test -race -count=1 -timeout=90s ./...
+go -C research/admission-proof mod verify
+go -C research/admission-proof vet ./...
+for client in gharp-launch gharp-docker; do
+ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "/tmp/$client-linux-arm64" ./cmd/$client
+ file "/tmp/$client-linux-arm64"
+done
+python3 research/admission-proof/upstream/run.py --race
+python3 - <<'PY'
+import runpy,sys
+run=runpy.run_path("research/admission-proof/upstream/run.py")["main"]
+run.__globals__["PIN"]="057b88c2ef098a3912ad2d05eac3543e7a907b9d"
+sys.argv=["run.py","--race"]
+run()
+PY
 ```
+
+Go 1.27.4 on Linux exercised 29 focused v2 groups including every named matrix group in #38. `TestV2AssignmentCommitCrash` and `TestV2CleanupCrashAndProof` interrupt SQLite on both sides of binding, terminal binding with drain, and explicit cleanup intent. `TestV2WorkerDeadlines`, `TestV2CleanupCoalesces`, `TestV2QueueRacesBinding` and `TestV2ForwardAlreadyInFlight` distinguish timer, overlap and forwarding order. The cancellation fixture checks the detached quarantine write and retained key. The policy mutation fixture changes the revision once across split reads.
+
+The checked-in harness pins `e6804c5bf36de8eb969019ec5ee478f1fc6d9997`. The accepted manager pin above changes module inputs (SQLite 1.60.1 to 1.62.0), workflows, documentation and other non-Go files. No production Go source differs. Run both against the same overlays. Cloud verification used a local mirror of the exact public commits for the isolated fetch. The harness verifies HEAD and rejects production source changes. The linked #38 PR records the tested head, command outcomes and hosted run so the evidence can identify the commit containing this document.
 
 The suite kills real separate processes before commit and after each committed effect phase, reopens actual SQLite state, competes three processes for one lease, checks stale owners, and checks atomic slot retirement plus terminal history. It runs a synthetic token through an actual child stdin pipe and starts a distinct clean workload helper only afterward. It also executes authority changes during mint/configure/start, bad bootstrap proof, expiry, cancellation and uncertain cleanup scenarios.
 

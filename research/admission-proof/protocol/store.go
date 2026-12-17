@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	proof "gharp.local/admissionproof"
@@ -59,10 +60,15 @@ type Receipt struct {
 	AdmissionDigest, LabelsDigest, Image string
 }
 type record struct {
-	Receipt                   Receipt
-	State, LeaseID, RequestID string
-	Manifest                  *LaunchManifest `json:",omitempty"`
-	BoundAtUnix               int64           `json:",omitempty"`
+	Receipt                           Receipt
+	State, LeaseID, RequestID         string
+	Manifest                          *LaunchManifest `json:",omitempty"`
+	BoundAtUnix                       int64           `json:",omitempty"`
+	Key                               Key
+	RunnerID, ActualJobID, ConsumedBy int64
+	StartedAt, ScopeAt, LifecycleAt   time.Time
+	Exit                              *ExitProof `json:",omitempty"`
+	Lifecycle, Drain                  string
 }
 type Lease struct {
 	Key              Key
@@ -73,6 +79,8 @@ type Lease struct {
 	Manifest         *LaunchManifest `json:",omitempty"`
 }
 type state struct {
+	Version         int `json:",omitempty"`
+	Assignments     map[int64]assignment
 	Epoch, AckEpoch uint64
 	NoUntrackedWork bool
 	Receipts        map[int64]record
@@ -102,14 +110,14 @@ var fullName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 func validReceipt(r Receipt) bool {
 	parts := strings.Split(r.Identity.FullName, "/")
-	return r.JobID > 0 && r.AppID > 0 && r.Identity.OrgID > 0 && r.Identity.RepoID > 0 && r.Identity.InstallationID > 0 && fullName.MatchString(r.Identity.FullName) && parts[0] != "." && parts[0] != ".." && parts[1] != "." && parts[1] != ".." && r.PolicyRevision > 0 && digest.MatchString(r.AdmissionDigest) && digest.MatchString(r.LabelsDigest) && image.MatchString(r.Image)
+	return r.JobID > 0 && r.AppID > 0 && r.Identity.OrgID > 0 && r.Identity.RepoID > 0 && r.Identity.InstallationID > 0 && len(r.Identity.FullName) <= 255 && len(r.Image) <= 255 && fullName.MatchString(r.Identity.FullName) && parts[0] != "." && parts[0] != ".." && parts[1] != "." && parts[1] != ".." && r.PolicyRevision > 0 && digest.MatchString(r.AdmissionDigest) && digest.MatchString(r.LabelsDigest) && image.MatchString(r.Image)
 }
 func validPhase(p Phase) bool {
 	return p == Reserved || p == Minting || p == TokenReady || p == Bootstrapping || p == Registered || p == StartRequested || p == Running || p == Quarantined
 }
 
 func validate(st *state) bool {
-	if !validAgentState(st) {
+	if !validAgentState(st) || !validateAssignments(st) {
 		return false
 	}
 	if !validGatewayState(st.Gateway) {
@@ -123,10 +131,22 @@ func validate(st *state) bool {
 			if d.Epoch > st.Epoch {
 				return false
 			}
-			if d.JobID > 0 {
-				if _, ok := st.Receipts[d.JobID]; !ok {
+			switch d.Kind {
+			case "in_progress", "completed", "queued":
+				r, known := st.Receipts[d.JobID]
+				if d.Status == "observed" {
+					if known || d.Kind == "queued" || d.JobID <= 0 || st.Assignments[d.JobID].JobID != d.JobID {
+						return false
+					}
+				} else if !known || d.Kind == "queued" && d.Digest != r.Receipt.AdmissionDigest {
 					return false
 				}
+			case "installation", "installation_repositories":
+				if d.JobID != 0 || d.Status == "observed" {
+					return false
+				}
+			default:
+				return false
 			}
 		}
 	}
@@ -138,16 +158,34 @@ func validate(st *state) bool {
 		if r.Manifest == nil && r.BoundAtUnix != 0 {
 			return false
 		}
-		if id != r.Receipt.JobID || !validReceipt(r.Receipt) || (r.State != "admitted" && r.State != "spent" && r.State != "terminal" && r.State != "revoked") {
+		if id != r.Receipt.JobID || !validReceipt(r.Receipt) || (r.State != "admitted" && r.State != "spent" && r.State != "terminal" && r.State != "revoked" && r.State != "consumed") {
+			return false
+		}
+		if !validDrain(r.Drain) || (r.ActualJobID != 0 && st.Assignments[r.ActualJobID].LaunchJobID != id) ||
+			(r.State == "consumed" && (r.ConsumedBy <= 0 || st.Assignments[id].LaunchJobID != r.ConsumedBy)) ||
+			(r.State != "consumed" && r.ConsumedBy != 0) || r.RunnerID < 0 ||
+			(!r.StartedAt.IsZero() && (!timestamp(r.StartedAt) || r.RunnerID <= 0)) ||
+			(!r.ScopeAt.IsZero() && (!timestamp(r.ScopeAt) || r.Manifest == nil)) ||
+			(r.Lifecycle != "" && r.Lifecycle != "queued" && r.Lifecycle != "assigned-elsewhere" && r.Lifecycle != "completed" && r.Lifecycle != "revoked") ||
+			(r.Lifecycle == "" && !r.LifecycleAt.IsZero()) || (r.Lifecycle != "" && !timestamp(r.LifecycleAt)) {
 			return false
 		}
 		if r.LeaseID != "" {
+			if !validKey(r.Key) || r.Key.LeaseID != r.LeaseID || r.Key.RequestID != r.RequestID || r.Key.Epoch > st.Epoch ||
+				(r.State != "terminal" && (st.Held == nil || st.Held.Key != r.Key)) ||
+				(r.State == "terminal" && (r.Drain == "" || r.Exit == nil ||
+					!validExit(*r.Exit, r.Exit.Owner, r.Key) || r.Exit.Owner.StoreID != r.Key.StoreID ||
+					r.Exit.Owner.Epoch < r.Key.Epoch || r.Exit.Owner.Epoch > st.Epoch)) ||
+				(r.State != "terminal" && r.Exit != nil) {
+				return false
+			}
 			if !identifier.MatchString(r.LeaseID) || !identifier.MatchString(r.RequestID) || leases[r.LeaseID] || requests[r.RequestID] || r.State == "admitted" {
 				return false
 			}
 			leases[r.LeaseID] = true
 			requests[r.RequestID] = true
-		} else if r.RequestID != "" || r.State == "spent" {
+		} else if r.RequestID != "" || r.State == "spent" || r.State == "terminal" || r.Key != (Key{}) ||
+			r.Manifest != nil || r.RunnerID != 0 || !r.StartedAt.IsZero() || r.ActualJobID != 0 || r.Drain != "" || r.Exit != nil {
 			return false
 		}
 	}
@@ -156,10 +194,14 @@ func validate(st *state) bool {
 			return false
 		}
 		r, ok := st.Receipts[l.Receipt.JobID]
-		if r.Manifest != nil && (l.Manifest == nil || *r.Manifest != *l.Manifest) {
+		if (r.Manifest == nil) != (l.Manifest == nil) || r.Manifest != nil && *r.Manifest != *l.Manifest {
 			return false
 		}
-		if !ok || l.Receipt != r.Receipt || l.Key.Epoch == 0 || l.Key.Epoch > st.Epoch || !validPhase(l.Phase) || l.Key.LeaseID != r.LeaseID || l.Key.RequestID != r.RequestID || r.State == "admitted" || r.State == "terminal" {
+		if (l.Phase == Quarantined) != (r.Drain != "") || r.RunnerID != l.RunnerID ||
+			!ok || r.Key != l.Key || l.Receipt != r.Receipt || l.Key.Epoch == 0 || l.Key.Epoch > st.Epoch || !validPhase(l.Phase) || l.Key.LeaseID != r.LeaseID || l.Key.RequestID != r.RequestID || r.State == "admitted" || r.State == "terminal" {
+			return false
+		}
+		if st.Gateway != nil && (l.Phase == StartRequested || l.Phase == Running) && r.StartedAt.IsZero() {
 			return false
 		}
 		if (l.Phase == Registered || l.Phase == StartRequested || l.Phase == Running) && l.RunnerID <= 0 {
@@ -170,11 +212,14 @@ func validate(st *state) bool {
 }
 
 type Store struct {
-	db *sql.DB
-	id string
+	db        *sql.DB
+	id        string
+	schema    int
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
-func connect(path, id string) (*Store, error) {
+func connect(path, id string, schema int) (*Store, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, ErrStore
@@ -191,12 +236,16 @@ func connect(path, id string) (*Store, error) {
 		return nil, ErrStore
 	}
 	db.SetMaxOpenConns(1)
-	return &Store{db: db, id: id}, nil
+	return &Store{db: db, id: id, schema: schema, done: make(chan struct{})}, nil
 }
 
 // Provision is intentionally separate from Open and refuses any existing path.
 // Failure leaves evidence in place; it never deletes/recreates an unknown store.
 func Provision(ctx context.Context, path, id string) (*Store, error) {
+	return provisionStore(ctx, path, id, 2)
+}
+
+func provisionStore(ctx context.Context, path, id string, schema int) (*Store, error) {
 	if !identifier.MatchString(id) {
 		return nil, ErrStore
 	}
@@ -207,14 +256,14 @@ func Provision(ctx context.Context, path, id string) (*Store, error) {
 	if err = f.Close(); err != nil {
 		return nil, ErrStore
 	}
-	s, err := connect(path, id)
+	s, err := connect(path, id, schema)
 	if err != nil {
 		return nil, err
 	}
-	initial, _ := json.Marshal(state{Receipts: map[int64]record{}})
-	_, err = s.db.ExecContext(ctx, `CREATE TABLE journal (singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL, schema_version INTEGER NOT NULL CHECK(schema_version=1), state BLOB NOT NULL)`)
+	initial, _ := s.encode(&state{Version: 2, Receipts: map[int64]record{}, Assignments: map[int64]assignment{}})
+	_, err = s.db.ExecContext(ctx, `CREATE TABLE journal (singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL, schema_version INTEGER NOT NULL CHECK(schema_version IN (1,2)), state BLOB NOT NULL)`)
 	if err == nil {
-		_, err = s.db.ExecContext(ctx, `INSERT INTO journal VALUES(1,?,1,?)`, id, initial)
+		_, err = s.db.ExecContext(ctx, `INSERT INTO journal VALUES(1,?,?,?)`, id, schema, initial)
 	}
 	if err != nil {
 		s.Close()
@@ -228,11 +277,15 @@ func Provision(ctx context.Context, path, id string) (*Store, error) {
 }
 
 func Open(ctx context.Context, path, expectedID string) (*Store, error) {
+	return openStore(ctx, path, expectedID, 2)
+}
+
+func openStore(ctx context.Context, path, expectedID string, schema int) (*Store, error) {
 	info, err := os.Lstat(path)
 	if err != nil || !identifier.MatchString(expectedID) || !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, ErrStore
 	}
-	s, err := connect(path, expectedID)
+	s, err := connect(path, expectedID, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +295,41 @@ func Open(ctx context.Context, path, expectedID string) (*Store, error) {
 	}
 	return s, nil
 }
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.closeOnce.Do(func() { close(s.done) })
+	return s.db.Close()
+}
+
+// The agent ledger retains its independent v1 schema and wire representation.
+// The broker journal never accepts it (or any legacy broker journal).
+func (s *Store) encode(st *state) ([]byte, error) {
+	if s.schema == 1 {
+		return json.Marshal(struct {
+			Epoch, AckEpoch uint64
+			NoUntrackedWork bool
+			Receipts        map[int64]record
+			Held            *Lease
+			Agent           *agentState `json:",omitempty"`
+		}{Receipts: st.Receipts, Agent: st.Agent})
+	}
+	return json.Marshal(st)
+}
+
+func (s *Store) valid(st *state) bool {
+	if !validate(st) || s.schema == 2 && st.Agent != nil {
+		return false
+	}
+	if s.schema == 1 && (st.Epoch != 0 || st.AckEpoch != 0 || st.NoUntrackedWork ||
+		st.Held != nil || st.Gateway != nil || len(st.Receipts) != 0 || len(st.Assignments) != 0) {
+		return false
+	}
+	for _, r := range st.Receipts {
+		if r.Key != (Key{}) && r.Key.StoreID != s.id {
+			return false
+		}
+	}
+	return true
+}
 
 func (s *Store) check(ctx context.Context) error {
 	var mode, integrity string
@@ -264,13 +351,22 @@ func (s *Store) change(ctx context.Context, owner *Owner, fn func(*state) error)
 	}
 	defer func() { _, _ = conn.ExecContext(context.Background(), "ROLLBACK") }()
 	var raw []byte
-	if conn.QueryRowContext(ctx, "SELECT state FROM journal WHERE singleton=1 AND store_id=? AND schema_version=1", s.id).Scan(&raw) != nil || len(raw) > 8<<20 {
+	if conn.QueryRowContext(ctx, "SELECT state FROM journal WHERE singleton=1 AND store_id=? AND schema_version=? AND length(state)<=?", s.id, s.schema, 8<<20).Scan(&raw) != nil || len(raw) > 8<<20 {
 		return ErrStore
 	}
 	var st state
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&st) != nil || decoder.Decode(new(any)) != io.EOF || !validate(&st) || st.Held != nil && st.Held.Key.StoreID != s.id {
+	if uniqueJSON(json.NewDecoder(bytes.NewReader(raw))) != nil || decoder.Decode(&st) != nil || decoder.Decode(new(any)) != io.EOF {
+		return ErrStore
+	}
+	if s.schema == 1 {
+		if st.Version != 0 || st.Assignments != nil {
+			return ErrStore
+		}
+		st.Version, st.Assignments = 2, map[int64]assignment{}
+	}
+	if !s.valid(&st) {
 		return ErrStore
 	}
 	if owner != nil && (owner.StoreID != s.id || owner.Epoch == 0 || owner.Epoch != st.Epoch) {
@@ -279,10 +375,10 @@ func (s *Store) change(ctx context.Context, owner *Owner, fn func(*state) error)
 	if err = fn(&st); err != nil {
 		return err
 	}
-	if !validate(&st) {
+	if !s.valid(&st) {
 		return ErrStore
 	}
-	raw, err = json.Marshal(st)
+	raw, err = s.encode(&st)
 	if err != nil || len(raw) > 8<<20 {
 		return ErrStore
 	}
@@ -304,6 +400,9 @@ func (s *Store) Acquire(ctx context.Context) (Owner, error) {
 		st.Epoch++
 		st.AckEpoch = 0
 		st.NoUntrackedWork = false
+		if st.Held != nil {
+			requestDrain(st, "recovery")
+		}
 		owner = Owner{s.id, st.Epoch}
 		return nil
 	})
@@ -326,6 +425,9 @@ func (s *Store) Admit(ctx context.Context, owner Owner, r Receipt) error {
 		return ErrStore
 	}
 	return s.change(ctx, &owner, func(st *state) error {
+		if st.Assignments[r.JobID].JobID != 0 {
+			return ErrReplay
+		}
 		if old, ok := st.Receipts[r.JobID]; ok {
 			if old.Receipt != r || old.State != "admitted" {
 				return ErrReplay
@@ -366,6 +468,14 @@ func (s *Store) Reserve(ctx context.Context, owner Owner, jobID int64, leaseID, 
 	return s.reserve(ctx, owner, jobID, leaseID, requestID, nil)
 }
 func (s *Store) reserve(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string, manifest *LaunchManifest, boundAt ...time.Time) (Lease, error) {
+	now := time.Now()
+	if len(boundAt) > 0 {
+		now = boundAt[0]
+	}
+	return s.reserveChecked(ctx, owner, jobID, leaseID, requestID, manifest, now, nil)
+}
+
+func (s *Store) reserveChecked(ctx context.Context, owner Owner, jobID int64, leaseID, requestID string, manifest *LaunchManifest, now time.Time, check func(*state) error) (Lease, error) {
 	var l Lease
 	if !identifier.MatchString(leaseID) || !identifier.MatchString(requestID) {
 		return l, ErrStore
@@ -374,8 +484,13 @@ func (s *Store) reserve(ctx context.Context, owner Owner, jobID int64, leaseID, 
 		if st.AckEpoch != owner.Epoch || !st.NoUntrackedWork {
 			return ErrQuarantined
 		}
+		if check != nil {
+			if err := check(st); err != nil {
+				return err
+			}
+		}
 		r, ok := st.Receipts[jobID]
-		if !ok || r.State != "admitted" {
+		if !ok || r.State != "admitted" || st.Assignments[jobID].JobID != 0 {
 			return ErrReplay
 		}
 		if manifest != nil && !validLaunchManifest(r.Receipt, *manifest) {
@@ -394,14 +509,11 @@ func (s *Store) reserve(ctx context.Context, owner Owner, jobID int64, leaseID, 
 			copy := *manifest
 			l.Manifest = &copy
 			r.Manifest = &copy
-			now := time.Now()
-			if len(boundAt) > 0 {
-				now = boundAt[0]
-			}
 			r.BoundAtUnix = now.Unix()
 		}
 		st.Held = &l
 		r.State = "spent"
+		r.Key = l.Key
 		r.LeaseID = leaseID
 		r.RequestID = requestID
 		st.Receipts[jobID] = r
@@ -418,6 +530,10 @@ func held(st *state, key Key) (*Lease, error) {
 }
 
 func (s *Store) Advance(ctx context.Context, owner Owner, key Key, from, to Phase, expiresUnix int64) error {
+	return s.advanceChecked(ctx, owner, key, from, to, expiresUnix, time.Now, nil)
+}
+
+func (s *Store) advanceChecked(ctx context.Context, owner Owner, key Key, from, to Phase, expiresUnix int64, now func() time.Time, check func(*state) error) error {
 	return s.change(ctx, &owner, func(st *state) error {
 		l, err := held(st, key)
 		if err != nil {
@@ -436,6 +552,16 @@ func (s *Store) Advance(ctx context.Context, owner Owner, key Key, from, to Phas
 			}
 			l.TokenExpiresUnix = expiresUnix
 		}
+		if check != nil {
+			if err := check(st); err != nil {
+				return err
+			}
+		}
+		if to == StartRequested {
+			r := st.Receipts[l.Receipt.JobID]
+			r.StartedAt = now().UTC()
+			st.Receipts[l.Receipt.JobID] = r
+		}
 		l.Phase = to
 		return nil
 	})
@@ -453,6 +579,9 @@ func (s *Store) Registered(ctx context.Context, owner Owner, key Key, p Bootstra
 		if l.Phase != Bootstrapping || p.Key != key || p.RunnerID <= 0 || !p.ProcessExited || !p.InputClosed || !p.TokenRemoved || !p.ListenerNotStarted {
 			return ErrQuarantined
 		}
+		r := st.Receipts[l.Receipt.JobID]
+		r.RunnerID = p.RunnerID
+		st.Receipts[l.Receipt.JobID] = r
 		l.RunnerID = p.RunnerID
 		l.Phase = Registered
 		return nil
@@ -460,29 +589,25 @@ func (s *Store) Registered(ctx context.Context, owner Owner, key Key, p Bootstra
 }
 
 func (s *Store) Quarantine(ctx context.Context, owner Owner, key Key) error {
+	return s.quarantine(ctx, owner, key, "explicit")
+}
+
+func (s *Store) quarantine(ctx context.Context, owner Owner, key Key, reason string) error {
 	return s.change(ctx, &owner, func(st *state) error {
-		l, err := held(st, key)
-		if err != nil {
+		if _, err := held(st, key); err != nil {
 			return err
 		}
-		l.Phase = Quarantined
+		requestDrain(st, reason)
 		return nil
 	})
 }
 
 func (s *Store) Revoke(ctx context.Context, owner Owner, jobID int64) error {
 	return s.change(ctx, &owner, func(st *state) error {
-		r, ok := st.Receipts[jobID]
-		if !ok {
+		if _, ok := st.Receipts[jobID]; !ok {
 			return ErrReplay
 		}
-		if r.State != "terminal" {
-			r.State = "revoked"
-			st.Receipts[jobID] = r
-		}
-		if st.Held != nil && st.Held.Receipt.JobID == jobID {
-			st.Held.Phase = Quarantined
-		}
+		revokeRecord(st, jobID, time.Now(), "scope")
 		return nil
 	})
 }
@@ -492,11 +617,11 @@ func (s *Store) Revoke(ctx context.Context, owner Owner, jobID int64) error {
 func (s *Store) Retire(ctx context.Context, owner Owner, p ExitProof) error {
 	return s.change(ctx, &owner, func(st *state) error {
 		l := st.Held
-		if l == nil || p.Owner != owner || st.AckEpoch != owner.Epoch || p.LeaseID != l.Key.LeaseID || p.RequestID != l.Key.RequestID || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || !p.RegistrationAbsent || !p.NoFutureRegistration {
+		if l == nil || l.Phase != Quarantined || p.Owner != owner || st.AckEpoch != owner.Epoch || p.LeaseID != l.Key.LeaseID || p.RequestID != l.Key.RequestID || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || !p.RegistrationAbsent || !p.NoFutureRegistration {
 			return ErrQuarantined
 		}
 		r := st.Receipts[l.Receipt.JobID]
-		r.State = "terminal"
+		r.State, r.Exit = "terminal", &p
 		st.Receipts[r.Receipt.JobID] = r
 		st.Held = nil
 		return nil

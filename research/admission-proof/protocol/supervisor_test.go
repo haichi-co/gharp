@@ -423,8 +423,18 @@ func TestCancellationDuringMintKeepsDurableIntentWithoutDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	l, err := f.store.Current(context.Background())
-	if err != nil || l == nil || l.Phase != Minting || f.agent.configures != 0 {
-		t.Fatal("deadline cleared uncertain mint", err)
+	if err != nil || l == nil || l.Phase != Quarantined ||
+		l.Key != (Key{f.owner.StoreID, f.owner.Epoch, "lease-one", "request-one"}) ||
+		f.agent.configures != 0 || f.agent.starts != 0 || f.agent.cleanups != 0 {
+		t.Fatal("cancellation lost the uncertain mint or issued another effect", err)
+	}
+	if err := f.store.change(context.Background(), &f.owner, func(st *state) error {
+		if st.Receipts[1].Drain != "effect" {
+			return ErrPhase
+		}
+		return nil
+	}); err != nil {
+		t.Fatal("missing durable failure reason", err)
 	}
 }
 

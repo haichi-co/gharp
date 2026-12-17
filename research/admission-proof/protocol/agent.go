@@ -165,9 +165,9 @@ func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, n
 	}
 	var s *Store
 	if provision {
-		s, err = Provision(ctx, path, id)
+		s, err = provisionStore(ctx, path, id, 1)
 	} else {
-		s, err = Open(ctx, path, id)
+		s, err = openStore(ctx, path, id, 1)
 	}
 	if err != nil {
 		_ = lock.Close()

@@ -108,7 +108,7 @@ func (a *ReconcilerAdapter) Remove(ctx context.Context, name string) error {
 	if code == "gone" {
 		return nil
 	}
-	return a.sup.DrainKey(ctx, a.owner, key)
+	return a.sup.drain(ctx, a.owner, &key, true)
 }
 
 type reconcileRequest struct {
