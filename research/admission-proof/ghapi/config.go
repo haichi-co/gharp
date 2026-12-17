@@ -58,23 +58,31 @@ type Repository struct {
 	FullName string `json:"fullName"`
 }
 
-// ParsePolicy decodes and validates a policy. Unknown fields, duplicate keys
-// (including case aliases), trailing data and duplicate entries are rejected.
-func ParsePolicy(r io.Reader) (Policy, error) {
-	var p Policy
+// DecodeStrict reads one bounded JSON document. Unknown fields, duplicate keys
+// (including case aliases) and trailing data are rejected.
+func DecodeStrict(r io.Reader, dst any) error {
 	b, err := io.ReadAll(io.LimitReader(r, inputLimit+1))
 	if err != nil || len(b) > inputLimit || uniqueKeys(json.NewDecoder(bytes.NewReader(b))) != nil {
-		return p, errPolicy
+		return errPolicy
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
-	if d.Decode(&p) != nil {
-		return Policy{}, errPolicy
+	if d.Decode(dst) != nil {
+		return errPolicy
 	}
 	if _, err = d.Token(); err != io.EOF {
-		return Policy{}, errPolicy
+		return errPolicy
 	}
-	if err = p.validate(); err != nil {
+	return nil
+}
+
+// ParsePolicy decodes strictly and rejects duplicate or malformed entries.
+func ParsePolicy(r io.Reader) (Policy, error) {
+	var p Policy
+	if err := DecodeStrict(r, &p); err != nil {
+		return Policy{}, err
+	}
+	if err := p.validate(); err != nil {
 		return Policy{}, err
 	}
 	return p, nil

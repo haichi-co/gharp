@@ -1,13 +1,9 @@
 package ghapi
 
 import (
-	"bytes"
-	"context"
-	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,11 +19,8 @@ import (
 )
 
 const (
-	requestLimit  = 1 << 10
-	responseLimit = 4 << 20
-	mintedLimit   = 1024
-	// GitHub installation tokens live one hour; allow for clock skew.
-	tokenLifetimeLimit = 65 * time.Minute
+	requestLimit = 1 << 10
+	mintedLimit  = 1024
 )
 
 var (
@@ -57,11 +50,9 @@ type Config struct {
 // digests; a restart forgets them and the manager must wait for its own cache
 // to expire before it can read again.
 type Mediator struct {
-	appID         int64
+	app           *App
 	installations map[int64]Installation
 	repositories  map[string]int64 // lower-case full name -> installation ID
-	key           *rsa.PrivateKey
-	client        *http.Client
 	now           func() time.Time
 	log           *slog.Logger
 
@@ -84,25 +75,17 @@ func New(c Config) (*Mediator, error) {
 	if c.Key == nil {
 		return nil, errKey
 	}
-	if c.Transport == nil {
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.Proxy = nil
-		c.Transport = t
-	}
-	if c.Now == nil {
-		c.Now = time.Now
+	app, err := NewApp(p.AppID, c.Key, c.Transport, c.Now)
+	if err != nil {
+		return nil, err
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
 	m := &Mediator{
-		appID: p.AppID, key: c.Key, now: c.Now, log: c.Logger,
+		app: app, now: app.now, log: c.Logger,
 		installations: map[int64]Installation{}, repositories: map[string]int64{},
 		minted: map[[sha256.Size]byte]grant{},
-		client: &http.Client{
-			Transport: c.Transport, Timeout: 15 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
 	}
 	for _, in := range p.Installations {
 		in.Repositories = slices.Clone(in.Repositories)
@@ -180,9 +163,11 @@ func (m *Mediator) mint(w http.ResponseWriter, r *http.Request, rawID string) {
 		m.deny(w, "access_token", "")
 		return
 	}
-	token, expires, err := m.requestToken(r.Context(), in)
+	// Whatever the manager sent is ignored: the assertion, scope and
+	// permissions of the upstream request are the mediator's own.
+	token, err := m.app.InstallationToken(r.Context(), in, readPermissions)
 	if err == nil {
-		err = m.remember(token, grant{in.InstallationID, expires})
+		err = m.remember(token.Value, grant{in.InstallationID, token.ExpiresAt})
 	}
 	if err != nil {
 		m.record("access_token", "rejected", in.Owner, http.StatusBadGateway)
@@ -190,104 +175,7 @@ func (m *Mediator) mint(w http.ResponseWriter, r *http.Request, rawID string) {
 		return
 	}
 	m.record("access_token", "allowed", in.Owner, http.StatusCreated)
-	reply(w, http.StatusCreated, map[string]any{"token": token, "expires_at": expires.UTC().Format(time.RFC3339)})
-}
-
-// requestToken ignores whatever the manager sent: the JWT and body are the
-// mediator's own, and a response broader than requested is discarded.
-func (m *Mediator) requestToken(ctx context.Context, in Installation) (string, time.Time, error) {
-	refused := errors.New("token refused")
-	jwt, err := m.jwt()
-	if err != nil {
-		return "", time.Time{}, refused
-	}
-	ids := make([]int64, len(in.Repositories))
-	for i, repo := range in.Repositories {
-		ids[i] = repo.ID
-	}
-	body, err := json.Marshal(map[string]any{"repository_ids": ids, "permissions": readPermissions})
-	if err != nil {
-		return "", time.Time{}, refused
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiBase+"/app/installations/"+strconv.FormatInt(in.InstallationID, 10)+"/access_tokens", bytes.NewReader(body))
-	if err != nil {
-		return "", time.Time{}, refused
-	}
-	req.Header.Set("Authorization", "Bearer "+jwt)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "gharp-mediator")
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return "", time.Time{}, refused
-	}
-	defer resp.Body.Close()
-	var out struct {
-		Token               string            `json:"token"`
-		ExpiresAt           time.Time         `json:"expires_at"`
-		Permissions         map[string]string `json:"permissions"`
-		RepositorySelection string            `json:"repository_selection"`
-		Repositories        []struct {
-			ID       int64  `json:"id"`
-			FullName string `json:"full_name"`
-			Owner    struct {
-				ID int64 `json:"id"`
-			} `json:"owner"`
-		} `json:"repositories"`
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
-	if err != nil || resp.StatusCode != http.StatusCreated || len(raw) > responseLimit ||
-		uniqueKeys(json.NewDecoder(bytes.NewReader(raw))) != nil || json.Unmarshal(raw, &out) != nil {
-		return "", time.Time{}, refused
-	}
-	now := m.now()
-	if out.Token == "" || !out.ExpiresAt.After(now) || out.ExpiresAt.After(now.Add(tokenLifetimeLimit)) ||
-		out.RepositorySelection != "selected" || len(out.Repositories) != len(in.Repositories) || len(out.Permissions) == 0 {
-		return "", time.Time{}, refused
-	}
-	for name, level := range out.Permissions {
-		// Presence matters: an unknown name with "" or null must not match.
-		if want, ok := readPermissions[name]; !ok || level != want {
-			return "", time.Time{}, refused
-		}
-	}
-	// Every requested permission must be present, or the sweeps cannot work.
-	if out.Permissions["actions"] != "read" || out.Permissions["administration"] != "read" {
-		return "", time.Time{}, refused
-	}
-	want := map[int64]string{}
-	for _, repo := range in.Repositories {
-		want[repo.ID] = repo.FullName
-	}
-	for _, repo := range out.Repositories {
-		name, ok := want[repo.ID]
-		if !ok || !strings.EqualFold(name, repo.FullName) || repo.Owner.ID != in.OwnerID {
-			return "", time.Time{}, refused
-		}
-		delete(want, repo.ID)
-	}
-	return out.Token, out.ExpiresAt, nil
-}
-
-func (m *Mediator) jwt() (string, error) {
-	now := m.now()
-	claims, err := json.Marshal(map[string]any{
-		"iat": now.Add(-time.Minute).Unix(),
-		"exp": now.Add(9 * time.Minute).Unix(),
-		"iss": strconv.FormatInt(m.appID, 10),
-	})
-	if err != nil {
-		return "", err
-	}
-	enc := base64.RawURLEncoding
-	signing := enc.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + enc.EncodeToString(claims)
-	digest := sha256.Sum256([]byte(signing))
-	signature, err := rsa.SignPKCS1v15(rand.Reader, m.key, crypto.SHA256, digest[:])
-	if err != nil {
-		return "", err
-	}
-	return signing + "." + enc.EncodeToString(signature), nil
+	reply(w, http.StatusCreated, map[string]any{"token": token.Value, "expires_at": token.ExpiresAt.UTC().Format(time.RFC3339)})
 }
 
 func (m *Mediator) remember(token string, g grant) error {
@@ -343,7 +231,7 @@ func (m *Mediator) read(w http.ResponseWriter, r *http.Request, route, owner, na
 			req.Header.Set(header, value)
 		}
 	}
-	resp, err := m.client.Do(req)
+	resp, err := m.app.client.Do(req)
 	if err != nil {
 		m.unavailable(w, route, full)
 		return
