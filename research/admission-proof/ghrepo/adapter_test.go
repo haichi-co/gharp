@@ -200,6 +200,28 @@ func TestShortListsAreIncomplete(t *testing.T) {
 	}
 }
 
+func TestShiftingListCountIsIncomplete(t *testing.T) {
+	g := newGitHub(t)
+	g.runs["in_progress"] = []int64{500}
+	for i := range 101 {
+		g.jobs[500] = append(g.jobs[500], jobAnswer(int64(1000+i), 500, "in_progress", 9, "runner"))
+	}
+	pages := 0
+	g.override = func(route string, out obj) (int, obj) {
+		if route != "run-jobs" {
+			return 0, nil
+		}
+		if pages++; pages == 1 {
+			out["total_count"] = 200 // Drops to 101 on the second page.
+		}
+		return http.StatusOK, out
+	}
+	scan, err := adapter(t, g, now).FindAssignments(context.Background(), id, 9, time.Time{})
+	if err != nil || scan.Complete || len(scan.Candidates) != 0 || pages != 2 {
+		t.Fatal(scan.Complete, len(scan.Candidates), pages, err)
+	}
+}
+
 func TestObservationsAndCredentialSeparation(t *testing.T) {
 	g := newGitHub(t)
 	a := adapter(t, g, now)
@@ -269,6 +291,7 @@ func TestFailuresAreUnavailableAndNeverRetried(t *testing.T) {
 		"runner id omitted":    {drop("job", "runner_id"), job, 2},
 		"runner name omitted":  {drop("job", "runner_name"), job, 2},
 		"duplicate alias":      {set("job", "Runner_ID", 5), job, 2},
+		"run total null":       {set("runs", "total_count", nil), scan, 2},
 		"run total omitted":    {drop("runs", "total_count"), scan, 2},
 		"not installed":        {fail("installation", 404), scope, 1},
 		"not selected":         {fail("token", 422), scope, 2},

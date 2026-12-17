@@ -253,21 +253,26 @@ func (a *Adapter) FindAssignments(ctx context.Context, id proof.Identity, runner
 	var runs []int64
 	seen := map[int64]bool{}
 	for _, status := range activeRuns {
-		listed := map[int64]bool{}
+		listed, total := map[int64]bool{}, -1
 		for page := 1; ; page++ {
 			if pages++; pages > scanPages {
 				return incomplete, nil
 			}
 			var out struct {
-				Total int `json:"total_count"`
+				Total *int `json:"total_count"`
 				Runs  []struct {
 					ID int64 `json:"id"`
 				} `json:"workflow_runs"`
 			}
 			query := "?status=" + status + "&per_page=" + strconv.Itoa(pageSize) + "&page=" + strconv.Itoa(page)
-			if a.get(ctx, base+query, token, &out, "total_count") != nil || out.Runs == nil {
+			if a.get(ctx, base+query, token, &out, "total_count") != nil || out.Runs == nil || out.Total == nil {
 				return none, errUnavailable
 			}
+			// A count that moves means the list shifted under the scan.
+			if total >= 0 && *out.Total != total {
+				return incomplete, nil
+			}
+			total = *out.Total
 			for _, run := range out.Runs {
 				if run.ID <= 0 {
 					return none, errUnavailable
@@ -278,8 +283,8 @@ func (a *Adapter) FindAssignments(ctx context.Context, id proof.Identity, runner
 					runs = append(runs, run.ID)
 				}
 			}
-			if len(out.Runs) < pageSize || len(listed) >= out.Total {
-				if len(listed) != out.Total {
+			if len(out.Runs) < pageSize || len(listed) >= total {
+				if len(listed) != total {
 					return incomplete, nil
 				}
 				break
@@ -288,19 +293,23 @@ func (a *Adapter) FindAssignments(ctx context.Context, id proof.Identity, runner
 	}
 	scan := protocol.AssignmentScan{Complete: true, ObservedAt: at}
 	for _, run := range runs {
-		listed := map[int64]bool{}
+		listed, total := map[int64]bool{}, -1
 		for page := 1; ; page++ {
 			if pages++; pages > scanPages {
 				return incomplete, nil
 			}
 			var out struct {
-				Total int               `json:"total_count"`
+				Total *int              `json:"total_count"`
 				Jobs  []json.RawMessage `json:"jobs"`
 			}
 			path := base + "/" + strconv.FormatInt(run, 10) + "/jobs?filter=all&per_page=" + strconv.Itoa(pageSize) + "&page=" + strconv.Itoa(page)
-			if a.get(ctx, path, token, &out, "total_count") != nil || out.Jobs == nil {
+			if a.get(ctx, path, token, &out, "total_count") != nil || out.Jobs == nil || out.Total == nil {
 				return none, errUnavailable
 			}
+			if total >= 0 && *out.Total != total {
+				return incomplete, nil
+			}
+			total = *out.Total
 			if examined += len(out.Jobs); examined > scanJobs {
 				return incomplete, nil
 			}
@@ -319,8 +328,8 @@ func (a *Adapter) FindAssignments(ctx context.Context, id proof.Identity, runner
 				}
 				scan.Candidates = append(scan.Candidates, observed)
 			}
-			if len(out.Jobs) < pageSize || len(listed) >= out.Total {
-				if len(listed) != out.Total {
+			if len(out.Jobs) < pageSize || len(listed) >= total {
+				if len(listed) != total {
 					return incomplete, nil
 				}
 				break
