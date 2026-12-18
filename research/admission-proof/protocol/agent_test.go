@@ -110,7 +110,7 @@ func newAgentFixture(t *testing.T) *agentFixture {
 				return nil
 			}
 			expected := map[string]string{"configure": "configuring", "start": "starting", "cleanup": "cleaning"}[method]
-			if a.Active == "" || a.Records[a.Active].Status != expected {
+			if got := a.Records[a.Active].Status; a.Active == "" || got != expected && !(method == "cleanup" && got == "unseen") {
 				t.Fatal("effect before durable intent", method)
 			}
 			return nil
@@ -954,5 +954,275 @@ func (f *agentFixture) expectReplays(when string) {
 		if _, e := f.agent.Configure(context.Background(), l, &observedReader{}); e != ErrReplay {
 			f.t.Fatal(name, "reuse", when, e)
 		}
+	}
+}
+
+// neverConfigured is a backend whose Cleanup reports the local facts the real
+// Backend gives for a lease it never saw: StartsSettled false.
+func neverConfigured(_ context.Context, o Owner, l Lease) (ExitProof, error) {
+	return ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID, RuntimeExited: true, BootstrapExited: true}, nil
+}
+
+func (f *agentFixture) requireCleanedLocally(p ExitProof, e error) {
+	f.t.Helper()
+	if e != nil || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || p.RegistrationAbsent || p.NoFutureRegistration {
+		f.t.Fatalf("%+v %v", p, e)
+	}
+	if st := f.snapshot(); st.Active != f.lease.Key.RequestID || st.Records[st.Active].Status != "cleaned" {
+		f.t.Fatal("not recorded as active cleaned")
+	}
+}
+
+// requireLateConfigureThenNewJob: the cleaned lease can never be configured,
+// and a new job can.
+func (f *agentFixture) requireLateConfigureThenNewJob(epoch uint64) {
+	f.t.Helper()
+	before := f.backend.configures.Load()
+	// After a broker restart the old lease's epoch is fenced before the replay check.
+	want := error(ErrReplay)
+	if epoch != f.lease.Key.Epoch {
+		want = ErrFenced
+	} else {
+		f.expectReplays("after never-configured cleanup")
+	}
+	if _, e := f.agent.Configure(context.Background(), f.lease, strings.NewReader(tokenCanary)); e != want || f.backend.configures.Load() != before {
+		f.t.Fatal("late configure", e)
+	}
+	n := f.second()
+	n.Key.Epoch = epoch
+	if _, e := f.agent.Configure(context.Background(), n, strings.NewReader(tokenCanary)); e != nil {
+		f.t.Fatal(e)
+	}
+	if st := f.snapshot(); st.Active != n.Key.RequestID || st.Records[f.lease.Key.RequestID].Status != "released" {
+		f.t.Fatal("new job did not release the cleaned lease")
+	}
+}
+
+func (f *agentFixture) reopen(b *agentBackend) {
+	f.t.Helper()
+	if e := f.agent.Close(); e != nil {
+		f.t.Fatal(e)
+	}
+	a, e := OpenAgent(context.Background(), f.path, agentStoreID, agentPolicy(), b, func() time.Time { return f.now }, 5*time.Second)
+	if e != nil {
+		f.t.Fatal(e)
+	}
+	f.agent, f.backend = a, b
+	b.before = nil
+	f.t.Cleanup(func() { _ = a.Close() })
+}
+
+func TestIndependentAgentNeverConfiguredLeaseIsCleanedLocally(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"direct", "after fence", "agent restart before fence", "agent restart after fence", "broker restart"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAgentFixture(t)
+			f.backend.cleanup = neverConfigured
+			f.fence()
+			o := f.owner
+			switch mode {
+			case "after fence", "agent restart after fence":
+				if _, e := f.agent.Fence(ctx, o, &f.lease); e != nil {
+					t.Fatal(e)
+				}
+			}
+			switch mode {
+			case "agent restart before fence", "agent restart after fence":
+				f.reopen(&agentBackend{cleanup: neverConfigured})
+				if _, e := f.agent.Fence(ctx, o, &f.lease); e != nil {
+					t.Fatal(e)
+				}
+			case "broker restart":
+				o.Epoch = 2
+				if _, e := f.agent.Fence(ctx, o, &f.lease); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if mode != "direct" && f.snapshot().Records[f.lease.Key.RequestID].Status != "unseen" {
+				t.Fatal("fence did not record unseen")
+			}
+			p, e := f.agent.Cleanup(ctx, o, f.lease)
+			f.requireCleanedLocally(p, e)
+			if f.backend.cleanups.Load() != 1 || f.backend.configures.Load() != 0 {
+				t.Fatal("backend calls")
+			}
+			again, e := f.agent.Cleanup(ctx, o, f.lease)
+			if e != nil || again != p || f.backend.cleanups.Load() != 1 {
+				t.Fatal("repeat", e)
+			}
+			f.requireLateConfigureThenNewJob(o.Epoch)
+		})
+	}
+}
+
+func TestIndependentAgentNeverConfiguredCleanupFailureStaysUnseen(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"error", "timeout", "owner", "lease", "request"} {
+		for _, direct := range []bool{true, false} {
+			t.Run(fmt.Sprint(mode, direct), func(t *testing.T) {
+				f := newAgentFixture(t)
+				f.fence()
+				if !direct {
+					if _, e := f.agent.Fence(ctx, f.owner, &f.lease); e != nil {
+						t.Fatal(e)
+					}
+				}
+				f.backend.cleanup = func(c context.Context, o Owner, l Lease) (ExitProof, error) {
+					p, _ := neverConfigured(c, o, l)
+					switch mode {
+					case "error":
+						return ExitProof{}, errors.New(tokenCanary)
+					case "timeout":
+						f.now = f.now.Add(time.Second)
+						<-c.Done()
+						return p, nil
+					case "owner":
+						p.Owner.Epoch++
+					case "lease":
+						p.LeaseID = "other"
+					case "request":
+						p.RequestID = "other"
+					}
+					return p, nil
+				}
+				if mode == "timeout" {
+					f.agent.timeout = 50 * time.Millisecond
+				}
+				if _, e := f.agent.Cleanup(ctx, f.owner, f.lease); e != ErrQuarantined {
+					t.Fatal(e)
+				}
+				if st := f.snapshot(); st.Active != f.lease.Key.RequestID || st.Records[st.Active].Status != "unseen" {
+					t.Fatal("not sticky unseen", st.Records[st.Active].Status)
+				}
+				f.reopen(&agentBackend{cleanup: neverConfigured})
+				if st := f.snapshot(); st.Records[f.lease.Key.RequestID].Status != "unseen" {
+					t.Fatal("reopen changed unseen")
+				}
+				if _, e := f.agent.Fence(ctx, Owner{f.owner.StoreID, 2}, &f.lease); e != nil {
+					t.Fatal(e)
+				}
+				p, e := f.agent.Cleanup(ctx, Owner{f.owner.StoreID, 2}, f.lease)
+				if e != nil || p.Owner.Epoch != 2 {
+					t.Fatal(p, e)
+				}
+				if st := f.snapshot(); st.Records[f.lease.Key.RequestID].Status != "cleaned" {
+					t.Fatal("second call did not clean")
+				}
+			})
+		}
+	}
+}
+
+func TestIndependentAgentConfiguringIsNeverReleasedByCleanup(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"backend failure", "killed", "reopen"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAgentFixture(t)
+			f.fence()
+			f.backend.configure = func(context.Context, Lease, io.Reader) (BootstrapProof, error) {
+				return BootstrapProof{}, errors.New("x")
+			}
+			if _, e := f.agent.Configure(ctx, f.lease, strings.NewReader(tokenCanary)); e != ErrQuarantined {
+				t.Fatal(e)
+			}
+			if mode == "killed" {
+				// The journal still says configuring, as after a kill mid-call.
+				_ = f.agent.change(ctx, func(st *agentState) error {
+					r := st.Records[f.lease.Key.RequestID]
+					r.Status = "configuring"
+					st.Records[f.lease.Key.RequestID] = r
+					return nil
+				})
+			}
+			if mode != "backend failure" {
+				f.reopen(&agentBackend{cleanup: neverConfigured})
+				if _, e := f.agent.Fence(ctx, f.owner, &f.lease); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if st := f.snapshot(); st.Records[f.lease.Key.RequestID].Status != "unknown" {
+				t.Fatal("status", st.Records[f.lease.Key.RequestID].Status)
+			}
+			f.backend.cleanup = func(context.Context, Owner, Lease) (ExitProof, error) { return ExitProof{}, errors.New("x") }
+			if _, e := f.agent.Cleanup(ctx, f.owner, f.lease); e != ErrQuarantined {
+				t.Fatal(e)
+			}
+			if st := f.snapshot(); st.Active != f.lease.Key.RequestID || st.Records[st.Active].Status != "unknown" {
+				t.Fatal("configured lease left unknown")
+			}
+			if _, e := f.agent.Configure(ctx, f.second(), &observedReader{}); e != ErrBusy {
+				t.Fatal(e)
+			}
+		})
+	}
+}
+
+func TestIndependentAgentNeverConfiguredCleanupRefusals(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]func(f *agentFixture) (Owner, Lease){
+		"another active record": func(f *agentFixture) (Owner, Lease) {
+			f.configure()
+			return f.owner, f.second()
+		},
+		"reused job ID": func(f *agentFixture) (Owner, Lease) {
+			f.cleanLocally()
+			l := f.second()
+			l.Key.RequestID, l.Key.LeaseID = "x-request", "x-lease"
+			l.Receipt.JobID = f.lease.Receipt.JobID
+			return f.owner, l
+		},
+		"reused lease ID": func(f *agentFixture) (Owner, Lease) {
+			f.cleanLocally()
+			l := f.second()
+			l.Key.LeaseID = f.lease.Key.LeaseID
+			return f.owner, l
+		},
+		"runner ID": func(f *agentFixture) (Owner, Lease) {
+			l := f.lease
+			l.RunnerID = 7
+			return f.owner, l
+		},
+		"stale owner": func(f *agentFixture) (Owner, Lease) {
+			_, _ = f.agent.Fence(ctx, Owner{f.owner.StoreID, 2}, nil)
+			return f.owner, f.lease
+		},
+		"future epoch": func(f *agentFixture) (Owner, Lease) {
+			l := f.lease
+			l.Key.Epoch = 2
+			return f.owner, l
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newAgentFixture(t)
+			f.fence()
+			o, l := setup(f)
+			f.backend.cleanup = neverConfigured
+			before, calls := f.snapshot(), f.backend.cleanups.Load()
+			if _, e := f.agent.Cleanup(ctx, o, l); e == nil {
+				t.Fatal("accepted")
+			}
+			after := f.snapshot()
+			if f.backend.cleanups.Load() != calls || len(after.Records) != len(before.Records) || after.Active != before.Active {
+				t.Fatal("refused cleanup changed state or called the backend")
+			}
+			if _, ok := after.Records[l.Key.RequestID]; ok && l.Key.RequestID != f.lease.Key.RequestID {
+				t.Fatal("refused lease recorded")
+			}
+		})
+	}
+}
+
+func TestIndependentAgentNeverConfiguredCleanupReleasesCleanedPredecessor(t *testing.T) {
+	f := newAgentFixture(t)
+	f.cleanLocally()
+	n := f.second()
+	f.backend.cleanup = neverConfigured
+	if _, e := f.agent.Cleanup(context.Background(), f.owner, n); e != nil {
+		t.Fatal(e)
+	}
+	st := f.snapshot()
+	if st.Records[f.lease.Key.RequestID].Status != "released" || st.Active != n.Key.RequestID || st.Records[n.Key.RequestID].Status != "cleaned" {
+		t.Fatal("predecessor not released")
 	}
 }
