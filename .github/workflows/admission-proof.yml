@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - research/admission-proof/**
+      - deploy/**
       - .github/workflows/admission-proof.yml
   push:
     branches: [main]
     paths:
       - research/admission-proof/**
+      - deploy/**
       - .github/workflows/admission-proof.yml
 
 permissions:
