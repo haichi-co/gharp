@@ -29,6 +29,24 @@ type Agent interface {
 	Cleanup(context.Context, Owner, Lease) (ExitProof, error)
 }
 
+// Settler removes the lease's own runner registration from GitHub and confirms
+// it is gone. It returns an error unless the runner is confirmed absent now;
+// listed reports whether it had to delete the runner. It never touches another
+// runner and never mints a registration token.
+type Settler interface {
+	Remove(ctx context.Context, l Lease) (listed bool, err error)
+}
+
+// Settlement lets the broker, which holds the GitHub credential, prove the two
+// registration facts the agent cannot. The zero value keeps the lease
+// quarantined until an agent proves them. Grace is how long the runner must
+// stay continuously absent before a registration still in flight when the
+// container was killed is ruled out.
+type Settlement struct {
+	Settler Settler
+	Grace   time.Duration
+}
+
 type Supervisor struct {
 	Store     *Store
 	Authority Authority
@@ -37,13 +55,59 @@ type Supervisor struct {
 	Now       func() time.Time
 	Timeout   time.Duration
 	cleanup   *sync.Mutex
+	settle    Settlement
+	// absent is when each lease's runner was first confirmed absent. It lives
+	// in memory only, so a restart restarts the grace. Guarded by cleanup.
+	absent map[Key]time.Time
 }
 
 func NewSupervisor(store *Store, authority Authority, issuer Issuer, agent Agent, now func() time.Time, timeout time.Duration) (*Supervisor, error) {
 	if store == nil || authority == nil || issuer == nil || agent == nil || now == nil || timeout <= 0 {
 		return nil, ErrStore
 	}
-	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex)}, nil
+	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex), absent: map[Key]time.Time{}}, nil
+}
+
+// settled completes an exit proof whose only missing facts are the two
+// registration ones. Any other missing fact, any GitHub error and any runner
+// that was listed again (it is deleted and the grace starts over) leave the
+// proof as it is, so the lease stays quarantined.
+func (s *Supervisor) settled(ctx context.Context, l Lease, p ExitProof) ExitProof {
+	if s.settle.Settler == nil || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || p.RegistrationAbsent && p.NoFutureRegistration {
+		return p
+	}
+	listed, err := s.settle.Settler.Remove(ctx, l)
+	if err != nil {
+		delete(s.absent, l.Key)
+		return p
+	}
+	now := s.Now()
+	first, seen := s.absent[l.Key]
+	if listed || !seen || now.Before(first) {
+		s.absent[l.Key] = now
+		return p
+	}
+	if now.Sub(first) >= s.settle.Grace {
+		p.RegistrationAbsent, p.NoFutureRegistration = true, true
+	}
+	return p
+}
+
+// redrain keeps draining a lease left quarantined by an earlier process, which
+// no watcher owns, until it retires or is replaced.
+func (s *Supervisor) redrain(owner Owner, key Key, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.Store.done:
+			return
+		case <-ticker.C:
+		}
+		if err := s.DrainKey(context.Background(), owner, key); err != ErrQuarantined && err != ErrStore {
+			return
+		}
+	}
 }
 
 func (s *Supervisor) Recover(ctx context.Context) (Owner, error) {
@@ -65,7 +129,9 @@ func (s *Supervisor) Recover(ctx context.Context) (Owner, error) {
 		return owner, err
 	}
 	if l != nil {
-		if err = s.Drain(ctx, owner); err != nil {
+		// With a settler the lease may need several attempts across the grace;
+		// the caller starts them (see RecoverGatewayWith).
+		if err = s.Drain(ctx, owner); err != nil && (s.settle.Settler == nil || err != ErrQuarantined) {
 			return owner, err
 		}
 	}
@@ -353,5 +419,9 @@ func (s *Supervisor) drain(ctx context.Context, owner Owner, expected *Key, requ
 	if err != nil {
 		return ErrQuarantined
 	}
-	return s.Store.Retire(ctx, owner, p)
+	err = s.Store.Retire(ctx, owner, s.settled(ctx, *l, p))
+	if err == nil {
+		delete(s.absent, l.Key)
+	}
+	return err
 }

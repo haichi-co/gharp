@@ -34,6 +34,9 @@ const (
 	// Longer than the effect it reports, so the reply is not cut off.
 	serverTimeout  = 45 * time.Second
 	forwardTimeout = 10 * time.Second
+	// A runner must stay absent this long before the broker rules out a
+	// registration that was in flight when its container was killed.
+	settleGrace = 2 * time.Minute
 )
 
 // Options holds what only code, never the configuration file, may replace.
@@ -42,6 +45,8 @@ type Options struct {
 	GitHub http.RoundTripper
 	// Log receives HTTP server errors. Nil discards them.
 	Log io.Writer
+	// SettleGrace replaces the two-minute grace in tests. Zero keeps it.
+	SettleGrace time.Duration
 }
 
 // Provision creates the store named by the configuration. It refuses any
@@ -160,7 +165,12 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	}
 	config := proof.Config{AppID: allowlist.AppID, Namespace: c.Namespace, Image: c.Image, Labels: c.Labels,
 		PilotLabel: c.PilotLabel, WebhookSecret: webhookSecret, MaxSnapshotAge: observationAge}
-	gate, supervisor, owner, err := protocol.RecoverGateway(ctx, b.store, config, adapter, timing, adapter, b.agent, time.Now, effectTimeout)
+	grace := o.SettleGrace
+	if grace <= 0 {
+		grace = settleGrace
+	}
+	gate, supervisor, owner, err := protocol.RecoverGatewayWith(ctx, b.store, config, adapter, timing, adapter, b.agent, time.Now, effectTimeout,
+		protocol.Settlement{Settler: adapter, Grace: grace})
 	if err != nil {
 		return abort("recovery")
 	}

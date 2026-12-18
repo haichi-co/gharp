@@ -29,12 +29,23 @@ type GitHub struct {
 	now   func() time.Time
 	calls []string
 	// Grants are the permissions of each installation token request.
-	Grants   []map[string]string
-	Repos    []Repo
-	Job      map[string]any // Answer for any job of the first repository.
-	Runs     map[string][]int64
-	Jobs     map[int64][]any
-	Override func(route string, out map[string]any) (int, map[string]any)
+	Grants []map[string]string
+	Repos  []Repo
+	Job    map[string]any // Answer for any job of the first repository.
+	Runs   map[string][]int64
+	Jobs   map[int64][]any
+	// Runners are the registered runners of the first repository. Deleted lists
+	// the IDs the broker deleted; AfterDelete may change Runners in response.
+	Runners     []Runner
+	Deleted     []int64
+	AfterDelete func(id int64)
+	Override    func(route string, out map[string]any) (int, map[string]any)
+}
+
+// Runner is one registered self-hosted runner.
+type Runner struct {
+	ID   int64
+	Name string
 }
 
 // NewGitHub knows installation 30 of organization 10 with haichi-co/repo (20).
@@ -129,6 +140,36 @@ func (g *GitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 	case repo.ID != 0 && strings.HasSuffix(path, "/actions/runners/registration-token"):
 		route, status = "registration", http.StatusCreated
 		out = map[string]any{"token": "registration-secret", "expires_at": g.now().Add(time.Hour)}
+	case repo.ID != 0 && len(parts) == 5 && parts[4] == "runners" && r.Method == http.MethodGet:
+		route = "runners"
+		page, _ := strconv.Atoi(query.Get("page"))
+		list := []any{}
+		for i, v := range g.Runners {
+			if i >= (page-1)*100 && i < page*100 {
+				list = append(list, map[string]any{"id": v.ID, "name": v.Name})
+			}
+		}
+		out = map[string]any{"total_count": len(g.Runners), "runners": list}
+	case repo.ID != 0 && len(parts) == 6 && parts[4] == "runners":
+		id, _ := strconv.ParseInt(parts[5], 10, 64)
+		i := slices.IndexFunc(g.Runners, func(v Runner) bool { return v.ID == id })
+		route, status = "runner", http.StatusNotFound
+		switch {
+		case r.Method == http.MethodGet && i >= 0:
+			status, out = http.StatusOK, map[string]any{"id": id, "name": g.Runners[i].Name}
+		case r.Method == http.MethodDelete:
+			route = "runner-delete"
+			g.Deleted = append(g.Deleted, id)
+			if i >= 0 {
+				status = http.StatusNoContent
+				g.Runners = slices.Delete(g.Runners, i, i+1)
+				if g.AfterDelete != nil {
+					g.AfterDelete(id)
+				}
+			}
+		case r.Method != http.MethodGet:
+			g.t.Error("unexpected call", r.Method, path)
+		}
 	default:
 		g.t.Error("unexpected call", r.Method, path)
 		status = http.StatusNotFound

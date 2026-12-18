@@ -151,7 +151,7 @@ The configuration is strict JSON: unknown keys and duplicate keys, including one
 
 Secret files must grant nothing to group or others on Unix. Environment secrets are unset after reading. Listeners must be loopback TCP or a Unix socket; unspecified and other addresses are refused. The manager URL must be plain HTTP on a loopback IP address. The webhook listener is plain HTTP, so TLS termination and GitHub reachability belong to a separate ingress. Timings are fixed: 5s per observation, 10s poll, 30s freshness, 1m assignment wait, 1h runtime.
 
-Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot settle keeps the whole service down, lifecycle webhooks included. Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
+Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot settle keeps the whole service down, lifecycle webhooks included; with a settler, a lease that only awaits its registration grace does not (see Registration settlement). Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
 
 **A research store written before the allowlist change fails to open.** The strict reader rejects its old gateway fields, so it must be re-provisioned; installing an allowlist does not restore it, and its spent-job history is not carried over.
 
@@ -163,7 +163,21 @@ A lifetime lock beside the store path admits one instance for that path; a hard 
 
 A newly installed App or newly added repository that is not listed is denied without a GitHub call.
 
-Live-only and unverified: GitHub's actual webhook payloads, permissions and token limits; delivery through a real ingress; the pinned upstream manager calling the command and reconciler clients against this process; a real runtime and bootstrap agent; registration settlement; service installation, file ACLs and host egress rules.
+Live-only and unverified: GitHub's actual webhook payloads, permissions and token limits; delivery through a real ingress; the pinned upstream manager calling the command and reconciler clients against this process; a real runtime and bootstrap agent; GitHub's actual runner listing, deletion and 404 answers; service installation, file ACLs and host egress rules.
+
+### Registration settlement (#59)
+
+A runtime agent holds no GitHub credential, so it reports local cleanup facts only and never claims `RegistrationAbsent` or `NoFutureRegistration`. The broker, which holds the credential, settles the lease itself so that a finished job frees the slot for the next one.
+
+When the agent's cleanup proof has `StartsSettled`, `RuntimeExited` and `BootstrapExited` true and either registration fact missing, the supervisor asks a `Settler` (the GitHub adapter; none means the lease stays quarantined). If any other fact is false it does nothing. The adapter, for the lease's repository only:
+
+1. lists the repository's runners (complete pages, at most 1,000 runners; a truncated, shifted or failed listing is an error) and finds the lease's runner by the runner ID from its bootstrap proof, or, when there is none, by its exact runner name;
+2. deletes that runner if it is listed (`administration: write`, one repository ID, a fresh installation token per call). This is the only runner deletion in the system, it is the lease's own runner, and nothing else is deleted. An ID listed under another name, a name listed under another ID, or two matches is ambiguous and is an error. The manager's runner deletion stays refused by the mediator;
+3. confirms it is gone: the runner ID answers 404 and a second full listing has no runner with that ID or exact name.
+
+The supervisor asserts both facts only when the runner has been absent continuously for a grace period, **2 minutes**, a constant; only tests shorten it (`Options.SettleGrace`). The first confirmed-absent time is kept in memory per lease and counted across the supervisor's own drain attempts, which repeat on every poll while the lease is quarantined. A GitHub error, an ambiguous answer, or a runner found listed again (it is deleted again) keeps the lease quarantined and starts the grace over. A restart also starts it over; a lease held across a restart keeps being drained in the new process. The completed proof then goes to `Store.Retire` like any other. A repository removed from the allowlist cannot be settled, because no token is minted for it, and its lease stays quarantined.
+
+Residual risk, stated plainly. The registration token handed to the runner is not revoked early; GitHub keeps it valid for up to an hour and offers no revocation call. The grace does not prove that no registration can still complete. It bounds the one case the broker can reason about: a registration in flight when the container was killed, which would appear in the runner list shortly after. Absence for two minutes plus a dead container is an operational judgment, not a certificate. A runtime that survives the agent's cleanup, or a token leaked from the runner, could register after the grace within the token's hour. That gap is accepted for the pilot because the token is single-purpose, one repository, delivered over standard input only, and the container is destroyed before settlement. It is not eliminated.
 
 ## Authenticated reference transport (#17)
 
@@ -330,7 +344,7 @@ The real pipe test here runs synthetic helper binaries, not the selected runner 
 
 A release certificate must match the **current owner epoch**, exact lease and request. It must certify settled/fenced start transactions, actual runtime exit, bootstrap exit, registration absence and no future registration from an old request. These are stronger properties than list/inspect results. The reference checks every field, but the certificate producer is a test agent; a real authenticated producer and its remote-settlement semantics remain unimplemented.
 
-Unknown registration can remain quarantined indefinitely. GitHub can delete a known runner registration, but token expiry or absence in a current API list does not certify that a previously in-flight registration can never complete later. A production agent must establish that property or refuse automatic release. Do not invent a finite GitHub processing deadline.
+Unknown registration can remain quarantined indefinitely. GitHub can delete a known runner registration, but token expiry or absence in a current API list does not certify that a previously in-flight registration can never complete later. The agent must not claim it. The broker's settlement (above) does assert it after a fixed two-minute absence, by owner decision (#59); that is a heuristic with a documented residual risk, not a GitHub guarantee.
 
 Define revocation times separately:
 
