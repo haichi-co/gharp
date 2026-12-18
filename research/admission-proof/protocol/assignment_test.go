@@ -223,6 +223,18 @@ func waitV2(t *testing.T, condition func() bool) {
 	}
 }
 
+// settledAtLeast checks the effect counters when cleanup may have run again.
+// A quarantined lease is retried on every poll, by design, until its proof is
+// complete, so a slow runner can see more than one attempt.
+func (f *v2Fixture) effectsWithRetries(forwards, mints, starts, minCleanups int64) {
+	f.t.Helper()
+	if f.forwards.Load() != forwards || f.mints.Load() != mints || f.backend.starts.Load() != starts ||
+		f.backend.cleanups.Load() < minCleanups {
+		f.t.Fatalf("forwards/mints/starts/cleanups = %d/%d/%d/%d, want %d/%d/%d/at least %d", f.forwards.Load(),
+			f.mints.Load(), f.backend.starts.Load(), f.backend.cleanups.Load(), forwards, mints, starts, minCleanups)
+	}
+}
+
 func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64) {
 	f.t.Helper()
 	ctx := context.Background()
@@ -236,9 +248,10 @@ func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64
 	if err != nil || held == nil || held.Key != l.Key || held.Receipt != l.Receipt || held.Phase != Quarantined || r.Drain != reason {
 		f.t.Fatalf("incomplete proof changed the lease or drain reason: lease=%v reason=%q err=%v", held, r.Drain, err)
 	}
-	f.effects(forwards, mints, starts, 1)
+	f.effectsWithRetries(forwards, mints, starts, 1)
 	f.settled.Store(true)
-	if err = f.supervisor.DrainKey(ctx, f.owner, l.Key); err != nil {
+	// The watcher may retire the lease first; the proof is then already settled.
+	if err = f.supervisor.DrainKey(ctx, f.owner, l.Key); err != nil && err != ErrPhase {
 		f.t.Fatal(err)
 	}
 	held, err = f.store.Current(ctx)
@@ -249,7 +262,7 @@ func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64
 	if err = f.supervisor.DrainKey(ctx, f.owner, l.Key); err != ErrPhase {
 		f.t.Fatal("retired key still grants cleanup", err)
 	}
-	f.effects(forwards, mints, starts, 2)
+	f.effectsWithRetries(forwards, mints, starts, 2)
 }
 
 func TestV2TriggerAssignment(t *testing.T) {
