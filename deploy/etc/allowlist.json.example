@@ -1,0 +1,9 @@
+{
+  "appId": 0,
+  "orgs": [
+    { "name": "example-org", "id": 0 }
+  ],
+  "repos": [
+    { "fullName": "example-owner/example-repo", "id": 0 }
+  ]
+}

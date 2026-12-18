@@ -1,0 +1,66 @@
+# Runtime agent: the only client of the dedicated rootless Docker daemon.
+# Runs as the dedicated pilot account (uid 995, see #11) and talks ONLY to
+# /run/user/995/docker.sock. It must never be pointed at the host Docker;
+# gharp-agent refuses /var/run/docker.sock and /run/docker.sock by name.
+# "gharp-pilot" below is a placeholder for the real account name; the runbook
+# substitutes it from `getent passwd 995` at install time.
+[Unit]
+Description=gharp runtime agent (dedicated rootless daemon only)
+Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=gharp-pilot
+Group=gharp-pilot
+LoadCredential=agent.key:/etc/gharp/tls/keys/agent-server.key
+# Fail clearly if the pilot runtime (user manager + rootless daemon) is down.
+ExecStartPre=/usr/bin/test -S /run/user/995/docker.sock
+ExecStart=/opt/gharp/bin/gharp-agent -config /etc/gharp/agent.json
+ReadWritePaths=/var/lib/gharp-agent
+WorkingDirectory=/var/lib/gharp-agent
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=75s
+
+# This is the agent process only. The job containers live in the pilot's own
+# cgroup slice (1.25 CPU, 4 GiB memory, zero swap, 768 tasks, from #11).
+MemoryMax=256M
+CPUQuota=25%
+TasksMax=128
+LimitNOFILE=2048
+
+# Loopback only (broker -> agent over mutual TLS). The unix socket is not an
+# IP address, so the deny does not affect it.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+# "yes" would hide /run/user, where the socket is; read-only keeps it reachable.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

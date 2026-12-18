@@ -1,0 +1,70 @@
+# Upstream manager (muhac/gharp v1.3.3), run as a plain binary extracted from
+# the pinned image so it can never reach a Docker daemon:
+#   ghcr.io/muhac/gharp@sha256:753dab3c8a03c446fedfd0693150c70565b594479387d67edbfd5d0fcc73623e
+# Its "docker" is the gharp-docker shim (/opt/gharp/shim/docker), which only
+# speaks to the broker. The image's own docker-cli is not used.
+# It holds no App key and no GitHub reachability: GITHUB_API_BASE is the
+# mediator, and the IP filter below leaves it loopback only.
+[Unit]
+Description=gharp upstream manager (pinned v1.3.3)
+Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
+After=network.target gharp-broker.service gharp-ghapi.service
+Wants=gharp-broker.service gharp-ghapi.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=gharp-manager
+Group=gharp-manager
+EnvironmentFile=/etc/gharp/manager.env
+# ADMIN_TOKEN only. Root-owned 0600; systemd reads it before dropping privileges.
+EnvironmentFile=/etc/gharp/secrets/manager-secret.env
+LoadCredential=manager-command.key:/etc/gharp/tls/keys/manager-command.key
+LoadCredential=manager-reconciler.key:/etc/gharp/tls/keys/manager-reconciler.key
+# The shim directory only: `docker` resolves to gharp-docker, nothing else.
+Environment=PATH=/opt/gharp/shim
+ExecStart=/opt/gharp/bin/gharp-manager
+ReadWritePaths=/var/lib/gharp-manager
+WorkingDirectory=/var/lib/gharp-manager
+Restart=on-failure
+RestartSec=10s
+# SHUTDOWN_DRAIN_TIMEOUT defaults to 30s.
+TimeoutStopSec=60s
+
+MemoryMax=256M
+CPUQuota=25%
+TasksMax=128
+LimitNOFILE=2048
+
+# The manager listens on all interfaces (PORT only sets the port) and must not
+# reach GitHub. This filter makes it loopback-only in both directions.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

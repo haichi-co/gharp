@@ -1,0 +1,55 @@
+# GitHub API mediator: the only holder of the App key for the manager's reads.
+# Read-only fence: forwards reads for policy repositories, refuses deletes.
+[Unit]
+Description=gharp GitHub API mediator (read-only fence for the upstream manager)
+Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=gharp-ghapi
+Group=gharp-ghapi
+# %d is this unit's credentials directory; the key is copied there as 0400.
+LoadCredential=app.pem:/etc/gharp/secrets/app.pem
+ExecStart=/opt/gharp/bin/gharp-ghapi -policy /etc/gharp/mediator-policy.json -listen 127.0.0.1:8081 -key-file %d/app.pem
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+# Resource limits: control plane only, outside the 1.25 CPU / 4 GiB job slice.
+# Starting points; none of these is measured.
+MemoryMax=128M
+CPUQuota=10%
+TasksMax=64
+LimitNOFILE=1024
+
+# Sandbox
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

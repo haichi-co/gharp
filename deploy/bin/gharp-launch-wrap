@@ -1,0 +1,8 @@
+#!/bin/sh
+# RUNNER_COMMAND bridge. Upstream refuses to start unless RUNNER_COMMAND holds
+# {{.RegistrationToken}}, but gharp-launch accepts exactly five arguments and no
+# token. The sixth argument here is the mediator's non-functional placeholder;
+# it is dropped before gharp-launch runs. See docs/runbook.md, Open questions.
+set -eu
+[ "$#" -eq 6 ] || { echo "launch denied" >&2; exit 1; }
+exec /opt/gharp/bin/gharp-launch "$1" "$2" "$3" "$4" "$5"
