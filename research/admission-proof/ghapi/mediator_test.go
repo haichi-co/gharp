@@ -405,3 +405,17 @@ func TestListenerLoopbackOnly(t *testing.T) {
 	}
 	l.Close()
 }
+
+func TestDecodeStrictRejectsNonASCIIKeys(t *testing.T) {
+	var v struct {
+		Orgs []int `json:"orgs"`
+	}
+	if err := DecodeStrict(strings.NewReader(`{"orgs":[]}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []string{`{"orgſ":[]}`, `{"orgſ":[]}`, `{"orgs":[],"orgſ":[]}`} {
+		if DecodeStrict(strings.NewReader(in), &v) == nil {
+			t.Error("accepted", in)
+		}
+	}
+}

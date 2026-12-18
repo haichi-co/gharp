@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +24,7 @@ const (
 
 var (
 	errUnavailable = errors.New("GitHub observation unavailable")
-	errUntrusted   = errors.New("repository has no current trust record")
+	errUntrusted   = errors.New("repository is not on the allowlist")
 
 	// Run states that can hold a job already bound to a runner.
 	activeRuns = []string{"queued", "in_progress", "waiting", "pending"}
@@ -37,7 +36,7 @@ var (
 
 // Config assembles an Adapter. Transport and Now are optional.
 type Config struct {
-	Records   Records
+	Allowlist Allowlist
 	Key       *rsa.PrivateKey
 	Transport http.RoundTripper
 	Now       func() time.Time
@@ -47,10 +46,10 @@ type Config struct {
 // from the upstream manager and from the read-only mediator. Every call mints a
 // fresh single-repository token; nothing is cached or retried.
 type Adapter struct {
-	appID   int64
-	app     *ghapi.App
-	now     func() time.Time
-	records map[int64]Record
+	appID  int64
+	app    *ghapi.App
+	now    func() time.Time
+	policy protocol.RepoPolicy
 }
 
 var (
@@ -58,48 +57,40 @@ var (
 	_ protocol.Issuer        = (*Adapter)(nil)
 )
 
-// New validates the records and key.
+// New validates the allowlist and key.
 func New(c Config) (*Adapter, error) {
-	r := c.Records
-	r.Repositories = slices.Clone(r.Repositories)
-	if err := r.validate(); err != nil {
+	if err := c.Allowlist.validate(); err != nil {
 		return nil, err
 	}
 	if c.Now == nil {
 		c.Now = time.Now
 	}
-	app, err := ghapi.NewApp(r.AppID, c.Key, c.Transport, c.Now)
+	app, err := ghapi.NewApp(c.Allowlist.AppID, c.Key, c.Transport, c.Now)
 	if err != nil {
 		return nil, err
 	}
-	a := &Adapter{appID: r.AppID, app: app, now: c.Now, records: map[int64]Record{}}
-	for _, v := range r.Repositories {
-		a.records[v.RepositoryID] = v
-	}
-	return a, nil
+	return &Adapter{appID: c.Allowlist.AppID, app: app, now: c.Now, policy: c.Allowlist.Policy()}, nil
 }
 
-// trusted returns the current record that names exactly this identity.
-func (a *Adapter) trusted(id proof.Identity) (Record, error) {
-	r, ok := a.records[id.RepoID]
-	now := a.now()
-	if !ok || r.identity() != id || now.Before(r.ReviewedAt) || !now.Before(r.ExpiresAt) {
-		return Record{}, errUntrusted
+// trusted refuses, without calling GitHub, an identity the allowlist omits.
+func (a *Adapter) trusted(id proof.Identity) error {
+	if !a.policy.Allows(id) {
+		return errUntrusted
 	}
-	return r, nil
+	return nil
 }
 
-// token asks GitHub for one recorded repository. Success shows that the
-// repository is selected in that installation and still has the recorded name.
+// token asks GitHub for one listed repository. Success shows that the
+// installation reaches it and that it still has the name the webhook gave.
 func (a *Adapter) token(ctx context.Context, id proof.Identity, permissions map[string]string) (string, error) {
-	if _, err := a.trusted(id); err != nil {
+	if err := a.trusted(id); err != nil {
 		return "", err
 	}
 	token, err := a.app.InstallationToken(ctx, ghapi.Installation{
 		InstallationID: id.InstallationID, OwnerID: id.OrgID,
 		Repositories: []ghapi.Repository{{ID: id.RepoID, FullName: id.FullName}},
 	}, permissions)
-	// GitHub's spelling must equal the recorded identity exactly.
+	// GitHub's spelling must equal the identity exactly.
 	if err != nil || len(token.Repositories) != 1 || token.Repositories[0].FullName != id.FullName {
 		return "", errUnavailable
 	}
@@ -117,13 +108,11 @@ func (a *Adapter) get(ctx context.Context, path, bearer string, dst any, require
 // ObserveScope reads the installation and repository from GitHub. Every
 // reported fact comes from those responses, never from the request.
 //
-// Installing the App is what enrolls a repository, so a repository selected in
-// an active installation may use a repository runner.
+// The allowlist alone enrolls a repository; the installation mode is ignored.
 func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol.ScopeSnapshot, error) {
 	var none protocol.ScopeSnapshot
 	at := a.now().UTC()
-	record, err := a.trusted(id)
-	if err != nil {
+	if err := a.trusted(id); err != nil {
 		return none, err
 	}
 	jwt, err := a.app.JWT()
@@ -137,7 +126,6 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 			ID   int64  `json:"id"`
 			Type string `json:"type"`
 		} `json:"account"`
-		Selection   string     `json:"repository_selection"`
 		SuspendedAt *time.Time `json:"suspended_at"`
 	}
 	if err = a.get(ctx, "/app/installations/"+strconv.FormatInt(id.InstallationID, 10), jwt, &install, "suspended_at"); err != nil {
@@ -170,9 +158,7 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 	return protocol.ScopeSnapshot{
 		Identity: proof.Identity{OrgID: repo.Owner.ID, RepoID: repo.ID, InstallationID: install.ID, FullName: repo.FullName},
 		AppID:    install.AppID, AccountID: install.Account.ID, OwnerType: install.Account.Type,
-		Visibility: visibility, Selection: install.Selection, Selected: true,
-		Suspended: install.SuspendedAt != nil, RepoRunnerAllowed: true,
-		TrustDigest: record.Digest(), ObservedAt: at,
+		Visibility: visibility, Selected: true, Suspended: install.SuspendedAt != nil, ObservedAt: at,
 	}, nil
 }
 

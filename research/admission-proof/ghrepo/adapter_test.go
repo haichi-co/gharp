@@ -30,9 +30,8 @@ var now = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 var id = proof.Identity{OrgID: 10, RepoID: 20, InstallationID: 30, FullName: "haichi-co/repo"}
 
-func records() ghrepo.Records {
-	return ghrepo.Records{Version: 1, AppID: 55, Repositories: []ghrepo.Record{{InstallationID: 30, OwnerID: 10, RepositoryID: 20,
-		FullName: "haichi-co/repo", ReviewedBy: "operator", ReviewedAt: now.Add(-time.Hour), ExpiresAt: now.Add(24 * time.Hour)}}}
+func allowlist() ghrepo.Allowlist {
+	return ghrepo.Allowlist{AppID: 55, Repos: []ghrepo.Repo{{FullName: "Haichi-Co/Repo", ID: 20}}}
 }
 
 type obj = map[string]any
@@ -43,7 +42,12 @@ func newGitHub(t *testing.T) *fixture.GitHub {
 
 func adapter(t *testing.T, g *fixture.GitHub, clock time.Time) *ghrepo.Adapter {
 	t.Helper()
-	a, err := ghrepo.New(ghrepo.Config{Records: records(), Key: testKey, Transport: g, Now: func() time.Time { return clock }})
+	return adapterFor(t, g, clock, allowlist())
+}
+
+func adapterFor(t *testing.T, g *fixture.GitHub, clock time.Time, list ghrepo.Allowlist) *ghrepo.Adapter {
+	t.Helper()
+	a, err := ghrepo.New(ghrepo.Config{Allowlist: list, Key: testKey, Transport: g, Now: func() time.Time { return clock }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +133,7 @@ func TestObservationsAndCredentialSeparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := protocol.ScopeSnapshot{Identity: id, AppID: 55, AccountID: 10, OwnerType: "Organization", Visibility: "private",
-		Selection: "selected", Selected: true, RepoRunnerAllowed: true, TrustDigest: records().Policy().Entries[0].Digest, ObservedAt: now}
+		Selected: true, ObservedAt: now}
 	if scope != want {
 		t.Fatalf("%+v", scope)
 	}
@@ -158,7 +162,6 @@ func TestReportsDriftForTheGatewayToDeny(t *testing.T) {
 	}{
 		"public":             {set("repository", "private", false), func(v protocol.ScopeSnapshot) bool { return v.Visibility != "private" }},
 		"internal":           {set("repository", "visibility", "internal"), func(v protocol.ScopeSnapshot) bool { return v.Visibility == "internal" }},
-		"all repositories":   {set("installation", "repository_selection", "all"), func(v protocol.ScopeSnapshot) bool { return v.Selection == "all" }},
 		"suspended":          {set("installation", "suspended_at", now), func(v protocol.ScopeSnapshot) bool { return v.Suspended }},
 		"other app":          {set("installation", "app_id", 56), func(v protocol.ScopeSnapshot) bool { return v.AppID == 56 }},
 		"replaced repo":      {set("repository", "id", 21), func(v protocol.ScopeSnapshot) bool { return v.Identity != id }},
@@ -222,17 +225,24 @@ func TestFailuresAreUnavailableAndNeverRetried(t *testing.T) {
 	}
 }
 
-func TestUntrustedIdentityMakesNoCall(t *testing.T) {
+func TestUnlistedIdentityMakesNoCall(t *testing.T) {
 	ctx := context.Background()
-	other, foreign := id, id
+	other, otherOrg := id, id
 	other.FullName = "haichi-co/other"
-	foreign.InstallationID = 31
+	otherOrg.FullName = "other-org/repo"
 	for name, c := range map[string]struct {
-		id    proof.Identity
-		clock time.Time
-	}{"not yet reviewed": {id, now.Add(-2 * time.Hour)}, "other name": {other, now}, "other installation": {foreign, now}, "expired": {id, now.Add(24 * time.Hour)}} {
+		id   proof.Identity
+		list ghrepo.Allowlist
+	}{
+		"other name":    {other, allowlist()},
+		"other org":     {otherOrg, allowlist()},
+		"wrong repo id": {id, ghrepo.Allowlist{AppID: 55, Repos: []ghrepo.Repo{{FullName: "haichi-co/repo", ID: 21}}}},
+		"renamed repo":  {id, ghrepo.Allowlist{AppID: 55, Repos: []ghrepo.Repo{{FullName: "haichi-co/old", ID: 20}}}},
+		"wrong org id":  {id, ghrepo.Allowlist{AppID: 55, Orgs: []ghrepo.Org{{Name: "haichi-co", ID: 11}}}},
+		"empty":         {id, ghrepo.Allowlist{AppID: 55}},
+	} {
 		g := newGitHub(t)
-		a := adapter(t, g, c.clock)
+		a := adapterFor(t, g, now, c.list)
 		r := receipt()
 		r.Identity = c.id
 		_, e1 := a.ObserveScope(ctx, c.id)
@@ -241,6 +251,16 @@ func TestUntrustedIdentityMakesNoCall(t *testing.T) {
 		_, e4 := a.Mint(ctx, r)
 		if e1 == nil || e2 == nil || e3 == nil || e4 == nil || g.Count("") != 0 {
 			t.Error(name, e1, e2, e3, e4, g.Calls())
+		}
+	}
+	// Positive controls: an organization entry, with or without its ID, reaches GitHub.
+	for name, list := range map[string]ghrepo.Allowlist{
+		"org":         {AppID: 55, Orgs: []ghrepo.Org{{Name: "Haichi-Co"}}},
+		"org with id": {AppID: 55, Orgs: []ghrepo.Org{{Name: "haichi-co", ID: 10}}},
+	} {
+		g := newGitHub(t)
+		if _, err := adapterFor(t, g, now, list).ObserveScope(ctx, id); err != nil || g.Count("") == 0 {
+			t.Error(name, err)
 		}
 	}
 	g := newGitHub(t)
@@ -296,34 +316,6 @@ func TestAssignmentScanBounds(t *testing.T) {
 	}
 }
 
-func TestRecordsFailClosed(t *testing.T) {
-	entry := `{"installationId":30,"ownerId":10,"repositoryId":20,"fullName":"haichi-co/repo","reviewedBy":"me","reviewedAt":"2026-01-01T00:00:00Z","expiresAt":"2026-02-01T00:00:00Z"}`
-	good := `{"version":1,"appId":55,"repositories":[` + entry + `]}`
-	r, err := ghrepo.ParseRecords(strings.NewReader(good))
-	if err != nil {
-		t.Fatal(err)
-	}
-	changed := r.Repositories[0]
-	changed.ReviewedBy = "someone else"
-	if r.Repositories[0].Digest() == changed.Digest() {
-		t.Fatal("changed review kept its digest")
-	}
-	for name, raw := range map[string]string{
-		"unknown field": strings.Replace(good, `"appId":55`, `"appId":55,"digest":"x"`, 1),
-		"no reviewer":   strings.Replace(good, `"me"`, `" "`, 1),
-		"never expires": strings.Replace(good, `,"expiresAt":"2026-02-01T00:00:00Z"`, ``, 1),
-		"already over":  strings.Replace(good, `2026-02-01`, `2025-01-01`, 1),
-		"bad name":      strings.Replace(good, `haichi-co/repo`, `haichi-co/..`, 1),
-		"duplicate":     strings.Replace(good, entry, entry+","+entry, 1),
-		"no version":    strings.Replace(good, `"version":1`, `"version":0`, 1),
-		"no app":        strings.Replace(good, `"appId":55`, `"appId":0`, 1),
-	} {
-		if _, err := ghrepo.ParseRecords(strings.NewReader(raw)); err == nil {
-			t.Error(name, "accepted")
-		}
-	}
-}
-
 // The real gateway and supervisor admit, mint and bind through the adapter.
 func TestGatewayAdmitsMintsAndBindsThroughAdapter(t *testing.T) {
 	h := fixture.NewRepository(t)
@@ -340,7 +332,7 @@ func TestGatewayAdmitsMintsAndBindsThroughAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = gate.ReplacePolicy(ctx, records().Policy()); err != nil {
+	if err = gate.ReplacePolicy(ctx, allowlist().Policy()); err != nil {
 		t.Fatal(err)
 	}
 	command, err := protocol.NewCommandAdapter(supervisor, h.Config.Namespace)

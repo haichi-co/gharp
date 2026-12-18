@@ -41,8 +41,8 @@ var fixtureTrust = strings.Repeat("b", 64)
 func (a *gatewayAuthority) ObserveScope(ctx context.Context, id proof.Identity) (ScopeSnapshot, error) {
 	v, err := a.Observe(ctx, "", 0)
 	return ScopeSnapshot{Identity: v.Identity, AppID: v.AppID, AccountID: v.AccountID,
-		OwnerType: v.OwnerType, Visibility: v.Visibility, Selection: v.Selection, Selected: v.Selected,
-		Suspended: v.Suspended, RepoRunnerAllowed: v.Private, TrustDigest: fixtureTrust, ObservedAt: v.ObservedAt}, err
+		OwnerType: v.OwnerType, Visibility: v.Visibility, Selected: v.Selected,
+		Suspended: v.Suspended, ObservedAt: v.ObservedAt}, err
 }
 func (a *gatewayAuthority) ObserveJob(ctx context.Context, id proof.Identity, jobID int64) (JobObservation, error) {
 	v, err := a.Observe(ctx, "", jobID)
@@ -99,7 +99,7 @@ func timedGateway(t *testing.T, timing Timing) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 1, ExpiresAt: now.Add(time.Hour), Entries: []RepoTrust{{id, fixtureTrust, now.Add(time.Hour), time.Time{}}}}); err != nil {
+	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Repos: []Allowed{{id.FullName, id.RepoID}}}); err != nil {
 		t.Fatal(err)
 	}
 	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"haichi-co/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","pilot"]}}`)
@@ -236,20 +236,20 @@ func TestDurableGatewayLifecycleOutageRetainsLease(t *testing.T) {
 func TestDurableGatewayPolicyPoisonAndPinsSurviveReopen(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
-	stale := RepoPolicy{Version: 1, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour), time.Time{}}}}
-	if f.gateway.ReplacePolicy(ctx, stale) != ErrQuarantined {
-		t.Fatal("stale reload accepted")
+	entry := Allowed{f.id.FullName, f.id.RepoID}
+	bad := RepoPolicy{Repos: []Allowed{entry, {strings.ToUpper(entry.Name), 0}}}
+	if f.gateway.ReplacePolicy(ctx, bad) != ErrQuarantined {
+		t.Fatal("duplicate entry accepted")
 	}
 	_, g := f.reopen()
 	if f.send(g, f.body, "workflow_job", "denied", noForward(t)) != 200 {
 		t.Fatal("poison not retained")
 	}
-	stale.Version = 2
-	if e := g.ReplacePolicy(ctx, stale); e != nil {
+	if e := g.ReplacePolicy(ctx, RepoPolicy{Repos: []Allowed{entry}}); e != nil {
 		t.Fatal(e)
 	}
 	if f.send(g, f.body, "workflow_job", "allowed", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
-		t.Fatal("higher revision failed")
+		t.Fatal("valid policy failed")
 	}
 	cfg := f.cfg
 	cfg.Image = "other@sha256:" + strings.Repeat("d", 64)
@@ -268,7 +268,7 @@ func TestDurableGatewayRejectsSignedPolicyAndAuthorityNegatives(t *testing.T) {
 			case "wrong-labels":
 				body = bytes.Replace(body, []byte(`"pilot"`), []byte(`"other"`), 1)
 			case "unapproved":
-				_ = f.gateway.ReplacePolicy(context.Background(), RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour)})
+				_ = f.gateway.ReplacePolicy(context.Background(), RepoPolicy{})
 			case "stale":
 				f.authority.snapshot.ObservedAt = f.now.Add(-time.Hour)
 			case "authority-error":
@@ -447,7 +447,7 @@ func TestDurableGatewayPolicyChangeDuringObservation(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
 	f.authority.onObserve = sync.OnceFunc(func() {
-		if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour)}); err != nil {
+		if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -459,25 +459,102 @@ func TestDurableGatewayPolicyChangeDuringObservation(t *testing.T) {
 	}
 }
 
-func TestDurableGatewayExpiryAndInvalidPolicyAreDurable(t *testing.T) {
-	for _, mode := range []string{"expired", "duplicate-entry", "stale-version"} {
+// A removal that commits between an admission's observation and its commit
+// stops that admission; a fresh later delivery is admitted again.
+func TestDurableGatewayRemovalDuringObservationStopsAdmission(t *testing.T) {
+	for _, event := range []struct{ kind, body string }{
+		{"installation_repositories", `{"action":"removed","installation":{"id":30},"repositories_removed":[{"id":20}]}`},
+		{"installation", `{"action":"suspend","installation":{"id":30}}`},
+		{"installation", `{"action":"deleted","installation":{"id":30}}`},
+	} {
+		t.Run(event.kind+event.body[:20], func(t *testing.T) {
+			f := newGatewayFixture(t)
+			ctx := context.Background()
+			f.authority.onObserve = sync.OnceFunc(func() {
+				if f.send(f.gateway, []byte(event.body), event.kind, "removal", noForward(t)) != 200 {
+					t.Error("removal not processed")
+				}
+			})
+			if f.send(f.gateway, f.body, "workflow_job", "racing", noForward(t)) != 200 {
+				t.Fatal("unexpected response")
+			}
+			if _, err := f.store.Receipt(ctx, 4); err != ErrReplay {
+				t.Fatal("admission committed after a removal")
+			}
+			// Positive control: GitHub still reaches it, so a fresh delivery is admitted.
+			if f.send(f.gateway, f.body, "workflow_job", "fresh", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+				t.Fatal("fresh delivery refused")
+			}
+			if _, err := f.store.Receipt(ctx, 4); err != nil {
+				t.Fatal("fresh delivery created no receipt", err)
+			}
+		})
+	}
+}
+
+// A removal of an unlisted installation leaves an outstanding receipt valid.
+func TestUnlistedRemovalKeepsUnrelatedReceipt(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+		t.Fatal("positive control failed")
+	}
+	r, err := f.store.Receipt(ctx, 4)
+	if err != nil || f.gateway.Check(ctx, r) != nil {
+		t.Fatal(err)
+	}
+	for i, body := range []string{`{"action":"deleted","installation":{"id":99}}`, `{"action":"removed","installation":{"id":99},"repositories_removed":[{"id":77}]}`} {
+		kind := []string{"installation", "installation_repositories"}[i]
+		f.send(f.gateway, []byte(body), kind, "outsider"+kind, noForward(t))
+		if f.gateway.Check(ctx, r) != nil {
+			t.Fatal("unlisted removal invalidated an unrelated receipt", kind)
+		}
+	}
+}
+
+func TestEquivalentPolicyKeepsRevision(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	two := RepoPolicy{Orgs: []Allowed{{"a-org", 0}, {"b-org", 5}}, Repos: []Allowed{{f.id.FullName, f.id.RepoID}, {"haichi-co/z", 0}}}
+	if err := f.gateway.ReplacePolicy(ctx, two); err != nil {
+		t.Fatal(err)
+	}
+	if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+		t.Fatal("positive control failed")
+	}
+	r, err := f.store.Receipt(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := RepoPolicy{Orgs: []Allowed{{"B-ORG", 5}, {"a-org", 0}}, Repos: []Allowed{{"haichi-co/z", 0}, {strings.ToUpper(f.id.FullName), f.id.RepoID}}}
+	if err = f.gateway.ReplacePolicy(ctx, same); err != nil || f.gateway.Check(ctx, r) != nil {
+		t.Fatal("reordered or re-cased policy invalidated the receipt", err)
+	}
+	other := RepoPolicy{Repos: []Allowed{{f.id.FullName, f.id.RepoID}, {"haichi-co/b", 0}}}
+	if err = f.gateway.ReplacePolicy(ctx, other); err != nil || f.gateway.Check(ctx, r) == nil {
+		t.Fatal("changed policy kept the receipt", err)
+	}
+}
+
+func TestDurableGatewayInvalidAndNarrowedPolicyAreDurable(t *testing.T) {
+	for _, mode := range []string{"duplicate-entry", "entry-removed", "id-mismatch"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newGatewayFixture(t)
 			ctx := context.Background()
 			if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
 				t.Fatal("positive control failed")
 			}
-			if mode == "expired" {
-				f.now = f.now.Add(time.Hour)
-			} else {
-				p := RepoPolicy{Version: 2, ExpiresAt: f.now.Add(time.Hour), Entries: []RepoTrust{{f.id, fixtureTrust, f.now.Add(time.Hour), time.Time{}}, {f.id, fixtureTrust, f.now.Add(time.Hour), time.Time{}}}}
-				if mode == "stale-version" {
-					p.Version = 1
-					p.Entries = p.Entries[:1]
-				}
-				if f.gateway.ReplacePolicy(ctx, p) != ErrQuarantined {
-					t.Fatal("invalid policy accepted")
-				}
+			entry := Allowed{f.id.FullName, f.id.RepoID}
+			p := RepoPolicy{Repos: []Allowed{entry, entry}}
+			want := ErrQuarantined
+			switch mode {
+			case "entry-removed":
+				p, want = RepoPolicy{Orgs: []Allowed{{"other-org", 0}}}, nil
+			case "id-mismatch":
+				p, want = RepoPolicy{Orgs: []Allowed{{"haichi-co", f.id.OrgID + 1}}}, nil
+			}
+			if f.gateway.ReplacePolicy(ctx, p) != want {
+				t.Fatal("policy result")
 			}
 			s, g := f.reopen()
 			r, err := s.Receipt(ctx, 4)
@@ -485,7 +562,7 @@ func TestDurableGatewayExpiryAndInvalidPolicyAreDurable(t *testing.T) {
 				t.Fatal(err)
 			}
 			if g.Check(ctx, r) == nil {
-				t.Fatal("expired/poisoned admission authorized")
+				t.Fatal("admission authorized after policy change")
 			}
 			if f.send(g, f.body, "workflow_job", "replay", noForward(t)) != 200 {
 				t.Fatal("denial response")
