@@ -4,6 +4,7 @@ package ghrepo
 import (
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"errors"
@@ -22,11 +23,24 @@ var (
 // numeric ID, which survives a rename; names match without regard to case.
 type Org struct {
 	Name string `json:"name"`
-	ID   int64  `json:"id,omitempty"`
+	ID   ID     `json:"id,omitempty"`
 }
 type Repo struct {
 	FullName string `json:"fullName"`
-	ID       int64  `json:"id,omitempty"`
+	ID       ID     `json:"id,omitempty"`
+}
+
+// ID is an optional numeric pin. Omitted means name-only (zero); a present
+// value must be a positive integer, so 0, null and negatives are refused.
+type ID int64
+
+func (i *ID) UnmarshalJSON(b []byte) error {
+	n, err := strconv.ParseInt(string(b), 10, 64)
+	if err != nil || n <= 0 {
+		return errAllowlist
+	}
+	*i = ID(n)
+	return nil
 }
 
 // Allowlist is the non-secret file or environment value that is the only
@@ -51,7 +65,7 @@ func (a Allowlist) validate() error {
 		return errAllowlist
 	}
 	seen := map[string]bool{}
-	add := func(key string, id int64, ok bool) bool {
+	add := func(key string, id ID, ok bool) bool {
 		key = strings.ToLower(key)
 		bad := !ok || id < 0 || seen[key]
 		seen[key] = true
@@ -75,10 +89,10 @@ func (a Allowlist) validate() error {
 func (a Allowlist) Policy() protocol.RepoPolicy {
 	var p protocol.RepoPolicy
 	for _, o := range a.Orgs {
-		p.Orgs = append(p.Orgs, protocol.Allowed{Name: o.Name, ID: o.ID})
+		p.Orgs = append(p.Orgs, protocol.Allowed{Name: o.Name, ID: int64(o.ID)})
 	}
 	for _, r := range a.Repos {
-		p.Repos = append(p.Repos, protocol.Allowed{Name: r.FullName, ID: r.ID})
+		p.Repos = append(p.Repos, protocol.Allowed{Name: r.FullName, ID: int64(r.ID)})
 	}
 	return p
 }

@@ -134,7 +134,9 @@ func uniqueKeys(d *json.Decoder) error {
 		if delim == '{' {
 			key, err := d.Token()
 			s, ok := key.(string)
-			if err != nil || !ok || seen[strings.ToLower(s)] {
+			// Go's decoder folds some non-ASCII letters onto ASCII ones, which
+			// the lower-casing here would miss.
+			if err != nil || !ok || seen[strings.ToLower(s)] || strings.ContainsFunc(s, func(r rune) bool { return r > 127 }) {
 				return errPolicy
 			}
 			seen[strings.ToLower(s)] = true

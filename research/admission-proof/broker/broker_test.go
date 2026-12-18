@@ -87,8 +87,8 @@ func newEnv(t *testing.T) *env {
 	e.agent.AllowCleanup.Store(true)
 	e.allowlist = ghrepo.Allowlist{AppID: 55,
 		Orgs: []ghrepo.Org{{Name: "wrong-org", ID: 98}},
-		Repos: []ghrepo.Repo{{FullName: mainRepo.FullName, ID: mainRepo.ID}, {FullName: control.FullName},
-			{FullName: wrongID.FullName, ID: 999}, {FullName: "haichi-co/renamed-old", ID: renamed.ID}}}
+		Repos: []ghrepo.Repo{{FullName: mainRepo.FullName, ID: ghrepo.ID(mainRepo.ID)}, {FullName: control.FullName},
+			{FullName: wrongID.FullName, ID: 999}, {FullName: "haichi-co/renamed-old", ID: ghrepo.ID(renamed.ID)}}}
 	e.github = fixture.NewGitHub(t, time.Now)
 	e.github.Repos = []fixture.Repo{mainRepo, control, wrongID, renamed, unlisted, otherOrg, newInstal, badOrg}
 
@@ -460,11 +460,11 @@ func TestDenyMatrix(t *testing.T) {
 		"unlisted organization": {repo: otherOrg, status: 200, lift: allowOrg(ghrepo.Org{Name: "OTHER-org", ID: 99})},
 		"unlisted repository":   {repo: unlisted, status: 200, lift: allowRepo(ghrepo.Repo{FullName: "haichi-co/unlisted", ID: 24})},
 		"wrong repository ID": {repo: wrongID, status: 200, lift: func(e *env) {
-			e.allowlist.Repos[2].ID = wrongID.ID
+			e.allowlist.Repos[2].ID = ghrepo.ID(wrongID.ID)
 			e.restart()
 		}},
 		"wrong organization ID": {repo: badOrg, status: 200, lift: func(e *env) {
-			e.allowlist.Orgs[0].ID = badOrg.OwnerID
+			e.allowlist.Orgs[0].ID = ghrepo.ID(badOrg.OwnerID)
 			e.restart()
 		}},
 		"renamed repository": {repo: renamed, status: 200, lift: func(e *env) {
@@ -701,6 +701,12 @@ func TestStartupFailsClosed(t *testing.T) {
 		{"corrupt store", "store", func() { e.config.Store.Path = e.file("corrupt.db", []byte("not a database")) }},
 		{"no allowlist", "allowlist", func() { e.config.Allowlist = filepath.Join(e.dir, "absent.json") }},
 		{"invalid allowlist", "allowlist", func() { e.allowlist.AppID = 0; e.writeAllowlist() }},
+		{"zero org id", "allowlist", func() {
+			e.config.Allowlist = e.file("zero.json", []byte(`{"appId":55,"orgs":[{"name":"haichi-co","id":0}]}`))
+		}},
+		{"null repo id", "allowlist", func() {
+			e.config.Allowlist = e.file("null.json", []byte(`{"appId":55,"repos":[{"fullName":"haichi-co/repo","id":null}]}`))
+		}},
 		{"duplicate entry", "allowlist", func() { e.allowlist.Orgs = append(e.allowlist.Orgs, e.allowlist.Orgs...); e.writeAllowlist() }},
 		{"invalid key", "App key", func() { e.config.AppKeyFile = e.file("bad.pem", []byte("not a key")) }},
 		{"empty secret", "webhook secret", func() { e.config.WebhookSecretFile = e.file("empty", []byte("\n")) }},

@@ -459,6 +459,59 @@ func TestDurableGatewayPolicyChangeDuringObservation(t *testing.T) {
 	}
 }
 
+// A removal that commits between an admission's observation and its commit
+// stops that admission; a fresh later delivery is admitted again.
+func TestDurableGatewayRemovalDuringObservationStopsAdmission(t *testing.T) {
+	for _, event := range []struct{ kind, body string }{
+		{"installation_repositories", `{"action":"removed","installation":{"id":30},"repositories_removed":[{"id":20}]}`},
+		{"installation", `{"action":"suspend","installation":{"id":30}}`},
+		{"installation", `{"action":"deleted","installation":{"id":30}}`},
+	} {
+		t.Run(event.kind+event.body[:20], func(t *testing.T) {
+			f := newGatewayFixture(t)
+			ctx := context.Background()
+			f.authority.onObserve = sync.OnceFunc(func() {
+				if f.send(f.gateway, []byte(event.body), event.kind, "removal", noForward(t)) != 200 {
+					t.Error("removal not processed")
+				}
+			})
+			if f.send(f.gateway, f.body, "workflow_job", "racing", noForward(t)) != 200 {
+				t.Fatal("unexpected response")
+			}
+			if _, err := f.store.Receipt(ctx, 4); err != ErrReplay {
+				t.Fatal("admission committed after a removal")
+			}
+			// Positive control: GitHub still reaches it, so a fresh delivery is admitted.
+			if f.send(f.gateway, f.body, "workflow_job", "fresh", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+				t.Fatal("fresh delivery refused")
+			}
+			if _, err := f.store.Receipt(ctx, 4); err != nil {
+				t.Fatal("fresh delivery created no receipt", err)
+			}
+		})
+	}
+}
+
+func TestEquivalentPolicyKeepsRevision(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+		t.Fatal("positive control failed")
+	}
+	r, err := f.store.Receipt(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := RepoPolicy{Repos: []Allowed{{strings.ToUpper(f.id.FullName), f.id.RepoID}}}
+	if err = f.gateway.ReplacePolicy(ctx, same); err != nil || f.gateway.Check(ctx, r) != nil {
+		t.Fatal("re-cased policy invalidated the receipt", err)
+	}
+	other := RepoPolicy{Repos: []Allowed{{f.id.FullName, f.id.RepoID}, {"haichi-co/b", 0}}}
+	if err = f.gateway.ReplacePolicy(ctx, other); err != nil || f.gateway.Check(ctx, r) == nil {
+		t.Fatal("changed policy kept the receipt", err)
+	}
+}
+
 func TestDurableGatewayInvalidAndNarrowedPolicyAreDurable(t *testing.T) {
 	for _, mode := range []string{"duplicate-entry", "entry-removed", "id-mismatch"} {
 		t.Run(mode, func(t *testing.T) {

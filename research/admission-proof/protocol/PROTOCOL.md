@@ -97,7 +97,7 @@ The allowlist is the only authority on what is served. Installing the public App
 {"appId": 1, "orgs": [{"name": "example-org", "id": 123}], "repos": [{"fullName": "other-org/example-repo", "id": 456}]}
 ```
 
-An organization entry admits every private repository that organization owns; a repository entry admits that one. Both can be mixed. `id` is optional; when present, GitHub's numeric ID must equal it, which survives a rename that a name does not. Names match without regard to case. There is no reviewer, review date, expiry, version or digest. `Allowlist.Policy` derives the gateway policy, and the adapter and the gateway use the same value, so an identity that is not listed makes no GitHub call.
+An organization entry admits every private repository that organization owns; a repository entry admits that one. Both can be mixed. `id` is optional (omitted means name-only); when present it must be a positive integer, and `0`, `null` or a negative value is refused. GitHub's numeric ID must then equal it, which survives a rename that a name does not. Names match without regard to case. There is no reviewer, review date, expiry, version or digest. `Allowlist.Policy` derives the gateway policy, and the adapter and the gateway use the same value, so an identity that is not listed makes no GitHub call.
 
 **How to add an organization or repository:** append one entry to `orgs` or `repos` in the file (or in the environment value), then restart the broker. Remove the entry to stop serving it; a restart revokes the receipts the policy no longer allows. Nothing else changes.
 
@@ -153,9 +153,11 @@ Secret files must grant nothing to group or others on Unix. Environment secrets 
 
 Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot settle keeps the whole service down, lifecycle webhooks included. Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
 
-**A changed allowlist takes effect at the next start; there is no hot reload.** Installing the same policy again changes nothing. Any difference takes a new policy revision and revokes every receipt the new policy no longer allows. An empty allowlist is valid and admits nothing; an invalid one (a duplicate or malformed entry) fails the start.
+**A research store written before the allowlist change fails to open.** The strict reader rejects its old gateway fields, so it must be re-provisioned; installing an allowlist does not restore it, and its spent-job history is not carried over.
 
-**A removal or suspension webhook revokes the receipts it names and stops that job, but does not block the repository.** Every admission asks GitHub again, so a repository that is still reachable and listed is admitted for a new job.
+**A changed allowlist takes effect at the next start; there is no hot reload.** Installing the same policy again changes nothing. Equivalent lists (reordered or re-cased) change nothing. Any other difference takes a new policy revision and revokes every receipt the new policy no longer allows. An empty allowlist is valid and admits nothing; an invalid one (a duplicate or malformed entry) fails the start.
+
+**A removal or suspension webhook revokes the receipts it names and stops that job, but does not block the repository.** Every admission asks GitHub again, so a repository that is still reachable and listed is admitted for a new job. Processing such an event also takes a new revision, so an admission that observed GitHub before it and commits after it is discarded; the next delivery observes afresh. Unlaunched receipts of other repositories are invalidated the same way and need a new delivery.
 
 A lifetime lock beside the store path admits one instance for that path; a hard link or copy of the database is a different path and is not covered, as with the agent journal. Manager-facing certificates must permit server authentication and the agent certificate client authentication. Role separation still depends on issuing distinct identities.
 

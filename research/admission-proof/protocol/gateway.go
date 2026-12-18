@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -188,6 +189,16 @@ func revokeRecord(st *state, id int64, at time.Time, reason string) {
 	markDemand(st, id, "revoked", at)
 }
 
+// canonical lower-cases and sorts entries, so equivalent lists compare equal.
+func canonical(l []Allowed) []Allowed {
+	l = slices.Clone(l)
+	for i := range l {
+		l[i].Name = strings.ToLower(l[i].Name)
+	}
+	slices.SortFunc(l, func(a, b Allowed) int { return cmp.Or(strings.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID)) })
+	return l
+}
+
 // ReplacePolicy installs the allowlist. The same policy again changes nothing,
 // so a restart can install it unconditionally. Any difference takes a new
 // revision, which also revokes every receipt the new policy no longer allows;
@@ -201,12 +212,12 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 			return ErrStore
 		}
 		valid := validPolicy(p)
-		if gate.Policy != nil && valid && slices.Equal(gate.Policy.Orgs, p.Orgs) && slices.Equal(gate.Policy.Repos, p.Repos) {
+		if gate.Policy != nil && valid && slices.Equal(gate.Policy.Orgs, canonical(p.Orgs)) && slices.Equal(gate.Policy.Repos, canonical(p.Repos)) {
 			return nil
 		}
 		gate.Revision++
 		if valid {
-			gate.Policy = &RepoPolicy{Orgs: slices.Clone(p.Orgs), Repos: slices.Clone(p.Repos)}
+			gate.Policy = &RepoPolicy{Orgs: canonical(p.Orgs), Repos: canonical(p.Repos)}
 		} else {
 			gate.Policy, denied = nil, true
 		}
@@ -561,6 +572,9 @@ func (g *DurableGateway) revokeInstallation(st *state, kind string, e gatewayEve
 	if !removal || e.Installation.ID <= 0 {
 		return false
 	}
+	// A queued admission that observed GitHub before this event must not commit
+	// after it: the new revision makes that commit discard itself.
+	st.Gateway.Revision++
 	known := false
 	for id, r := range st.Receipts {
 		if r.Receipt.Identity.InstallationID != e.Installation.ID {

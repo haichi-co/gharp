@@ -27,6 +27,14 @@ func TestParseAllowlist(t *testing.T) {
 		"dot repo":       `{"appId":1,"repos":[{"fullName":"a/.."}]}`,
 		"negative id":    `{"appId":1,"orgs":[{"name":"a","id":-1}]}`,
 		"trailing":       good + `{}`,
+		"org id zero":    `{"appId":1,"orgs":[{"name":"a","id":0}]}`,
+		"org id null":    `{"appId":1,"orgs":[{"name":"a","id":null}]}`,
+		"repo id zero":   `{"appId":1,"repos":[{"fullName":"a/b","id":0}]}`,
+		"repo id null":   `{"appId":1,"repos":[{"fullName":"a/b","id":null}]}`,
+		"repo id neg":    `{"appId":1,"repos":[{"fullName":"a/b","id":-5}]}`,
+		"id string":      `{"appId":1,"orgs":[{"name":"a","id":"7"}]}`,
+		"id fraction":    `{"appId":1,"orgs":[{"name":"a","id":1.5}]}`,
+		"unicode alias":  `{"appId":1,"orgſ":[]}`,
 	} {
 		if _, err := ghrepo.ParseAllowlist(strings.NewReader(in)); err == nil {
 			t.Error(name, "accepted")
