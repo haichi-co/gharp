@@ -492,9 +492,33 @@ func TestDurableGatewayRemovalDuringObservationStopsAdmission(t *testing.T) {
 	}
 }
 
+// A removal of an unlisted installation leaves an outstanding receipt valid.
+func TestUnlistedRemovalKeepsUnrelatedReceipt(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := context.Background()
+	if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
+		t.Fatal("positive control failed")
+	}
+	r, err := f.store.Receipt(ctx, 4)
+	if err != nil || f.gateway.Check(ctx, r) != nil {
+		t.Fatal(err)
+	}
+	for i, body := range []string{`{"action":"deleted","installation":{"id":99}}`, `{"action":"removed","installation":{"id":99},"repositories_removed":[{"id":77}]}`} {
+		kind := []string{"installation", "installation_repositories"}[i]
+		f.send(f.gateway, []byte(body), kind, "outsider"+kind, noForward(t))
+		if f.gateway.Check(ctx, r) != nil {
+			t.Fatal("unlisted removal invalidated an unrelated receipt", kind)
+		}
+	}
+}
+
 func TestEquivalentPolicyKeepsRevision(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
+	two := RepoPolicy{Orgs: []Allowed{{"a-org", 0}, {"b-org", 5}}, Repos: []Allowed{{f.id.FullName, f.id.RepoID}, {"haichi-co/z", 0}}}
+	if err := f.gateway.ReplacePolicy(ctx, two); err != nil {
+		t.Fatal(err)
+	}
 	if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
 		t.Fatal("positive control failed")
 	}
@@ -502,9 +526,9 @@ func TestEquivalentPolicyKeepsRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	same := RepoPolicy{Repos: []Allowed{{strings.ToUpper(f.id.FullName), f.id.RepoID}}}
+	same := RepoPolicy{Orgs: []Allowed{{"B-ORG", 5}, {"a-org", 0}}, Repos: []Allowed{{"haichi-co/z", 0}, {strings.ToUpper(f.id.FullName), f.id.RepoID}}}
 	if err = f.gateway.ReplacePolicy(ctx, same); err != nil || f.gateway.Check(ctx, r) != nil {
-		t.Fatal("re-cased policy invalidated the receipt", err)
+		t.Fatal("reordered or re-cased policy invalidated the receipt", err)
 	}
 	other := RepoPolicy{Repos: []Allowed{{f.id.FullName, f.id.RepoID}, {"haichi-co/b", 0}}}
 	if err = f.gateway.ReplacePolicy(ctx, other); err != nil || f.gateway.Check(ctx, r) == nil {

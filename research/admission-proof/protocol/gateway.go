@@ -29,9 +29,12 @@ type gatewayDelivery struct {
 type gatewayState struct {
 	ConfigDigest string
 	Revision     uint64
-	Policy       *RepoPolicy
-	Deliveries   map[string]gatewayDelivery
-	Ingress      map[string]string
+	// Removals counts signed removal events. A queued admission that observed
+	// GitHub before one must not commit after it; receipts do not carry it.
+	Removals   uint64 `json:",omitempty"`
+	Policy     *RepoPolicy
+	Deliveries map[string]gatewayDelivery
+	Ingress    map[string]string
 }
 
 func validGatewayState(g *gatewayState) bool {
@@ -409,7 +412,7 @@ func deliveryStatus(gate *gatewayState, id, hash, semantic string) int {
 }
 
 func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEvent, delivery, hash, semantic string) (bool, int) {
-	var revision uint64
+	var revision, removals uint64
 	status := 0
 	queued := kind == "workflow_job" && e.Action == "queued"
 	err := g.store.change(ctx, &g.owner, func(st *state) error {
@@ -417,7 +420,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 		if gate == nil || gate.ConfigDigest != g.configDigest {
 			return ErrStore
 		}
-		revision = gate.Revision
+		revision, removals = gate.Revision, gate.Removals
 		status = deliveryStatus(gate, delivery, hash, semantic)
 		if status != http.StatusConflict {
 			gate.Ingress[delivery] = hash
@@ -478,7 +481,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 			switch action {
 			case "queued":
 				receipt := Receipt{jobID, g.cfg.AppID, e.identity(), gate.Revision, hash, g.labels, g.cfg.Image}
-				if gate.Revision != revision || !validReceipt(receipt) || st.Assignments[jobID].JobID != 0 ||
+				if gate.Revision != revision || gate.Removals != removals || !validReceipt(receipt) || st.Assignments[jobID].JobID != 0 ||
 					(exists && (r.Receipt != receipt || r.State != "admitted" || !demandQueued(r))) {
 					return nil
 				}
@@ -573,8 +576,9 @@ func (g *DurableGateway) revokeInstallation(st *state, kind string, e gatewayEve
 		return false
 	}
 	// A queued admission that observed GitHub before this event must not commit
-	// after it: the new revision makes that commit discard itself.
-	st.Gateway.Revision++
+	// after it. Any signed removal counts, listed or not, so an outsider can
+	// only make one in-flight admission retry; existing receipts are untouched.
+	st.Gateway.Removals++
 	known := false
 	for id, r := range st.Receipts {
 		if r.Receipt.Identity.InstallationID != e.Installation.ID {
