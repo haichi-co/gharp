@@ -79,7 +79,7 @@ const (
 
 	// Formats shared with the fake daemon in tests; real Docker is host-only.
 	infoFormat      = `{{.ID}}|{{.DockerRootDir}}|{{json .SecurityOptions}}`
-	networkFormat   = `{{.Driver}}`
+	networkFormat   = `{{.ID}}|{{.Driver}}`
 	containerFormat = `{{.Id}}|{{.Name}}|{{index .Config.Labels "gharp.owner"}}|{{index .Config.Labels "gharp.lease"}}`
 	volumeFormat    = `{{.Name}}|{{.Driver}}|{{json .Options}}|{{index .Labels "gharp.owner"}}|{{index .Labels "gharp.lease"}}`
 	stateFormat     = `{{json .State}}`
@@ -187,17 +187,22 @@ func (b *Backend) verify(ctx context.Context) error {
 		return protocol.ErrQuarantined
 	}
 	out, err = b.docker.Run(ctx, nil, "network", "inspect", "--format", networkFormat, b.cfg.Docker.Network)
-	if err != nil || strings.TrimSpace(string(out)) != b.cfg.Docker.NetworkDriver {
+	n := strings.Split(strings.TrimSpace(string(out)), "|")
+	if err != nil || len(n) != 2 || !hexID.MatchString(n[0]) || n[1] != "bridge" {
 		return protocol.ErrQuarantined
 	}
-	return b.pin(f[0])
+	if err = b.pin(".daemon", f[0]); err != nil {
+		return err
+	}
+	return b.pin(".network", n[0])
 }
 
-// pin remembers the daemon identity beside the journal on first use and
-// compares against it afterwards, so cleanup cannot silently address another
-// daemon behind the same socket path.
-func (b *Backend) pin(id string) error {
-	path := b.cfg.Store.Path + ".daemon"
+// pin remembers an identity (the daemon's, the network's) beside the journal on
+// first use and compares against it afterwards, so cleanup cannot silently
+// address another daemon behind the same socket path, nor a network that was
+// deleted and recreated under the same name.
+func (b *Backend) pin(suffix, id string) error {
+	path := b.cfg.Store.Path + suffix
 	switch have, err := os.ReadFile(path); {
 	case err == nil:
 		if strings.TrimSpace(string(have)) != id {
@@ -236,8 +241,9 @@ func (v inventory) onlyOwnedBy(lease string) bool {
 	return !slices.ContainsFunc(v.all(), func(o object) bool { return !o.ownedBy(lease) })
 }
 
-// lines splits complete output; an empty output has no lines.
-func lines(out []byte) []string {
+// lines splits complete output; an empty output has no lines. A scanner
+// failure (a line over its limit) is an error, never a shorter listing.
+func lines(out []byte) ([]string, error) {
 	var l []string
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
@@ -245,7 +251,24 @@ func lines(out []byte) []string {
 			l = append(l, t)
 		}
 	}
-	return l
+	if sc.Err() != nil {
+		return nil, protocol.ErrQuarantined
+	}
+	return l, nil
+}
+
+// oneToOne reports whether the inspected keys are exactly the listed ones,
+// each once: a repeated row would hide a missing one behind a matching count.
+func oneToOne(listed, got []string) bool {
+	if len(listed) != len(got) {
+		return false
+	}
+	for i, k := range got {
+		if !slices.Contains(listed, k) || slices.Index(got, k) != i {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Backend) rows(ctx context.Context, want int, args ...string) ([][]string, error) {
@@ -253,8 +276,12 @@ func (b *Backend) rows(ctx context.Context, want int, args ...string) ([][]strin
 	if err != nil {
 		return nil, protocol.ErrQuarantined
 	}
+	ls, err := lines(out)
+	if err != nil {
+		return nil, err
+	}
 	var rows [][]string
-	for _, l := range lines(out) {
+	for _, l := range ls {
 		f := strings.Split(l, "|")
 		if len(f) != want {
 			return nil, protocol.ErrQuarantined
@@ -262,6 +289,14 @@ func (b *Backend) rows(ctx context.Context, want int, args ...string) ([][]strin
 		rows = append(rows, f)
 	}
 	return rows, nil
+}
+
+func column(rows [][]string) []string {
+	k := make([]string, len(rows))
+	for i, r := range rows {
+		k[i] = r[0]
+	}
+	return k
 }
 
 // inventory lists everything on the daemon, by ID, with its labels. Output
@@ -272,7 +307,10 @@ func (b *Backend) inventory(ctx context.Context) (inventory, error) {
 	if err != nil {
 		return v, protocol.ErrQuarantined
 	}
-	ids := lines(out)
+	ids, err := lines(out)
+	if err != nil {
+		return v, err
+	}
 	for i, id := range ids {
 		if !hexID.MatchString(id) || slices.Index(ids, id) != i {
 			return v, protocol.ErrQuarantined
@@ -280,13 +318,10 @@ func (b *Backend) inventory(ctx context.Context) (inventory, error) {
 	}
 	if len(ids) > 0 {
 		rows, err := b.rows(ctx, 4, append([]string{"container", "inspect", "--format", containerFormat}, ids...)...)
-		if err != nil || len(rows) != len(ids) {
+		if err != nil || !oneToOne(ids, column(rows)) {
 			return v, protocol.ErrQuarantined
 		}
 		for _, r := range rows {
-			if !slices.Contains(ids, r[0]) {
-				return v, protocol.ErrQuarantined
-			}
 			v.containers = append(v.containers, object{r[0], strings.TrimPrefix(r[1], "/"), r[2], r[3]})
 		}
 	}
@@ -294,7 +329,10 @@ func (b *Backend) inventory(ctx context.Context) (inventory, error) {
 	if err != nil {
 		return v, protocol.ErrQuarantined
 	}
-	names := lines(out)
+	names, err := lines(out)
+	if err != nil {
+		return v, err
+	}
 	for i, n := range names {
 		if !volName.MatchString(n) || slices.Index(names, n) != i {
 			return v, protocol.ErrQuarantined
@@ -302,13 +340,10 @@ func (b *Backend) inventory(ctx context.Context) (inventory, error) {
 	}
 	if len(names) > 0 {
 		rows, err := b.rows(ctx, 5, append([]string{"volume", "inspect", "--format", volumeFormat}, names...)...)
-		if err != nil || len(rows) != len(names) {
+		if err != nil || !oneToOne(names, column(rows)) {
 			return v, protocol.ErrQuarantined
 		}
 		for _, r := range rows {
-			if !slices.Contains(names, r[0]) {
-				return v, protocol.ErrQuarantined
-			}
 			o := object{id: r[0], name: r[0], owner: r[3], lease: r[4]}
 			if r[1] != "local" || (r[2] != "null" && r[2] != "{}") {
 				o.owner = "" // a host-backed or plugin volume is never ours
@@ -457,7 +492,11 @@ func (b *Backend) inspect(ctx context.Context, id string) (state, error) {
 func runnerID(out []byte) (int64, bool) {
 	var id int64
 	n := 0
-	for _, l := range lines(out) {
+	ls, err := lines(out)
+	if err != nil {
+		return 0, false
+	}
+	for _, l := range ls {
 		if m := idLine.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
 			id, _ = strconv.ParseInt(m[1], 10, 64)
 			n++
@@ -483,7 +522,8 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 		return err
 	}
 	inv, err := b.inventory(ctx)
-	if err != nil || len(inv.containers) != 0 || !inv.onlyOwnedBy(k.LeaseID) {
+	// Docker would silently recreate a missing volume as an empty one.
+	if err != nil || len(inv.containers) != 0 || len(inv.volumes) != 1 || !inv.volumes[0].ownedBy(k.LeaseID) || inv.volumes[0].name != r.plan.name {
 		return protocol.ErrQuarantined
 	}
 	r.begun = true
