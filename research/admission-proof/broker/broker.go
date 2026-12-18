@@ -47,6 +47,8 @@ type Options struct {
 	Log io.Writer
 	// SettleGrace replaces the two-minute grace in tests. Zero keeps it.
 	SettleGrace time.Duration
+	// PollInterval replaces the 10-second poll in tests. Zero keeps it.
+	PollInterval time.Duration
 }
 
 // Provision creates the store named by the configuration. It refuses any
@@ -168,6 +170,10 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	grace := o.SettleGrace
 	if grace <= 0 {
 		grace = settleGrace
+	}
+	timing := timing // The copy, so tests cannot change the package's.
+	if o.PollInterval > 0 {
+		timing.PollInterval = o.PollInterval
 	}
 	gate, supervisor, owner, err := protocol.RecoverGatewayWith(ctx, b.store, config, adapter, timing, adapter, b.agent, time.Now, effectTimeout,
 		protocol.Settlement{Settler: adapter, Grace: grace})

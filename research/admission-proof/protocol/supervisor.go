@@ -69,28 +69,36 @@ func NewSupervisor(store *Store, authority Authority, issuer Issuer, agent Agent
 }
 
 // settled completes an exit proof whose only missing facts are the two
-// registration ones. Any other missing fact, any GitHub error and any runner
-// that was listed again (it is deleted and the grace starts over) leave the
-// proof as it is, so the lease stays quarantined.
-func (s *Supervisor) settled(ctx context.Context, l Lease, p ExitProof) ExitProof {
-	if s.settle.Settler == nil || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || p.RegistrationAbsent && p.NoFutureRegistration {
-		return p
+// registration ones. The proof must name this owner and lease and assert the
+// three local facts; otherwise the settler is not asked and the grace is
+// forgotten. A GitHub error and a runner that was listed again (it is deleted
+// and the grace starts over) leave the proof as it is. pending reports that
+// GitHub may yet confirm the facts, so the lease is only waiting, not broken.
+func (s *Supervisor) settled(ctx context.Context, owner Owner, l Lease, p ExitProof) (out ExitProof, pending bool) {
+	local := p.Owner == owner && p.LeaseID == l.Key.LeaseID && p.RequestID == l.Key.RequestID && p.StartsSettled && p.RuntimeExited && p.BootstrapExited
+	if !local {
+		delete(s.absent, l.Key)
+		return p, false
+	}
+	if s.settle.Settler == nil || p.RegistrationAbsent && p.NoFutureRegistration {
+		return p, false
 	}
 	listed, err := s.settle.Settler.Remove(ctx, l)
 	if err != nil {
 		delete(s.absent, l.Key)
-		return p
+		return p, true
 	}
 	now := s.Now()
 	first, seen := s.absent[l.Key]
 	if listed || !seen || now.Before(first) {
 		s.absent[l.Key] = now
-		return p
+		return p, true
 	}
 	if now.Sub(first) >= s.settle.Grace {
 		p.RegistrationAbsent, p.NoFutureRegistration = true, true
+		return p, false
 	}
-	return p
+	return p, true
 }
 
 // redrain keeps draining a lease left quarantined by an earlier process, which
@@ -129,9 +137,11 @@ func (s *Supervisor) Recover(ctx context.Context) (Owner, error) {
 		return owner, err
 	}
 	if l != nil {
-		// With a settler the lease may need several attempts across the grace;
-		// the caller starts them (see RecoverGatewayWith).
-		if err = s.Drain(ctx, owner); err != nil && (s.settle.Settler == nil || err != ErrQuarantined) {
+		// A lease only waiting for GitHub to confirm the registration facts may
+		// need several attempts across the grace; the caller starts them (see
+		// RecoverGatewayWith). Any other failure, such as a cleanup error or an
+		// incomplete local proof, fails startup.
+		if pending, err := s.attempt(ctx, owner, nil, false); err != nil && !(pending && err == ErrQuarantined) {
 			return owner, err
 		}
 	}
@@ -390,15 +400,23 @@ func (s *Supervisor) DrainKey(ctx context.Context, owner Owner, key Key) error {
 	return s.drain(ctx, owner, &key, false)
 }
 func (s *Supervisor) drain(ctx context.Context, owner Owner, expected *Key, requireIntent bool) error {
-	// Do not queue another physical attempt behind an unresolved cleanup.
+	_, err := s.attempt(ctx, owner, expected, requireIntent)
+	return err
+}
+
+// attempt is one drain. pending is true when the only thing missing is GitHub's
+// confirmation (see settled).
+func (s *Supervisor) attempt(ctx context.Context, owner Owner, expected *Key, requireIntent bool) (pending bool, err error) {
+	// Do not queue another physical attempt behind an unresolved cleanup. A busy
+	// lock is not an observation, so the grace is left alone.
 	if !s.cleanup.TryLock() {
-		return ErrQuarantined
+		return false, ErrQuarantined
 	}
 	defer s.cleanup.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	var l *Lease
-	err := s.Store.change(ctx, &owner, func(st *state) error {
+	err = s.Store.change(ctx, &owner, func(st *state) error {
 		l = st.Held
 		if l == nil || expected != nil && l.Key != *expected {
 			if expected != nil {
@@ -413,15 +431,18 @@ func (s *Supervisor) drain(ctx context.Context, owner Owner, expected *Key, requ
 		return nil
 	})
 	if err != nil || l == nil {
-		return err
+		return false, err
 	}
 	p, err := s.Agent.Cleanup(ctx, owner, *l)
 	if err != nil {
-		return ErrQuarantined
+		// A failed cleanup breaks the continuous absence the grace needs.
+		delete(s.absent, l.Key)
+		return false, ErrQuarantined
 	}
-	err = s.Store.Retire(ctx, owner, s.settled(ctx, *l, p))
+	p, pending = s.settled(ctx, owner, *l, p)
+	err = s.Store.Retire(ctx, owner, p)
 	if err == nil {
 		delete(s.absent, l.Key)
 	}
-	return err
+	return pending, err
 }
