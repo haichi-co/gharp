@@ -5,8 +5,16 @@
 Description=gharp admission broker
 Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
 # Recovery at start needs the agent reachable, so order after it.
+# BindsTo= also couples the lifetimes (#67): the broker keeps using the session
+# it opened with one agent process, and a restarted agent refuses that session,
+# so a lease would stay stuck until the broker restarted. With BindsTo= systemd
+# stops the broker whenever the agent stops and restarts it with the agent, also
+# when systemd restarts the agent after a crash (Restart=on-failure). The cost:
+# stopping the agent stops the broker and restarting it restarts both. Not yet
+# verified on the host; see docs/runbook.md.
 After=network-online.target gharp-agent.service
-Wants=network-online.target gharp-agent.service
+Wants=network-online.target
+BindsTo=gharp-agent.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

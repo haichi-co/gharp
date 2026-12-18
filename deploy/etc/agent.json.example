@@ -4,6 +4,7 @@
   "namespace": "gharp-pilot-",
   "image": "<RUNNER_IMAGE_REF>@sha256:<64_HEX>",
   "labels": ["self-hosted", "linux", "gharp-pilot-test"],
+  "dataRoot": "<PILOT_DOCKER_DATA_ROOT>",
   "listen": "127.0.0.1:8445",
   "tls": {
     "cert": "/etc/gharp/tls/agent-server.crt",
@@ -13,6 +14,7 @@
   },
   "docker": {
     "path": "<DOCKER_CLI_ABSOLUTE_PATH>",
+    "uid": 995,
     "host": "unix:///run/user/995/docker.sock",
     "network": "gharp-jobs",
     "configDir": "/var/lib/gharp-agent/docker-config"

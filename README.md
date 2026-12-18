@@ -27,3 +27,5 @@ Production deployment and runner migration remain gated on admission/dispatch en
 The [admission and dispatch research model](research/admission-proof/README.md) provides reproducible policy, replay, lease and pinned-upstream interface tests. Its journal and runtime are simulated; production crash safety, token handoff and revocation bounds remain unproven.
 
 The [supervisor and registration protocol reference](research/admission-proof/protocol/PROTOCOL.md) adds SQLite transaction/process-crash and private-token-pipe tests. Authenticated integration with the gateway, runtime and real runner registration remains a deployment prerequisite.
+
+The stack is deployable from files: [`deploy/`](deploy/) holds the systemd units, users, directories and configuration templates, and the [deployment runbook](docs/runbook.md) covers installation, adding or removing an organization or repository (one allowlist edit and a restart of the broker and the mediator), recovery of a stuck lease and rollback. It was checked offline only; no host, GitHub App or secret was touched, and the runner image and pilot runtime details remain open questions there.
