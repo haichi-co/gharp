@@ -89,19 +89,19 @@ Each operation mints a fresh token for one repository and nothing else. The adap
 | `FindAssignments` | lists queued, in-progress, waiting and pending runs, then their jobs from all attempts | `actions: read` |
 | `Mint` | creates one registration token | `administration: write` |
 
-### Manual trust records
+### Allowlist
 
-Trust is an operator's recorded review, not an inspection. Repository fingerprinting is deferred.
+The allowlist is the only authority on what is served. Installing the public App on a repository or organization does nothing by itself; a repository is served only when its organization or its full name is listed. It is non-secret strict JSON, so a secret manager such as Doppler can supply it.
 
 ```json
-{"version": 1, "appId": 1, "repositories": [{"installationId": 2, "ownerId": 3, "repositoryId": 4,
-  "fullName": "example-org/example-repo", "reviewedBy": "operator",
-  "reviewedAt": "2026-01-01T00:00:00Z", "expiresAt": "2026-02-01T00:00:00Z"}]}
+{"appId": 1, "orgs": [{"name": "example-org", "id": 123}], "repos": [{"fullName": "other-org/example-repo", "id": 456}]}
 ```
 
-`version` is a positive number that orders policy installs; see the [broker service](#broker-service-48). `Records.Policy` derives the gateway policy from this file, and the adapter reports the digest of the matching record. An identity without an exact record that is between `reviewedAt` and `expiresAt` makes no GitHub call. **A workflow, branch protection or settings change after the review is not detected.** Only expiry forces another look, so keep it short, and remove the record to revoke. Load the adapter and the policy from the same file; a record changed on one side only is denied.
+An organization entry admits every private repository that organization owns; a repository entry admits that one. Both can be mixed. `id` is optional; when present, GitHub's numeric ID must equal it, which survives a rename that a name does not. Names match without regard to case. There is no reviewer, review date, expiry, version or digest. `Allowlist.Policy` derives the gateway policy, and the adapter and the gateway use the same value, so an identity that is not listed makes no GitHub call.
 
-Installing the App on a repository is what enrolls it. The adapter therefore reports a repository runner as allowed for a repository selected in an active installation, and reads no runner policy setting. Repositories without the App keep using whatever runners they have. An optional fallback to those runners after a timeout is not part of this adapter.
+**How to add an organization or repository:** append one entry to `orgs` or `repos` in the file (or in the environment value), then restart the broker. Remove the entry to stop serving it; a restart revokes the receipts the policy no longer allows. Nothing else changes.
+
+The allowlist does not replace the live checks, which run at every admission: the signed webhook, a private repository, an installation that is not suspended, a repository the installation token still reaches under its listed name, and a queued job carrying the pilot label. The installation's `selected` or `all` repositories mode no longer matters. **A workflow, branch protection or settings change inside a listed repository is not detected.**
 
 ### Assignment scan limits
 
@@ -129,7 +129,7 @@ The configuration is strict JSON: unknown keys and duplicate keys, including one
 
 ```json
 {"store": {"path": "/var/lib/gharp/broker.db", "id": "broker-1"},
- "records": "/etc/gharp/records.json",
+ "allowlist": "/etc/gharp/allowlist.json",
  "appKeyFile": "/run/credentials/app.pem",
  "webhookSecretFile": "/run/credentials/webhook",
  "namespace": "example-pool-",
@@ -147,19 +147,19 @@ The configuration is strict JSON: unknown keys and duplicate keys, including one
 | App private key | `appKeyFile`, or `GHARP_APP_PRIVATE_KEY` when empty | Write authority; see the adapter above |
 | Webhook secret | `webhookSecretFile`, or `GHARP_WEBHOOK_SECRET` when empty | Trailing newlines are ignored |
 | TLS keys | `tls.key` files | `command` and `reconciler` are the broker's server certificates; `agent` is its client (supervisor) certificate, which must not be valid for a manager name |
-| Trust records | `records` | Read once at start |
+| Allowlist | `allowlist` file, or `GHARP_ALLOWLIST` when empty | Non-secret; read once at start |
 
 Secret files must grant nothing to group or others on Unix. Environment secrets are unset after reading. Listeners must be loopback TCP or a Unix socket; unspecified and other addresses are refused. The manager URL must be plain HTTP on a loopback IP address. The webhook listener is plain HTTP, so TLS termination and GitHub reachability belong to a separate ingress. Timings are fixed: 5s per observation, 10s poll, 30s freshness, 1m assignment wait, 1h runtime.
 
 Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot settle keeps the whole service down, lifecycle webhooks included. Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
 
-**Changed records need a higher `version`.** An unchanged restart keeps the stored policy, which `DurableGateway.Installed` reads without altering it. Any difference at the same or a lower version is treated as poison by `ReplacePolicy`: the start fails, the stored policy is cleared and known receipts are revoked. An empty record list is valid and admits nothing; raise `version` when removing records.
+**A changed allowlist takes effect at the next start; there is no hot reload.** Installing the same policy again changes nothing. Any difference takes a new policy revision and revokes every receipt the new policy no longer allows. An empty allowlist is valid and admits nothing; an invalid one (a duplicate or malformed entry) fails the start.
 
-**A revocation from a removal or suspension webhook does not lapse with a newer version.** A repository is admitted again only when its record's `reviewedAt` is later than the revocation, and later than every review of it installed when the revocation arrived, checked at every admission. A review installed earlier, then dropped by a poisoned policy before the revocation, is not remembered. Omitting, restoring or renaming a record changes nothing. After an installation-wide revocation each repository needs its own new review. Both times come from different clocks, the operator's and the broker's.
+**A removal or suspension webhook revokes the receipts it names and stops that job, but does not block the repository.** Every admission asks GitHub again, so a repository that is still reachable and listed is admitted for a new job.
 
 A lifetime lock beside the store path admits one instance for that path; a hard link or copy of the database is a different path and is not covered, as with the agent journal. Manager-facing certificates must permit server authentication and the agent certificate client authentication. Role separation still depends on issuing distinct identities.
 
-A record that is not yet reviewed is part of the derived policy, but the adapter refuses it without calling GitHub, and the delivery is answered 503. A newly installed App or newly added repository has no record and is denied without a GitHub call.
+A newly installed App or newly added repository that is not listed is denied without a GitHub call.
 
 Live-only and unverified: GitHub's actual webhook payloads, permissions and token limits; delivery through a real ingress; the pinned upstream manager calling the command and reconciler clients against this process; a real runtime and bootstrap agent; registration settlement; service installation, file ACLs and host egress rules.
 
