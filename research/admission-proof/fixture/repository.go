@@ -2,7 +2,6 @@ package fixture
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -28,9 +27,9 @@ func NewRepository(t testing.TB) *Harness {
 }
 
 func RepositoryPolicy(p proof.Policy) protocol.RepoPolicy {
-	out := protocol.RepoPolicy{Version: p.Version, ExpiresAt: p.ExpiresAt}
+	var out protocol.RepoPolicy
 	for _, id := range p.Entries {
-		out.Entries = append(out.Entries, protocol.RepoTrust{Identity: id, Digest: strings.Repeat("b", 64), ExpiresAt: p.ExpiresAt})
+		out.Repos = append(out.Repos, protocol.Allowed{Name: id.FullName, ID: id.RepoID})
 	}
 	return out
 }
@@ -38,8 +37,8 @@ func RepositoryPolicy(p proof.Policy) protocol.RepoPolicy {
 func (a RepositoryAuthority) ObserveScope(ctx context.Context, id proof.Identity) (protocol.ScopeSnapshot, error) {
 	v, err := a.Fixture.Observe(ctx, id.FullName, 0)
 	return protocol.ScopeSnapshot{Identity: v.Identity, AppID: v.AppID, AccountID: v.AccountID,
-		OwnerType: v.OwnerType, Visibility: v.Visibility, Selection: v.Selection, Selected: v.Selected,
-		Suspended: v.Suspended, RepoRunnerAllowed: v.Private, TrustDigest: strings.Repeat("b", 64), ObservedAt: v.ObservedAt}, err
+		OwnerType: v.OwnerType, Visibility: v.Visibility, Selected: v.Selected,
+		Suspended: v.Suspended, ObservedAt: v.ObservedAt}, err
 }
 
 func (a RepositoryAuthority) ObserveJob(ctx context.Context, id proof.Identity, jobID int64) (protocol.JobObservation, error) {

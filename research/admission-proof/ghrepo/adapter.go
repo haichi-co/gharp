@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +24,7 @@ const (
 
 var (
 	errUnavailable = errors.New("GitHub observation unavailable")
-	errUntrusted   = errors.New("repository has no current trust record")
+	errUntrusted   = errors.New("repository is not on the allowlist")
 
 	// Run states that can hold a job already bound to a runner.
 	activeRuns = []string{"queued", "in_progress", "waiting", "pending"}
@@ -37,7 +36,7 @@ var (
 
 // Config assembles an Adapter. Transport and Now are optional.
 type Config struct {
-	Records   Records
+	Allowlist Allowlist
 	Key       *rsa.PrivateKey
 	Transport http.RoundTripper
 	Now       func() time.Time
@@ -47,10 +46,10 @@ type Config struct {
 // from the upstream manager and from the read-only mediator. Every call mints a
 // fresh single-repository token; nothing is cached or retried.
 type Adapter struct {
-	appID   int64
-	app     *ghapi.App
-	now     func() time.Time
-	records map[int64]Record
+	appID  int64
+	app    *ghapi.App
+	now    func() time.Time
+	policy protocol.RepoPolicy
 }
 
 var (
@@ -58,48 +57,40 @@ var (
 	_ protocol.Issuer        = (*Adapter)(nil)
 )
 
-// New validates the records and key.
+// New validates the allowlist and key.
 func New(c Config) (*Adapter, error) {
-	r := c.Records
-	r.Repositories = slices.Clone(r.Repositories)
-	if err := r.validate(); err != nil {
+	if err := c.Allowlist.validate(); err != nil {
 		return nil, err
 	}
 	if c.Now == nil {
 		c.Now = time.Now
 	}
-	app, err := ghapi.NewApp(r.AppID, c.Key, c.Transport, c.Now)
+	app, err := ghapi.NewApp(c.Allowlist.AppID, c.Key, c.Transport, c.Now)
 	if err != nil {
 		return nil, err
 	}
-	a := &Adapter{appID: r.AppID, app: app, now: c.Now, records: map[int64]Record{}}
-	for _, v := range r.Repositories {
-		a.records[v.RepositoryID] = v
-	}
-	return a, nil
+	return &Adapter{appID: c.Allowlist.AppID, app: app, now: c.Now, policy: c.Allowlist.Policy()}, nil
 }
 
-// trusted returns the current record that names exactly this identity.
-func (a *Adapter) trusted(id proof.Identity) (Record, error) {
-	r, ok := a.records[id.RepoID]
-	now := a.now()
-	if !ok || r.identity() != id || now.Before(r.ReviewedAt) || !now.Before(r.ExpiresAt) {
-		return Record{}, errUntrusted
+// trusted refuses, without calling GitHub, an identity the allowlist omits.
+func (a *Adapter) trusted(id proof.Identity) error {
+	if !a.policy.Allows(id) {
+		return errUntrusted
 	}
-	return r, nil
+	return nil
 }
 
-// token asks GitHub for one recorded repository. Success shows that the
-// repository is selected in that installation and still has the recorded name.
+// token asks GitHub for one listed repository. Success shows that the
+// installation reaches it and that it still has the name the webhook gave.
 func (a *Adapter) token(ctx context.Context, id proof.Identity, permissions map[string]string) (string, error) {
-	if _, err := a.trusted(id); err != nil {
+	if err := a.trusted(id); err != nil {
 		return "", err
 	}
 	token, err := a.app.InstallationToken(ctx, ghapi.Installation{
 		InstallationID: id.InstallationID, OwnerID: id.OrgID,
 		Repositories: []ghapi.Repository{{ID: id.RepoID, FullName: id.FullName}},
 	}, permissions)
-	// GitHub's spelling must equal the recorded identity exactly.
+	// GitHub's spelling must equal the identity exactly.
 	if err != nil || len(token.Repositories) != 1 || token.Repositories[0].FullName != id.FullName {
 		return "", errUnavailable
 	}
@@ -117,13 +108,11 @@ func (a *Adapter) get(ctx context.Context, path, bearer string, dst any, require
 // ObserveScope reads the installation and repository from GitHub. Every
 // reported fact comes from those responses, never from the request.
 //
-// Installing the App is what enrolls a repository, so a repository selected in
-// an active installation may use a repository runner.
+// The allowlist alone enrolls a repository; the installation mode is ignored.
 func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol.ScopeSnapshot, error) {
 	var none protocol.ScopeSnapshot
 	at := a.now().UTC()
-	record, err := a.trusted(id)
-	if err != nil {
+	if err := a.trusted(id); err != nil {
 		return none, err
 	}
 	jwt, err := a.app.JWT()
@@ -137,7 +126,6 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 			ID   int64  `json:"id"`
 			Type string `json:"type"`
 		} `json:"account"`
-		Selection   string     `json:"repository_selection"`
 		SuspendedAt *time.Time `json:"suspended_at"`
 	}
 	if err = a.get(ctx, "/app/installations/"+strconv.FormatInt(id.InstallationID, 10), jwt, &install, "suspended_at"); err != nil {
@@ -170,9 +158,7 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 	return protocol.ScopeSnapshot{
 		Identity: proof.Identity{OrgID: repo.Owner.ID, RepoID: repo.ID, InstallationID: install.ID, FullName: repo.FullName},
 		AppID:    install.AppID, AccountID: install.Account.ID, OwnerType: install.Account.Type,
-		Visibility: visibility, Selection: install.Selection, Selected: true,
-		Suspended: install.SuspendedAt != nil, RepoRunnerAllowed: true,
-		TrustDigest: record.Digest(), ObservedAt: at,
+		Visibility: visibility, Selected: true, Suspended: install.SuspendedAt != nil, ObservedAt: at,
 	}, nil
 }
 
@@ -360,4 +346,111 @@ func (a *Adapter) Mint(ctx context.Context, r protocol.Receipt) (protocol.Secret
 		return none, errUnavailable
 	}
 	return protocol.Secret{Value: []byte(out.Token), ExpiresAt: out.ExpiresAt}, nil
+}
+
+var _ protocol.Settler = (*Adapter)(nil)
+
+type runner struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// runners lists the repository's runners. A listing that was cut short, moved
+// under the scan or exceeds the budget is an error, never an empty answer.
+func (a *Adapter) runners(ctx context.Context, repo, token string) ([]runner, error) {
+	var all []runner
+	seen := map[int64]bool{}
+	total := -1
+	for page := 1; page <= scanPages; page++ {
+		var out struct {
+			Total   *int     `json:"total_count"`
+			Runners []runner `json:"runners"`
+		}
+		query := "?per_page=" + strconv.Itoa(pageSize) + "&page=" + strconv.Itoa(page)
+		if a.get(ctx, "/repos/"+repo+"/actions/runners"+query, token, &out, "total_count") != nil || out.Runners == nil || out.Total == nil {
+			return nil, errUnavailable
+		}
+		if total >= 0 && *out.Total != total || len(out.Runners) > pageSize {
+			return nil, errUnavailable
+		}
+		total = *out.Total
+		for _, r := range out.Runners {
+			if r.ID <= 0 || r.Name == "" || seen[r.ID] {
+				return nil, errUnavailable
+			}
+			seen[r.ID] = true
+		}
+		all = append(all, out.Runners...)
+		if len(all) == total {
+			return all, nil
+		}
+		if len(out.Runners) < pageSize || len(all) > total {
+			return nil, errUnavailable
+		}
+	}
+	return nil, errUnavailable
+}
+
+// Remove deletes only the runner whose ID the lease holds. A lease without a
+// runner ID never deletes: a matching name alone does not prove ownership.
+// Absence is confirmed by a 404 for the ID and by two complete runner lists
+// with no match. listed reports whether a DELETE was needed. Any error,
+// ambiguity or incomplete answer is an error, never absence.
+func (a *Adapter) Remove(ctx context.Context, l protocol.Lease) (listed bool, err error) {
+	if l.Manifest == nil || l.Manifest.Request.RunnerName == "" {
+		return false, errUnavailable
+	}
+	id, name, repo := l.Receipt.Identity, l.Manifest.Request.RunnerName, l.Receipt.Identity.FullName
+	token, err := a.token(ctx, id, writeAdmin)
+	if err != nil {
+		return false, err
+	}
+	// find returns the lease's runner ID, 0 if it is not listed.
+	find := func() (int64, error) {
+		list, err := a.runners(ctx, repo, token)
+		if err != nil {
+			return 0, err
+		}
+		var found int64
+		for _, r := range list {
+			if r.ID <= 0 {
+				return 0, errUnavailable
+			}
+			if r.ID == l.RunnerID && r.Name != name || r.Name == name && l.RunnerID > 0 && r.ID != l.RunnerID {
+				return 0, errUnavailable // The ID and name disagree.
+			}
+			if r.ID == l.RunnerID || r.Name == name {
+				if found != 0 {
+					return 0, errUnavailable
+				}
+				found = r.ID
+			}
+		}
+		return found, nil
+	}
+	found, err := find()
+	if err != nil {
+		return false, err
+	}
+	if found != 0 && l.RunnerID <= 0 {
+		return false, errUnavailable
+	}
+	if found != 0 {
+		if _, err = a.app.Call(ctx, http.MethodDelete, runnerPath(repo, found), token, nil, http.StatusNoContent); err != nil {
+			return true, errUnavailable
+		}
+	}
+	if l.RunnerID > 0 {
+		if _, err = a.app.Call(ctx, http.MethodGet, runnerPath(repo, l.RunnerID), token, nil, http.StatusNotFound); err != nil {
+			return found != 0, errUnavailable
+		}
+	}
+	if again, err := find(); err != nil || again != 0 {
+		return found != 0, errUnavailable
+	}
+	return found != 0, nil
+}
+
+func runnerPath(repo string, id int64) string {
+	return "/repos/" + repo + "/actions/runners/" + strconv.FormatInt(id, 10)
 }

@@ -3,18 +3,19 @@ package protocol
 import (
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	proof "gharp.local/admissionproof"
 )
 
 type ScopeSnapshot struct {
-	Identity                               proof.Identity
-	AppID, AccountID                       int64
-	OwnerType, Visibility, Selection       string
-	Selected, Suspended, RepoRunnerAllowed bool
-	TrustDigest                            string
-	ObservedAt                             time.Time
+	Identity              proof.Identity
+	AppID, AccountID      int64
+	OwnerType, Visibility string
+	// Selected: the installation token reaches this repository.
+	Selected, Suspended bool
+	ObservedAt          time.Time
 }
 
 type JobObservation struct {
@@ -37,18 +38,27 @@ type RepoAuthority interface {
 	FindAssignments(context.Context, proof.Identity, int64, time.Time) (AssignmentScan, error)
 }
 
-type RepoTrust struct {
-	Identity  proof.Identity
-	Digest    string
-	ExpiresAt time.Time
-	// ReviewedAt lets a later review lift a revocation; zero never does.
-	ReviewedAt time.Time `json:",omitzero"`
+// Allowed is one allowlist entry, an organization or a "owner/repo" name. A
+// nonzero ID must equal the numeric ID GitHub reports; names match without case.
+type Allowed struct {
+	Name string
+	ID   int64
 }
 
+// RepoPolicy is the allowlist, the only authority on what is served. An
+// organization entry admits every repository it owns.
 type RepoPolicy struct {
-	Version   uint64
-	ExpiresAt time.Time
-	Entries   []RepoTrust
+	Orgs, Repos []Allowed
+}
+
+// Allows reports whether the allowlist names the identity's organization or repository.
+func (p RepoPolicy) Allows(id proof.Identity) bool {
+	owner, _, _ := strings.Cut(id.FullName, "/")
+	match := func(e Allowed, name string, actual int64) bool {
+		return strings.EqualFold(e.Name, name) && (e.ID == 0 || e.ID == actual)
+	}
+	return slices.ContainsFunc(p.Orgs, func(e Allowed) bool { return match(e, owner, id.OrgID) }) ||
+		slices.ContainsFunc(p.Repos, func(e Allowed) bool { return match(e, id.FullName, id.RepoID) })
 }
 
 type Timing struct {
@@ -160,8 +170,7 @@ func (g *DurableGateway) scope(ctx context.Context, id proof.Identity) (ScopeSna
 		return v, ErrStore
 	}
 	if v.Identity != id || v.AppID != g.cfg.AppID || v.AccountID != id.OrgID ||
-		v.OwnerType != "Organization" || v.Visibility != "private" || v.Selection != "selected" ||
-		!v.Selected || v.Suspended || !v.RepoRunnerAllowed || !digest.MatchString(v.TrustDigest) {
+		v.OwnerType != "Organization" || v.Visibility != "private" || !v.Selected || v.Suspended {
 		return v, ErrQuarantined
 	}
 	return v, nil
@@ -187,10 +196,6 @@ func (g *DurableGateway) checkScope(st *state, r Receipt, scope ScopeSnapshot) e
 	}
 	if !g.policyAllows(st, r.Identity) || r.AppID != g.cfg.AppID ||
 		r.Image != g.cfg.Image || r.LabelsDigest != g.labels {
-		return ErrQuarantined
-	}
-	entry := slices.IndexFunc(st.Gateway.Policy.Entries, func(v RepoTrust) bool { return v.Identity == r.Identity })
-	if entry < 0 || st.Gateway.Policy.Entries[entry].Digest != scope.TrustDigest {
 		return ErrQuarantined
 	}
 	return nil

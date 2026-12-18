@@ -89,19 +89,19 @@ Each operation mints a fresh token for one repository and nothing else. The adap
 | `FindAssignments` | lists queued, in-progress, waiting and pending runs, then their jobs from all attempts | `actions: read` |
 | `Mint` | creates one registration token | `administration: write` |
 
-### Manual trust records
+### Allowlist
 
-Trust is an operator's recorded review, not an inspection. Repository fingerprinting is deferred.
+The allowlist is the only authority on what is served. Installing the public App on a repository or organization does nothing by itself; a repository is served only when its organization or its full name is listed. It is non-secret strict JSON, so a secret manager such as Doppler can supply it.
 
 ```json
-{"version": 1, "appId": 1, "repositories": [{"installationId": 2, "ownerId": 3, "repositoryId": 4,
-  "fullName": "example-org/example-repo", "reviewedBy": "operator",
-  "reviewedAt": "2026-01-01T00:00:00Z", "expiresAt": "2026-02-01T00:00:00Z"}]}
+{"appId": 1, "orgs": [{"name": "example-org", "id": 123}], "repos": [{"fullName": "other-org/example-repo", "id": 456}]}
 ```
 
-`version` is a positive number that orders policy installs; see the [broker service](#broker-service-48). `Records.Policy` derives the gateway policy from this file, and the adapter reports the digest of the matching record. An identity without an exact record that is between `reviewedAt` and `expiresAt` makes no GitHub call. **A workflow, branch protection or settings change after the review is not detected.** Only expiry forces another look, so keep it short, and remove the record to revoke. Load the adapter and the policy from the same file; a record changed on one side only is denied.
+An organization entry admits every private repository that organization owns; a repository entry admits that one. Both can be mixed. `id` is optional (omitted means name-only); when present it must be a positive integer, and `0`, `null` or a negative value is refused. GitHub's numeric ID must then equal it, which survives a rename that a name does not. Names match without regard to case. There is no reviewer, review date, expiry, version or digest. `Allowlist.Policy` derives the gateway policy, and the adapter and the gateway use the same value, so an identity that is not listed makes no GitHub call.
 
-Installing the App on a repository is what enrolls it. The adapter therefore reports a repository runner as allowed for a repository selected in an active installation, and reads no runner policy setting. Repositories without the App keep using whatever runners they have. An optional fallback to those runners after a timeout is not part of this adapter.
+**How to add an organization or repository:** append one entry to `orgs` or `repos` in the file (or in the environment value), then restart the broker. Remove the entry to stop serving it; a restart revokes the receipts the policy no longer allows. Nothing else changes.
+
+The allowlist does not replace the live checks, which run at every admission: the signed webhook, a private repository, an installation that is not suspended, a repository the installation token still reaches under its listed name, and a queued job carrying the pilot label. The installation's `selected` or `all` repositories mode no longer matters. **A workflow, branch protection or settings change inside a listed repository is not detected.**
 
 ### Assignment scan limits
 
@@ -129,7 +129,7 @@ The configuration is strict JSON: unknown keys and duplicate keys, including one
 
 ```json
 {"store": {"path": "/var/lib/gharp/broker.db", "id": "broker-1"},
- "records": "/etc/gharp/records.json",
+ "allowlist": "/etc/gharp/allowlist.json",
  "appKeyFile": "/run/credentials/app.pem",
  "webhookSecretFile": "/run/credentials/webhook",
  "namespace": "example-pool-",
@@ -147,21 +147,43 @@ The configuration is strict JSON: unknown keys and duplicate keys, including one
 | App private key | `appKeyFile`, or `GHARP_APP_PRIVATE_KEY` when empty | Write authority; see the adapter above |
 | Webhook secret | `webhookSecretFile`, or `GHARP_WEBHOOK_SECRET` when empty | Trailing newlines are ignored |
 | TLS keys | `tls.key` files | `command` and `reconciler` are the broker's server certificates; `agent` is its client (supervisor) certificate, which must not be valid for a manager name |
-| Trust records | `records` | Read once at start |
+| Allowlist | `allowlist` file, or `GHARP_ALLOWLIST` when empty | Non-secret; read once at start |
 
 Secret files must grant nothing to group or others on Unix. Environment secrets are unset after reading. Listeners must be loopback TCP or a Unix socket; unspecified and other addresses are refused. The manager URL must be plain HTTP on a loopback IP address. The webhook listener is plain HTTP, so TLS termination and GitHub reachability belong to a separate ingress. Timings are fixed: 5s per observation, 10s poll, 30s freshness, 1m assignment wait, 1h runtime.
 
-Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot settle keeps the whole service down, lifecycle webhooks included. Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
+Startup loads every input, opens the store, binds the listeners, recovers and installs the policy; any failure exits without accepting a request. Binding comes before recovery so that a second instance fails without fencing the first. Recovery needs the agent reachable, and a held lease it cannot clean up locally keeps the whole service down, lifecycle webhooks included; a lease that only awaits GitHub's confirmation of its registration, or its grace, does not (see Registration settlement). Shutdown stops ingress first, then the manager endpoints. It does not release a held lease; the next start drains it.
 
-**Changed records need a higher `version`.** An unchanged restart keeps the stored policy, which `DurableGateway.Installed` reads without altering it. Any difference at the same or a lower version is treated as poison by `ReplacePolicy`: the start fails, the stored policy is cleared and known receipts are revoked. An empty record list is valid and admits nothing; raise `version` when removing records.
+**A research store written before the allowlist change fails to open.** The strict reader rejects its old gateway fields, so it must be re-provisioned; installing an allowlist does not restore it, and its spent-job history is not carried over.
 
-**A revocation from a removal or suspension webhook does not lapse with a newer version.** A repository is admitted again only when its record's `reviewedAt` is later than the revocation, and later than every review of it installed when the revocation arrived, checked at every admission. A review installed earlier, then dropped by a poisoned policy before the revocation, is not remembered. Omitting, restoring or renaming a record changes nothing. After an installation-wide revocation each repository needs its own new review. Both times come from different clocks, the operator's and the broker's.
+**A changed allowlist takes effect at the next start; there is no hot reload.** Installing the same policy again changes nothing. Equivalent lists (reordered or re-cased) change nothing. Any other difference takes a new policy revision and revokes every receipt the new policy no longer allows. An empty allowlist is valid and admits nothing; an invalid one (a duplicate or malformed entry) fails the start.
+
+**A removal or suspension webhook revokes the receipts it names and stops that job, but does not block the repository.** Every admission asks GitHub again, so a repository that is still reachable and listed is admitted for a new job. Processing any signed removal event, even for an unlisted installation, also advances a separate removal counter that an admission captures when it starts observing; one that observed GitHub before such an event and commits after it is discarded, and the next delivery observes afresh. Existing receipts do not carry the counter and stay valid. An outsider's removal can therefore discard one in-flight admission, which costs availability only.
 
 A lifetime lock beside the store path admits one instance for that path; a hard link or copy of the database is a different path and is not covered, as with the agent journal. Manager-facing certificates must permit server authentication and the agent certificate client authentication. Role separation still depends on issuing distinct identities.
 
-A record that is not yet reviewed is part of the derived policy, but the adapter refuses it without calling GitHub, and the delivery is answered 503. A newly installed App or newly added repository has no record and is denied without a GitHub call.
+A newly installed App or newly added repository that is not listed is denied without a GitHub call.
 
-Live-only and unverified: GitHub's actual webhook payloads, permissions and token limits; delivery through a real ingress; the pinned upstream manager calling the command and reconciler clients against this process; a real runtime and bootstrap agent; registration settlement; service installation, file ACLs and host egress rules.
+Live-only and unverified: GitHub's actual webhook payloads, permissions and token limits; delivery through a real ingress; the pinned upstream manager calling the command and reconciler clients against this process; a real runtime and bootstrap agent; GitHub's actual runner listing, deletion and 404 answers; service installation, file ACLs and host egress rules.
+
+### Registration settlement (#59)
+
+A runtime agent holds no GitHub credential, so it reports local cleanup facts only and never claims `RegistrationAbsent` or `NoFutureRegistration`. The broker, which holds the credential, settles the lease itself so that a finished job frees the slot for the next one. The chain is tested end to end (`agentd/assembled_test.go`): broker service, mutual TLS, `DurableAgent` with the real `Backend`, a fake Docker and a fake GitHub. It covers two jobs in a row, a broker restart while settlement is pending and an agent restart after local cleanup; after each retirement the daemon holds no container and no volume of the finished job.
+
+**Agent states.** When the backend proves local cleanup only (`StartsSettled`, `RuntimeExited`, `BootstrapExited`, both registration facts false), `DurableAgent.Cleanup` records the lease as `cleaned`, not `retired`. A cleaned record stays the active lease and repeats the same stored proof for every later cleanup request, even after an agent restart; it never repeats a Docker effect. It becomes `released` (inactive history, its request ID stays refused for good) when the current fenced owner asks for a different lease or none, in Fence or Configure. The broker has one lease slot and cannot reserve another lease until the old one is retired in its own store, so a successor request proves that retirement. A failed or incomplete local cleanup is an error and leaves the record `unknown`, never `cleaned`. Old agent journals open unchanged. An older binary refuses a journal that holds `cleaned` or `released`, as it refuses any unknown state.
+
+**Never-configured leases (#71).** `Configure` journals `configuring` before any backend call, so a lease the agent holds no record of, or holds only as `unseen` (recorded by Fence), never caused an effect through this journal. `Cleanup` for such a lease (after the owner check and `releaseCleaned`, with no active record, no reused lease or job ID, `RunnerID == 0` and an epoch not above the owner's) inserts it as the active `unseen` record, still calls the backend to remove leftovers and verify an empty daemon, and on a proof with the right owner, lease and request stores `cleaned` with the three local facts true and both registration facts false. A backend error or timeout leaves it `unseen` (never `unknown`), and an agent restart keeps it `unseen`. A later `Configure` for a request that is `unseen`, `cleaned` or `released` is `ErrReplay`. A record that reached `configuring` never becomes `unseen`.
+
+**Broker.** When the agent's cleanup proof has the three local facts true and either registration fact missing, the supervisor asks a `Settler` (the GitHub adapter; none means the lease stays quarantined). If any other fact is false it does nothing. The adapter, for the lease's repository only:
+
+1. lists the repository's runners (complete pages, at most 1,000 runners; a truncated, shifted or failed listing is an error) and finds the lease's runner by the runner ID from its bootstrap proof. Only that ID establishes ownership. An ID listed under another name, a name listed under another ID, or two matches is ambiguous and is an error;
+2. deletes that runner if it is listed (`administration: write`, one repository ID, a fresh installation token per call). This is the only runner deletion in the system, it is the lease's own runner, and nothing else is deleted. A lease without a runner ID never deletes: a name match alone is never deleted and the lease stays quarantined. The manager's runner deletion stays refused by the mediator;
+3. confirms it is gone: the runner ID answers 404 and a second full listing has no runner with that ID or exact name.
+
+The supervisor asserts both facts only when the runner has been absent continuously for a grace period, **2 minutes**, a constant; only tests shorten it (`Options.SettleGrace`). The first confirmed-absent time is kept in memory per lease and counted across the supervisor's own drain attempts, which repeat on every poll while the lease is quarantined. A GitHub error, an ambiguous answer, or a runner found listed again (it is deleted again) keeps the lease quarantined and starts the grace over. So does a failed or incomplete local cleanup: the grace needs continuous absence with a container already gone. A restart also starts it over; a lease held across a restart keeps being drained in the new process. The completed proof then goes to `Store.Retire` like any other. A repository removed from the allowlist cannot be settled, because no token is minted for it, and its lease stays quarantined.
+
+Startup tolerates only a pending confirmation. If the agent is reachable and its local proof is complete, a lease that merely waits for GitHub (an error, or the grace) does not stop the broker; any other failure, such as a cleanup error or an incomplete local proof, fails the start.
+
+Residual risk, stated plainly. The registration token handed to the runner is not revoked early; GitHub keeps it valid for up to an hour and offers no revocation call. The grace does not prove that no registration can still complete. It bounds the one case the broker can reason about: a registration in flight when the container was killed, which would appear in the runner list shortly after. Absence for two minutes plus a dead container is an operational judgment, not a certificate. A runtime that survives the agent's cleanup, or a token leaked from the runner, could register after the grace within the token's hour. That gap is accepted for the pilot because the token is single-purpose, one repository, delivered over standard input only, and the container is destroyed before settlement. It is not eliminated.
 
 ## Authenticated reference transport (#17)
 
@@ -229,11 +251,11 @@ Every backend effect runs under the lifetime owner and an in-process serial gate
 
 Reopen disables readiness and marks unresolved records unknown before exposing the controller. It never resumes configure/start. A fresh fence certificate is still required; an omitted broker lease cannot hide an agent-held key. Old epochs, conflicting/reused keys/jobs, wrong runtime policy, expired token metadata and second active keys fail before backend effects. Fence/Close cannot overtake an in-process effect; Close retains the OS lock until calls join. Backend context cancellation remains cooperative. A local process/lock exit cannot certify that previously accepted Docker/GitHub requests have settled.
 
-Only a full matching backend certificate establishes settled starts, bootstrap/runtime exit, registration absence and no future registration. It atomically records retired history and clears the active key. Timeout, token expiry, an empty listing, crash or malformed proof never releases it. A known bootstrap runner ID survives broker acknowledgement loss and is supplied to cleanup; inconsistent supplied IDs are denied. A previously settled retired key can return its certificate for a successor epoch without repeating cleanup, while configure/start reuse remains denied. Unknown outcomes can remain quarantined indefinitely until actual external settlement is established.
+Only a full matching backend certificate establishes settled starts, bootstrap/runtime exit, registration absence and no future registration. It atomically records retired history and clears the active key. A proof with only the local facts is recorded as `cleaned` and keeps the key active (see Registration settlement). Timeout, token expiry, an empty listing, crash or malformed proof never releases it. A known bootstrap runner ID survives broker acknowledgement loss and is supplied to cleanup; inconsistent supplied IDs are denied. A previously settled retired key can return its certificate for a successor epoch without repeating cleanup, while configure/start reuse remains denied. Unknown outcomes can remain quarantined indefinitely until actual external settlement is established.
 
 Tests inspect intent through separate SQLite connections before each backend effect, enforce cross-process ownership, kill real processes during fence/configure/start/cleanup, reopen and verify no replay, reject every incomplete exit-proof component, preserve retired history, exercise blocked Close/Fence, and scan durable files for a synthetic token canary. Integration connects recovered gateway, durable command/supervisor, mutual TLS and this independent controller with a synthetic runtime backend. Process termination is not power-loss, valid-backup rollback, dishonest-storage or real external fencing evidence.
 
-This implements independent agent bookkeeping, not the Docker/GitHub/bootstrap backend or an installed service. Native runtime identity/resource checks, configure-only process/token removal, actual registration settlement, constrained upstream reconciler and live acceptance remain required. No OCI access, real credentials, registration, service installation or production change occurs in this increment.
+This implements independent agent bookkeeping, not the Docker/GitHub/bootstrap backend or an installed service. Live acceptance remains required; the Docker backend is described under Runtime agent (#55) and registration settlement under Registration settlement (#59). No OCI access, real credentials, registration, service installation or production change occurs in this increment.
 
 ## Constrained reconciler CLI (#29)
 
@@ -326,9 +348,9 @@ The real pipe test here runs synthetic helper binaries, not the selected runner 
 | Configure/start/cleanup timeout | Remain quarantined, with the prior intent if a quarantine write cannot commit | That closing a client connection cancelled the remote operation |
 | Complete matching settlement certificate | Atomically mark the receipt terminal and clear the held slot | That clearing a slot permits old-job replay or identifier reuse |
 
-A release certificate must match the **current owner epoch**, exact lease and request. It must certify settled/fenced start transactions, actual runtime exit, bootstrap exit, registration absence and no future registration from an old request. These are stronger properties than list/inspect results. The reference checks every field, but the certificate producer is a test agent; a real authenticated producer and its remote-settlement semantics remain unimplemented.
+A release certificate must match the **current owner epoch**, exact lease and request. It must certify settled/fenced start transactions, actual runtime exit, bootstrap exit, registration absence and no future registration from an old request. These are stronger properties than list/inspect results. The reference checks every field. In the assembled chain the agent certifies only the local facts, and the broker adds the two registration facts after its settlement (see Registration settlement); the grace is an operational judgment, not proof that no registration can complete, and only a live run can show GitHub's real behaviour.
 
-Unknown registration can remain quarantined indefinitely. GitHub can delete a known runner registration, but token expiry or absence in a current API list does not certify that a previously in-flight registration can never complete later. A production agent must establish that property or refuse automatic release. Do not invent a finite GitHub processing deadline.
+Unknown registration can remain quarantined indefinitely. GitHub can delete a known runner registration, but token expiry or absence in a current API list does not certify that a previously in-flight registration can never complete later. The agent must not claim it. The broker's settlement (above) does assert it after a fixed two-minute absence, by owner decision (#59); that is a heuristic with a documented residual risk, not a GitHub guarantee.
 
 Define revocation times separately:
 
@@ -367,3 +389,53 @@ The suite kills real separate processes before commit and after each committed e
 Process kills do not simulate kernel/power failure, dishonest storage flushes, corrupt sector writes, privileged rollback or agent/Docker/GitHub failure. Windows runs local reference tests; Windows ACL and power-loss durability are not established. Hosted Linux CI runs the same tests with the race detector. No OCI access or real credentials/registration occurs.
 
 The original admission controller remains a memory model with its deliberate lost-journal counterexample. The separate durable gateway, command path, agent ledger and constrained reconciler are reference implementations. A real fenced runtime/bootstrap agent and GitHub adapters remain to be integrated and verified. Existing #4/#5/#6, empty live admission and pilot/deployment/publication gates remain unchanged.
+
+## Runtime agent (#55)
+
+`agentd` and `cmd/gharp-agent` are the real `Agent` backend on the Docker CLI, wrapped by `DurableAgent` (journal, epoch ledger, lifetime lock, one active lease) and served by `NewAgentServer` over mutual TLS. Tests use a fake `docker` executable that logs argv, environment and stdin; no real Docker, host or GitHub is involved.
+
+```sh
+gharp-agent -config agent.json -provision   # once; creates the agent journal
+gharp-agent -config agent.json              # serves an existing journal only
+```
+
+The configuration is strict JSON (unknown and duplicate keys refused) and holds no secret and no token. TLS keys are files readable by their owner only.
+
+```json
+{"store": {"path": "/var/lib/gharp-agent/agent.db", "id": "agent-1"},
+ "brokerStoreId": "broker-1", "namespace": "example-pool-",
+ "image": "registry.example/runner@sha256:<64 hex>", "labels": ["self-hosted", "linux", "example-pilot"],
+ "dataRoot": "/srv/gharp-pilot/docker",
+ "listen": "127.0.0.1:8445",
+ "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "supervisor.internal"},
+ "docker": {"path": "/usr/bin/docker", "uid": 995, "host": "unix:///run/user/995/docker.sock", "network": "gharp-jobs", "networkDriver": "bridge"},
+ "runner": {"entrypoint": "/gharp/entrypoint", "stateDir": "/runner-state", "tmpfs": [{"path": "/tmp", "size": "256m", "exec": true}]}}
+```
+
+`brokerStoreId`, `namespace`, `image` and `labels` are the pinned runtime policy, identical to the broker's. `tls.peerName` is the DNS name the supervisor's client certificate must carry; the agent's own certificate must not carry it. The image must be a digest; a tag is refused, as are a non-loopback `listen` and the networks `host`, `bridge`, `none` and `container:*`. `docker.host` must be exactly `unix:///run/user/<uid>/docker.sock` for the configured `uid`: no dot segments, no other socket. `dataRoot` has no default and must be canonical. `networkDriver` defaults to `bridge` and accepts only `bridge`; the network itself is created beforehand. `runner` is optional: omitted `tmpfs` means the defaults (`_diag` 32m, `/tmp` 256m exec, `_work` 1g exec); an operator list is used as given plus the `_diag` mount, which cannot be dropped and, if listed, must be exactly `32m` and not `exec`. A tmpfs path that equals, contains or lies inside the state directory or another tmpfs path (whole path segments), or that equals or contains the entrypoint, is refused. Only `_diag` (32 MiB) is a measured #11 result; the other sizes are starting points. tmpfs counts against the 3 GiB container memory limit.
+
+### What the backend does
+
+The CLI is run from an absolute path with an argv slice, never a shell. Its environment is rebuilt from `DOCKER_HOST`, optional `DOCKER_CONFIG` and `PATH`-like locators; credentials and proxies from the agent's own environment never reach it. Command output is never logged or placed in an error, and output longer than 64 KiB is a failure, never a shorter listing. Every value that reaches argv (names, repository URL, labels, ids, image) is validated against the pinned policy first, and none can begin with `-`.
+
+- **Daemon check.** Before any effect, on every call and at service start, `docker info` must report a rootless daemon whose data root equals `dataRoot`, and the dedicated network must exist with the expected driver. The daemon's ID is stored beside the journal (`<store.path>.daemon`) on first use and compared afterwards; the network's ID (64 hex, driver `bridge`) is pinned the same way in `<store.path>.network`, so a recreated network refuses. A mismatch or an unreadable answer refuses.
+- **Ownership by label.** Every container and volume carries `gharp.lease=<leaseID>` and `gharp.owner=gharp-agent`. The agent acts on an object only after inspecting those labels (containers by ID). A volume counts only if it is a plain `local` volume with no options. A name match proves nothing.
+- **Inventory.** Fence, Configure, Start and Cleanup list every container and volume, then inspect all of them. Truncated, malformed, duplicate or inconsistent listings fail as a whole, including output that cannot be scanned and inspect rows that do not match the listed IDs one to one. Fence reports `NoUntrackedWork` only if every object is this lease's own. Configure requires an empty daemon before its first creation (so a same-named stranger is never reused; Docker returns an existing volume without error, so the volume is read back after creation). Start requires nothing but this lease's objects.
+- **Configure** creates the volume and a configure-only container `<name>-cfg`, then runs `docker start --attach --interactive` with the token on stdin only. The token is copied once into a private buffer, wiped on return, and accepted only as a single line of at most 4096 bytes. The container prints one `GHARP_RUNNER_ID=<n>` line and exits; the agent checks the exit code, removes it by ID, and returns the runner id. The registration lives only in the lease's volume.
+- **Start** requires exactly one volume, this lease's own, named `<name>` (Docker would silently recreate a missing one), then creates the listener container `<name>` from it and starts it.
+- **Cleanup** stops and removes only this lease's own containers (by ID) and volume, then requires a complete, empty inventory. A stranger, an anonymous volume left by an image, or another lease's object is never deleted and keeps the lease. It is idempotent.
+- One lease at a time: a second Configure while a lease is held returns busy before any Docker call. A cleaned request id is refused for good (the journal also keeps this across restarts).
+
+Container flags (both containers): `--pull never --restart no --user 1001:1001 --read-only --cap-drop ALL --security-opt no-new-privileges=true --cpus 1 --memory 3g --memory-swap 3g --pids-limit 512 --network <dedicated>`, the two ownership labels, the lease's named volume at `stateDir`, the bounded tmpfs mounts, and `--entrypoint` set explicitly. The volume is created with `--driver local` and no options. There is no socket mount, bind mount, host network, device, published port, capability, environment variable or privileged mode. The configure container has `--log-driver none`; the listener uses a 10 MiB `local` log.
+
+### Image contract
+
+The pinned image must provide `entrypoint` with two modes: `configure --state-dir D --url URL --name NAME --labels L` reads the token as one line from stdin, registers an ephemeral runner, keeps its state in `D`, prints `GHARP_RUNNER_ID=<n>`, exits 0 and does not start the listener; `listen --state-dir D` runs the listener from that state. `D` must be writable by uid 1001. The stock runner `config.sh` takes the token only as an argument, so a thin wrapper is needed in the image. The `ProcessExited`, `TokenRemoved` and `ListenerNotStarted` fields rely on this contract: the agent verifies the exit code and the single id line, not what happens inside.
+
+### Registration is never claimed by the agent
+
+The agent holds no GitHub credential, so it never sets `RegistrationAbsent` or `NoFutureRegistration`: Cleanup reports only local facts, so the durable agent records the lease as `cleaned`, never `retired`, and the broker's settlement retires it. Settling the registration belongs to the broker (#59). `StartsSettled`, `RuntimeExited` and `BootstrapExited` are true only when this process saw every effect of the lease succeed and the daemon is then empty; after a failed or cut-short Docker call (which the daemon may still complete) or after a restart they are false.
+
+### Verified only on the host
+
+Not established by the fake: the rootless daemon's actual behaviour for these flags and the effective limits; the exact `docker info`/`inspect` format output of the installed Docker; the image contract and the volume ownership; the exit code semantics of `docker start --attach` on a real daemon; tmpfs sizes under real jobs; whether a real configure fits in a call (the context is cancelled after 25 s and the Docker child may take up to 5 s more, against the broker client's 30 s; a late answer is treated as quarantine); egress restrictions on the job network. `agentd/smoke.sh` checks the hardening flags against the dedicated daemon. It prints its plan and does nothing without `--execute`, suffixes its object names and `gharp.smoke` label value per run, exits 130/143 on INT/TERM after one cleanup, requires the volume to read back as driver `local`, refuses while the agent holds `<--agent-store>.lock` (or without `flock`), requires the exact rootless socket for `--uid`, the `--data-root` and an empty daemon, never pulls an image, deletes only what it verifiably created, and never handles a token.

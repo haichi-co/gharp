@@ -17,12 +17,13 @@ import (
 	"gharp.local/admissionproof/protocol"
 )
 
-// ReconcileBackend has synthetic effects only. AllowCleanup controls whether
-// the fixture can supply the full settlement certificate, not a Docker action.
+// ReconcileBackend has synthetic effects only. Like the real agent it reports
+// local cleanup facts only; the registration facts need a Settler, unless
+// ClaimRegistration lets the fixture assert them as a harness without one.
 type ReconcileBackend struct {
-	AllowCleanup atomic.Bool
-	Cleanups     atomic.Int64
-	Configures   atomic.Int64
+	ClaimRegistration atomic.Bool
+	Cleanups          atomic.Int64
+	Configures        atomic.Int64
 }
 
 func (b *ReconcileBackend) Fence(_ context.Context, o protocol.Owner, _ *protocol.Lease) (protocol.FenceProof, error) {
@@ -36,7 +37,8 @@ func (b *ReconcileBackend) Configure(_ context.Context, l protocol.Lease, r io.R
 func (b *ReconcileBackend) Start(context.Context, protocol.Key) error { return nil }
 func (b *ReconcileBackend) Cleanup(_ context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
 	b.Cleanups.Add(1)
-	return protocol.ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true, RegistrationAbsent: true, NoFutureRegistration: b.AllowCleanup.Load()}, nil
+	claim := b.ClaimRegistration.Load()
+	return protocol.ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true, RegistrationAbsent: claim, NoFutureRegistration: claim}, nil
 }
 
 type ReconcilerHarness struct {
@@ -59,7 +61,7 @@ func NewReconciler(t testing.TB) *ReconcilerHarness {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	backend := &ReconcileBackend{}
-	backend.AllowCleanup.Store(true)
+	backend.ClaimRegistration.Store(true)
 	issuer := reconcileIssuer{now: h.Now}
 	gate, sup, owner, err := protocol.RecoverGateway(ctx, store, h.Config, RepositoryAuthority{Fixture: h.Authority}, RepositoryTiming, issuer, backend, func() time.Time { return h.Now }, 5*time.Second)
 	if err != nil {

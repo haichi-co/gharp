@@ -17,6 +17,9 @@ import (
 	"gharp.local/admissionproof/protocol"
 )
 
+// AllowlistEnv is read when the configuration names no allowlist file.
+const AllowlistEnv = "GHARP_ALLOWLIST"
+
 // WebhookSecretEnv is read when the configuration names no secret file.
 const WebhookSecretEnv = "GHARP_WEBHOOK_SECRET"
 
@@ -27,7 +30,9 @@ type Config struct {
 		Path string `json:"path"`
 		ID   string `json:"id"`
 	} `json:"store"`
-	Records           string   `json:"records"`
+	// Allowlist names the non-secret allowlist file. Empty means the value of
+	// AllowlistEnv, so a secret manager can supply it.
+	Allowlist         string   `json:"allowlist"`
 	AppKeyFile        string   `json:"appKeyFile"`
 	WebhookSecretFile string   `json:"webhookSecretFile"`
 	Namespace         string   `json:"namespace"`
@@ -78,7 +83,7 @@ func LoadConfig(path string) (Config, error) {
 }
 
 func (c Config) validate() error {
-	for _, v := range []string{c.Store.Path, c.Store.ID, c.Records, c.Namespace, c.Image, c.PilotLabel,
+	for _, v := range []string{c.Store.Path, c.Store.ID, c.Namespace, c.Image, c.PilotLabel,
 		c.Webhook.Listen, c.Command.Listen, c.Reconciler.Listen, c.Agent.URL} {
 		if v == "" {
 			return errConfig

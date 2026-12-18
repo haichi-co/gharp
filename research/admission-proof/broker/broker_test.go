@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log"
 	mrand "math/rand/v2"
@@ -48,16 +49,19 @@ const (
 
 var labels = []string{"self-hosted", "Linux", "trusted", "pilot-only"}
 
-// main and control are recorded and admissible. The others are known to the
-// fake GitHub, so only the broker's own trust can deny them.
+// main (by name and ID) and control (by name) are allowlisted and admissible.
+// The others are known to the fake GitHub, so only the allowlist can deny them.
+// wrongID and renamed have entries that GitHub's answer contradicts; badOrg is
+// in an allowlisted organization whose entry carries the wrong ID.
 var (
 	mainRepo  = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 20, FullName: "haichi-co/repo"}
 	control   = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 21, FullName: "haichi-co/control"}
-	expired   = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 22, FullName: "haichi-co/expired"}
-	future    = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 23, FullName: "haichi-co/future"}
+	wrongID   = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 25, FullName: "haichi-co/wrongid"}
+	renamed   = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 26, FullName: "haichi-co/renamed-new"}
 	unlisted  = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 24, FullName: "haichi-co/unlisted"}
 	otherOrg  = fixture.Repo{InstallationID: 88, OwnerID: 99, ID: 98, FullName: "other-org/repo"}
 	newInstal = fixture.Repo{InstallationID: 31, OwnerID: 11, ID: 31, FullName: "attention-spa/repo"}
+	badOrg    = fixture.Repo{InstallationID: 32, OwnerID: 12, ID: 40, FullName: "wrong-org/repo"}
 )
 
 type env struct {
@@ -65,7 +69,7 @@ type env struct {
 	dir        string
 	ca         fixture.CA
 	config     broker.Config
-	records    ghrepo.Records
+	allowlist  ghrepo.Allowlist
 	github     *fixture.GitHub
 	agent      *fixture.ReconcileBackend
 	broker     *broker.Broker
@@ -76,25 +80,37 @@ type env struct {
 	// overridden counts denying GitHub answers actually served.
 	overridden atomic.Int64
 	launches   []error
+	// grace is the settlement grace and poll the poll interval the broker starts
+	// with. The poll is short so no test waits for the production 10 seconds.
+	grace, poll time.Duration
+	flaky       *flakyAgent
+}
+
+// flakyAgent wraps the fixture backend so a test can make cleanup fail.
+type flakyAgent struct {
+	*fixture.ReconcileBackend
+	failCleanup atomic.Bool
+}
+
+func (a *flakyAgent) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	if a.failCleanup.Load() {
+		return protocol.ExitProof{}, errors.New("cleanup failed")
+	}
+	return a.ReconcileBackend.Cleanup(ctx, o, l)
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, dir: t.TempDir(), ca: fixture.NewCA(t), agent: &fixture.ReconcileBackend{}}
-	e.agent.AllowCleanup.Store(true)
-	now := time.Now().UTC()
-	e.records = ghrepo.Records{Version: 1, AppID: 55}
-	for _, v := range []struct {
-		repo     fixture.Repo
-		from, to time.Duration
-	}{{mainRepo, -time.Hour, time.Hour}, {control, -time.Hour, time.Hour}, {expired, -2 * time.Hour, -time.Hour}, {future, time.Hour, 2 * time.Hour}} {
-		e.records.Repositories = append(e.records.Repositories, ghrepo.Record{InstallationID: v.repo.InstallationID, OwnerID: v.repo.OwnerID,
-			RepositoryID: v.repo.ID, FullName: v.repo.FullName, ReviewedBy: "operator", ReviewedAt: now.Add(v.from), ExpiresAt: now.Add(v.to)})
-	}
+	e := &env{t: t, dir: t.TempDir(), ca: fixture.NewCA(t), agent: &fixture.ReconcileBackend{}, grace: 50 * time.Millisecond, poll: 200 * time.Millisecond}
+	e.flaky = &flakyAgent{ReconcileBackend: e.agent}
+	e.allowlist = ghrepo.Allowlist{AppID: 55,
+		Orgs: []ghrepo.Org{{Name: "wrong-org", ID: 98}},
+		Repos: []ghrepo.Repo{{FullName: mainRepo.FullName, ID: ghrepo.ID(mainRepo.ID)}, {FullName: control.FullName},
+			{FullName: wrongID.FullName, ID: 999}, {FullName: "haichi-co/renamed-old", ID: ghrepo.ID(renamed.ID)}}}
 	e.github = fixture.NewGitHub(t, time.Now)
-	e.github.Repos = []fixture.Repo{mainRepo, control, expired, future, unlisted, otherOrg, newInstal}
+	e.github.Repos = []fixture.Repo{mainRepo, control, wrongID, renamed, unlisted, otherOrg, newInstal, badOrg}
 
-	agentServer, err := protocol.NewAgentServer(e.peer("agent.test", "supervisor.test"), e.agent)
+	agentServer, err := protocol.NewAgentServer(e.peer("agent.test", "supervisor.test"), e.flaky)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,8 +128,8 @@ func newEnv(t *testing.T) *env {
 
 	c := &e.config
 	c.Store.Path, c.Store.ID = filepath.Join(e.dir, "broker.db"), "broker-fixture"
-	c.Records = filepath.Join(e.dir, "records.json")
-	e.writeRecords()
+	c.Allowlist = filepath.Join(e.dir, "allowlist.json")
+	e.writeAllowlist()
 	c.AppKeyFile = e.file("app.pem", appKey)
 	c.WebhookSecretFile = e.file("webhook", []byte(webhookSecret+"\n"))
 	c.Namespace, c.Image, c.Labels, c.PilotLabel = namespace, image, labels, "pilot-only"
@@ -153,7 +169,7 @@ func (e *env) file(name string, data []byte) string {
 	return path
 }
 
-func (e *env) writeRecords() { e.file("records.json", fixture.JSON(e.records)) }
+func (e *env) writeAllowlist() { e.file("allowlist.json", fixture.JSON(e.allowlist)) }
 
 // freeAddress picks below both systems' ephemeral ranges, so an outgoing
 // connection cannot take the port between this probe and the broker's bind.
@@ -182,7 +198,7 @@ func (e *env) tryStart() error {
 	if err != nil {
 		return err
 	}
-	b, err := broker.Start(context.Background(), c, broker.Options{GitHub: e.github})
+	b, err := broker.Start(context.Background(), c, broker.Options{GitHub: e.github, SettleGrace: e.grace, PollInterval: e.poll})
 	if err == nil {
 		e.broker = b
 	}
@@ -355,7 +371,7 @@ func (e *env) restoreGitHub() {
 // bound reads the durable binding of a job to a runner.
 func (e *env) bound(job int64) (runner, launch int64) {
 	e.t.Helper()
-	db, err := sql.Open("sqlite", e.config.Store.Path)
+	db, err := sql.Open("sqlite", e.config.Store.Path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -385,6 +401,7 @@ func (e *env) finishJob() {
 	e.github.Runs["in_progress"], e.github.Jobs[500] = []int64{500}, []any{answer}
 	e.github.Unlock()
 	job := object{"id": 1, "labels": labels, "run_id": 500, "run_attempt": 1, "runner_id": 1234, "runner_name": name}
+	e.setRunners(fixture.Runner{ID: 777, Name: "bystander"}, fixture.Runner{ID: 1234, Name: name}, fixture.Runner{ID: 778, Name: name + "x"})
 	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", mainRepo, job))); code != http.StatusAccepted {
 		e.t.Fatal("in_progress", code)
 	}
@@ -399,13 +416,77 @@ func (e *env) finishJob() {
 	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", mainRepo, job))); code != http.StatusAccepted {
 		e.t.Fatal("completed", code)
 	}
-	for deadline := time.Now().Add(10 * time.Second); e.held() != nil; time.Sleep(20 * time.Millisecond) {
+	e.waitRetired()
+	if code := e.reconcile(inspect...); code != 1 {
+		e.t.Fatal("retired claim not gone", code)
+	}
+}
+
+func (e *env) setRunners(r ...fixture.Runner) {
+	e.github.Lock()
+	defer e.github.Unlock()
+	e.github.Runners = r
+}
+
+// waitRetired waits through the supervisor's own retries, which come every
+// poll interval (the test's short one).
+func (e *env) waitRetired() {
+	e.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); e.held() != nil; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			e.t.Fatal("lease not retired", e.held())
 		}
 	}
-	if code := e.reconcile(inspect...); code != 1 {
-		e.t.Fatal("retired claim not gone", code)
+}
+
+func (e *env) deleted() []int64 {
+	e.github.Lock()
+	defer e.github.Unlock()
+	return slices.Clone(e.github.Deleted)
+}
+
+// deletes lists every DELETE the fake GitHub saw.
+func (e *env) deletes() []string {
+	var out []string
+	for _, call := range e.github.Calls() {
+		if strings.HasPrefix(call, "DELETE ") {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+// finishFailing runs job 1 to completion while GitHub's runner list
+// fails, so the supervisor cannot settle it.
+func (e *env) finishFailing() {
+	e.t.Helper()
+	e.override("runners", http.StatusInternalServerError, object{})
+	name := jobName(1)
+	answer := fixture.JobAnswer(1, 500, "in_progress", 1234, name)
+	e.github.Lock()
+	e.github.Job = answer
+	e.github.Runs["in_progress"], e.github.Jobs[500] = []int64{500}, []any{answer}
+	e.github.Unlock()
+	e.setRunners(fixture.Runner{ID: 1234, Name: name})
+	job := object{"id": 1, "labels": labels, "run_id": 500, "run_attempt": 1, "runner_id": 1234, "runner_name": name}
+	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("in_progress", code)
+	}
+	job["conclusion"] = "success"
+	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("completed", code)
+	}
+	for deadline := time.Now().Add(10 * time.Second); e.github.Count("/actions/runners") == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			e.t.Fatal("no settlement attempt")
+		}
+	}
+}
+
+func (e *env) assertHeld() {
+	e.t.Helper()
+	if l := e.held(); l == nil || l.Phase != protocol.Quarantined {
+		e.t.Fatalf("lease %+v", l)
 	}
 }
 
@@ -426,23 +507,218 @@ func TestAllowAdmitsLaunchesOnceAndBinds(t *testing.T) {
 	}
 }
 
-// restart installs the current records under a new version.
+// A finished job's runner is deleted, confirmed gone and, once it has stayed
+// gone for the grace, the lease retires and the next job runs. Nothing but the
+// lease's own runner is deleted.
+func TestFinishedJobSettlesAndNextJobRuns(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code, e.github.Calls())
+	}
+	e.assertLaunched(mainRepo, 1, body)
+	e.finishJob()
+	if got := e.deleted(); !slices.Equal(got, []int64{1234}) {
+		t.Fatal("deleted", got)
+	}
+	if got := e.deletes(); !slices.Equal(got, []string{"DELETE /repos/haichi-co/repo/actions/runners/1234"}) {
+		t.Fatal("deletes", got)
+	}
+	// The runner was deleted, then confirmed absent by ID.
+	calls := e.github.Calls()
+	del := slices.Index(calls, "DELETE /repos/haichi-co/repo/actions/runners/1234")
+	if del < 0 || !slices.Contains(calls[del:], "GET /repos/haichi-co/repo/actions/runners/1234") {
+		t.Fatal("not confirmed after delete", calls)
+	}
+	// The next job is admitted and launched.
+	e.github.Lock()
+	e.github.Job = fixture.JobAnswer(1, 500, "queued", 0, "")
+	e.github.Runs, e.github.Jobs = map[string][]int64{}, map[int64][]any{}
+	e.github.Unlock()
+	if code := e.send("workflow_job", "d2", webhookSecret, queued(mainRepo, 2)); code != http.StatusAccepted {
+		t.Fatal("second job", code, e.github.Calls())
+	}
+	if l := e.held(); l == nil || l.Phase != protocol.Running || l.Receipt.JobID != 2 {
+		t.Fatalf("lease %+v", l)
+	}
+	if tokens, configures := e.github.Count("/registration-token"), e.agent.Configures.Load(); tokens != 2 || configures != 2 {
+		t.Fatal("tokens", tokens, "configures", configures)
+	}
+	if got := e.deletes(); len(got) != 1 {
+		t.Fatal("deletes", got)
+	}
+}
+
+// A GitHub error keeps the lease; no mint is retried; it settles once GitHub
+// answers.
+func TestSettlementErrorKeepsLease(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	if code := e.send("workflow_job", "d1", webhookSecret, queued(mainRepo, 1)); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.finishFailing()
+	e.assertHeld()
+	if got := e.deletes(); len(got) != 0 {
+		t.Fatal("deleted on error", got)
+	}
+	e.restoreGitHub()
+	e.waitRetired()
+	if tokens := e.github.Count("/registration-token"); tokens != 1 {
+		t.Fatal("tokens", tokens)
+	}
+	if got := e.deleted(); !slices.Equal(got, []int64{1234}) {
+		t.Fatal("deleted", got)
+	}
+}
+
+// runJob launches job 1 and reports it finished while GitHub lists its runner,
+// without waiting for the lease to retire.
+func (e *env) runJob() (name string) {
+	e.t.Helper()
+	if code := e.send("workflow_job", "d1", webhookSecret, queued(mainRepo, 1)); code != http.StatusAccepted {
+		e.t.Fatal(code)
+	}
+	name = jobName(1)
+	answer := fixture.JobAnswer(1, 500, "in_progress", 1234, name)
+	e.github.Lock()
+	e.github.Job = answer
+	e.github.Runs["in_progress"], e.github.Jobs[500] = []int64{500}, []any{answer}
+	e.github.Runners = []fixture.Runner{{ID: 1234, Name: name}}
+	e.github.Unlock()
+	job := object{"id": 1, "labels": labels, "run_id": 500, "run_attempt": 1, "runner_id": 1234, "runner_name": name}
+	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("in_progress", code)
+	}
+	job["conclusion"] = "success"
+	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("completed", code)
+	}
+	return name
+}
+
+func (e *env) waitDeleted(n int) {
+	e.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); len(e.deleted()) < n; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			e.t.Fatal("deletes", e.deleted())
+		}
+	}
+}
+
+// A runner that is listed again after it was confirmed absent is deleted again
+// and the lease stays held. The grace is an hour, so only the restart of the
+// grace, never the clock, can keep it.
+func TestReappearingRunnerKeepsLease(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.grace = time.Hour
+	e.start()
+	name := e.runJob()
+	e.waitDeleted(1)
+	e.setRunners(fixture.Runner{ID: 1234, Name: name})
+	e.waitDeleted(2) // The next attempt finds it again.
+	e.assertHeld()
+}
+
+// A restart during the grace restarts it: the lease retires only a full grace
+// after the new process first sees the runner absent.
+func TestRestartRestartsGrace(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.grace = time.Hour
+	e.start()
+	e.runJob()
+	e.waitDeleted(1)
+	// Absence is confirmed once a list follows the GET of the deleted ID.
+	const get, list = "GET /repos/haichi-co/repo/actions/runners/1234", "GET /repos/haichi-co/repo/actions/runners"
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		calls := e.github.Calls()
+		if i := slices.Index(calls, get); i >= 0 && slices.Contains(calls[i:], list) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("absence not confirmed", e.github.Calls())
+		}
+	}
+	time.Sleep(2 * time.Second)
+	e.assertHeld()
+	e.stop()
+	e.grace = 2 * time.Second
+	began := time.Now()
+	e.start()
+	e.waitRetired()
+	if elapsed := time.Since(began); elapsed < 2*time.Second {
+		t.Fatal("lease retired before a full grace after the restart", elapsed)
+	}
+}
+
+// A cleanup the agent cannot finish at startup is not a settlement in progress:
+// the broker does not start.
+func TestStartFailsWhenCleanupFails(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.assertLaunched(mainRepo, 1, body)
+	e.stop()
+	e.flaky.failCleanup.Store(true)
+	if err := e.tryStart(); err == nil || !strings.HasSuffix(err.Error(), "recovery") {
+		t.Fatal("started or failed elsewhere", err)
+	}
+	if l := e.held(); l == nil {
+		t.Fatal("lease dropped")
+	}
+}
+
+// A GitHub error at startup, with every local fact proven, only delays the
+// settlement: the broker serves, the lease stays quarantined, and it retires
+// once GitHub answers.
+func TestStartToleratesGitHubErrorWhileSettling(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.assertLaunched(mainRepo, 1, body)
+	e.stop()
+	e.override("runners", http.StatusInternalServerError, object{})
+	e.start()
+	e.assertHeld()
+	seen := e.github.Count("/actions/runners")
+	for deadline := time.Now().Add(20 * time.Second); e.github.Count("/actions/runners") < seen+2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no further settlement attempts")
+		}
+	}
+	e.assertHeld()
+	e.restoreGitHub()
+	e.waitRetired()
+}
+
+// restart applies the current allowlist, which is read only at start.
 func (e *env) restart() {
 	e.t.Helper()
 	e.stop()
-	e.records.Version++
-	e.writeRecords()
+	e.writeAllowlist()
 	e.start()
 }
 
-// record adds the missing manual record for one repository.
-func record(repo fixture.Repo) func(*env) {
-	return func(e *env) {
-		now := time.Now().UTC()
-		e.records.Repositories = append(e.records.Repositories, ghrepo.Record{InstallationID: repo.InstallationID, OwnerID: repo.OwnerID,
-			RepositoryID: repo.ID, FullName: repo.FullName, ReviewedBy: "operator", ReviewedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour)})
-		e.restart()
-	}
+// allow adds one allowlist entry and restarts.
+func allowOrg(org ghrepo.Org) func(*env) {
+	return func(e *env) { e.allowlist.Orgs = append(e.allowlist.Orgs, org); e.restart() }
+}
+
+func allowRepo(repo ghrepo.Repo) func(*env) {
+	return func(e *env) { e.allowlist.Repos = append(e.allowlist.Repos, repo); e.restart() }
 }
 
 func TestDenyMatrix(t *testing.T) {
@@ -456,18 +732,28 @@ func TestDenyMatrix(t *testing.T) {
 		status  int
 		asked   bool // Whether GitHub is consulted before denying.
 		// Admitted afterwards: the same job once the GitHub condition is lifted,
-		// or a second job in the same repository once lift changes its record.
+		// or a job in the denied repository once lift changes the allowlist.
 		sameJob bool
 		lift    func(*env)
 	}{
 		"bad signature":         {secret: "wrong-secret", status: 401, sameJob: true},
-		"unlisted organization": {repo: otherOrg, status: 200},
-		"unlisted repository":   {repo: unlisted, status: 200, lift: record(unlisted)},
+		"unlisted organization": {repo: otherOrg, status: 200, lift: allowOrg(ghrepo.Org{Name: "OTHER-org", ID: 99})},
+		"unlisted repository":   {repo: unlisted, status: 200, lift: allowRepo(ghrepo.Repo{FullName: "haichi-co/unlisted", ID: 24})},
+		"wrong repository ID": {repo: wrongID, status: 200, lift: func(e *env) {
+			e.allowlist.Repos[2].ID = ghrepo.ID(wrongID.ID)
+			e.restart()
+		}},
+		"wrong organization ID": {repo: badOrg, status: 200, lift: func(e *env) {
+			e.allowlist.Orgs[0].ID = ghrepo.ID(badOrg.OwnerID)
+			e.restart()
+		}},
+		"renamed repository": {repo: renamed, status: 200, lift: func(e *env) {
+			e.allowlist.Repos[3].FullName = renamed.FullName
+			e.restart()
+		}},
 		"internal visibility": {prepare: func(e *env) { e.override("repository", 0, object{"visibility": "internal"}) },
 			status: 200, asked: true, sameJob: true},
 		"public visibility": {prepare: func(e *env) { e.override("repository", 0, object{"private": false, "visibility": "public"}) },
-			status: 200, asked: true, sameJob: true},
-		"all-repositories installation": {prepare: func(e *env) { e.override("installation", 0, object{"repository_selection": "all"}) },
 			status: 200, asked: true, sameJob: true},
 		"suspended installation": {prepare: func(e *env) { e.override("installation", 0, object{"suspended_at": time.Now()}) },
 			status: 200, asked: true, sameJob: true},
@@ -475,50 +761,21 @@ func TestDenyMatrix(t *testing.T) {
 			status: 503, asked: true, sameJob: true},
 		"removed from installation at GitHub": {prepare: func(e *env) { e.override("token", 422, nil) },
 			status: 503, asked: true, sameJob: true},
-		"removed from installation by webhook": {prepare: func(e *env) {
-			removal := object{"action": "removed", "installation": object{"id": 30}, "repositories_removed": []any{object{"id": mainRepo.ID}}}
-			if code := e.send("installation_repositories", "removal", webhookSecret, fixture.JSON(removal)); code != 200 {
-				e.t.Fatal("removal", code)
-			}
-		}, status: 200, lift: func(e *env) {
-			e.restart() // A newer version alone must not lift the revocation.
-			if code := e.send("workflow_job", "unrelated", webhookSecret, queued(mainRepo, 3)); code != 200 {
-				e.t.Fatal("unrelated version lifted revocation", code)
-			}
-			e.assertNothing()
-			e.records.Repositories[0].ReviewedBy = "second reviewer"
-			e.restart() // A changed record with the old review date is not enough.
-			if code := e.send("workflow_job", "renamed", webhookSecret, queued(mainRepo, 4)); code != 200 {
-				e.t.Fatal("changed reviewer lifted revocation", code)
-			}
-			e.assertNothing()
-			e.records.Repositories[0].ReviewedAt = time.Now().UTC()
-			e.restart()
-			e.restart() // The lifted revocation stays lifted.
-		}},
-		"expired record": {repo: expired, status: 200, lift: func(e *env) {
-			e.records.Repositories[2].ExpiresAt = time.Now().UTC().Add(time.Hour)
-			e.restart()
-		}},
-		"not yet reviewed record": {repo: future, status: 503, lift: func(e *env) {
-			e.records.Repositories[3].ReviewedAt = time.Now().UTC().Add(-time.Minute)
-			e.restart()
-		}},
 		"missing pilot label": {body: noLabelBody, status: 200, sameJob: true},
 		"pilot label gone at GitHub": {prepare: func(e *env) { e.override("job", 0, object{"labels": missingLabel}) },
 			status: 200, asked: true, sameJob: true},
-		"newly installed without record": {repo: newInstal, prepare: func(e *env) {
+		"newly installed without entry": {repo: newInstal, prepare: func(e *env) {
 			created := object{"action": "created", "installation": object{"id": 31, "account": object{"id": 11, "type": "Organization"}}}
 			if code := e.send("installation", "created", webhookSecret, fixture.JSON(created)); code != 200 {
 				e.t.Fatal("created", code)
 			}
-		}, status: 200, lift: record(newInstal)},
-		"newly added without record": {repo: unlisted, prepare: func(e *env) {
+		}, status: 200, lift: allowOrg(ghrepo.Org{Name: "attention-spa", ID: 11})},
+		"newly added without entry": {repo: unlisted, prepare: func(e *env) {
 			added := object{"action": "added", "installation": object{"id": 30}, "repositories_added": []any{object{"id": unlisted.ID, "full_name": unlisted.FullName}}}
 			if code := e.send("installation_repositories", "added", webhookSecret, fixture.JSON(added)); code != 200 {
 				e.t.Fatal("added", code)
 			}
-		}, status: 200, lift: record(unlisted)},
+		}, status: 200, lift: allowRepo(ghrepo.Repo{FullName: "haichi-co/unlisted"})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
@@ -575,8 +832,6 @@ func TestRestartKeepsReplayHistory(t *testing.T) {
 	e.finishJob()
 	e.stop()
 
-	e.records.Version = 2
-	e.writeRecords()
 	e.start()
 	// GitHub claims the job is queued again; only the history can deny it.
 	e.github.Lock()
@@ -600,7 +855,7 @@ func TestRestartKeepsUnchangedPolicy(t *testing.T) {
 	e := newEnv(t)
 	e.start()
 	e.stop()
-	e.start() // Same records, same version.
+	e.start() // Same allowlist.
 	body := queued(mainRepo, 1)
 	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
 		t.Fatal(code)
@@ -608,36 +863,93 @@ func TestRestartKeepsUnchangedPolicy(t *testing.T) {
 	e.assertLaunched(mainRepo, 1, body)
 }
 
-func TestChangedRecordsNeedNewVersion(t *testing.T) {
+func TestChangedAllowlistTakesEffectAtRestart(t *testing.T) {
 	e := newEnv(t)
 	e.start()
 	e.stop()
-	e.records.Repositories[0].ReviewedBy = "another reviewer"
-	e.writeRecords()
-	if err := e.tryStart(); err == nil || !strings.Contains(err.Error(), "policy") {
-		t.Fatal("changed records served at the same version", err)
+	e.allowlist.Repos = e.allowlist.Repos[1:] // main is no longer listed.
+	e.restart()
+	if code := e.send("workflow_job", "d1", webhookSecret, queued(mainRepo, 1)); code != http.StatusOK {
+		t.Fatal(code)
 	}
-	e.assertClosed()
-	e.records.Version = 2
-	e.writeRecords()
+	e.assertNothing()
+	body := queued(control, 2)
+	if code := e.send("workflow_job", "d2", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.assertLaunched(control, 2, body)
+}
+
+func TestOrganizationEntryAdmitsEveryRepository(t *testing.T) {
+	e := newEnv(t)
+	e.allowlist.Repos = nil
+	e.allowlist.Orgs = []ghrepo.Org{{Name: "haichi-co", ID: 10}}
+	e.writeAllowlist()
 	e.start()
 	body := queued(mainRepo, 1)
 	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
 		t.Fatal(code)
 	}
 	e.assertLaunched(mainRepo, 1, body)
+	e.finishJob()
+	// A second repository of the organization needs no entry of its own.
+	e.github.Lock()
+	e.github.Job = fixture.JobAnswer(1, 500, "queued", 0, "")
+	e.github.Unlock()
+	if code := e.send("workflow_job", "d2", webhookSecret, queued(unlisted, 2)); code != http.StatusAccepted || e.github.Count("/registration-token") != 2 {
+		t.Fatal("sibling repository", code)
+	}
+	// Another organization is still unlisted.
+	if code := e.send("workflow_job", "d3", webhookSecret, queued(otherOrg, 3)); code != http.StatusOK || e.github.Count("/registration-token") != 2 {
+		t.Fatal("other organization", code)
+	}
 }
 
-func TestEmptyRecordsServeAndAdmitNothing(t *testing.T) {
+// The installation mode no longer matters: the allowlist decides.
+func TestAllRepositoriesInstallationIsAdmitted(t *testing.T) {
 	e := newEnv(t)
-	e.records.Repositories = nil
-	e.writeRecords()
+	e.start()
+	e.override("installation", 0, object{"repository_selection": "all"})
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code, e.github.Calls())
+	}
+	e.assertLaunched(mainRepo, 1, body)
+}
+
+// A removal webhook stops the job it names but does not block the repository,
+// since every admission asks GitHub again.
+func TestRemovalWebhookStopsBoundJobOnly(t *testing.T) {
+	e := newEnv(t)
+	e.start()
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.assertLaunched(mainRepo, 1, body)
+	removal := object{"action": "removed", "installation": object{"id": 30}, "repositories_removed": []any{object{"id": mainRepo.ID}}}
+	e.send("installation_repositories", "removal", webhookSecret, fixture.JSON(removal))
+	for deadline := time.Now().Add(10 * time.Second); e.held() != nil; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("removal did not stop the job", e.held())
+		}
+	}
+	// GitHub still serves the repository, so a new job is admitted.
+	if code := e.send("workflow_job", "d2", webhookSecret, queued(mainRepo, 2)); code != http.StatusAccepted || e.github.Count("/registration-token") != 2 {
+		t.Fatal("repository blocked after removal", code)
+	}
+}
+
+func TestEmptyAllowlistServesAndAdmitsNothing(t *testing.T) {
+	e := newEnv(t)
+	e.allowlist.Orgs, e.allowlist.Repos = nil, nil
+	e.writeAllowlist()
 	e.start()
 	if code := e.send("workflow_job", "d1", webhookSecret, queued(mainRepo, 1)); code != http.StatusOK {
 		t.Fatal(code)
 	}
 	if len(e.received()) != 0 || e.github.Count("/registration-token") != 0 {
-		t.Fatal("admitted with no records")
+		t.Fatal("admitted with an empty allowlist")
 	}
 }
 
@@ -658,7 +970,7 @@ func (e *env) assertClosed() {
 func TestStartupFailsClosed(t *testing.T) {
 	e := newEnv(t)
 	good := e.config
-	records := e.records
+	allowlist := e.allowlist
 	// Each case must fail at its own stage, not because of an earlier case.
 	for _, c := range []struct {
 		name, stage string
@@ -667,8 +979,15 @@ func TestStartupFailsClosed(t *testing.T) {
 		{"missing store", "store", func() { e.config.Store.Path = filepath.Join(e.dir, "absent.db") }},
 		{"wrong store id", "store", func() { e.config.Store.ID = "another" }},
 		{"corrupt store", "store", func() { e.config.Store.Path = e.file("corrupt.db", []byte("not a database")) }},
-		{"no records", "trust records", func() { e.config.Records = filepath.Join(e.dir, "absent.json") }},
-		{"invalid records", "trust records", func() { e.records.Version = 0; e.writeRecords() }},
+		{"no allowlist", "allowlist", func() { e.config.Allowlist = filepath.Join(e.dir, "absent.json") }},
+		{"invalid allowlist", "allowlist", func() { e.allowlist.AppID = 0; e.writeAllowlist() }},
+		{"zero org id", "allowlist", func() {
+			e.config.Allowlist = e.file("zero.json", []byte(`{"appId":55,"orgs":[{"name":"haichi-co","id":0}]}`))
+		}},
+		{"null repo id", "allowlist", func() {
+			e.config.Allowlist = e.file("null.json", []byte(`{"appId":55,"repos":[{"fullName":"haichi-co/repo","id":null}]}`))
+		}},
+		{"duplicate entry", "allowlist", func() { e.allowlist.Orgs = append(e.allowlist.Orgs, e.allowlist.Orgs...); e.writeAllowlist() }},
 		{"invalid key", "App key", func() { e.config.AppKeyFile = e.file("bad.pem", []byte("not a key")) }},
 		{"empty secret", "webhook secret", func() { e.config.WebhookSecretFile = e.file("empty", []byte("\n")) }},
 		{"missing secret", "webhook secret", func() { e.config.WebhookSecretFile = filepath.Join(e.dir, "absent") }},
@@ -691,8 +1010,8 @@ func TestStartupFailsClosed(t *testing.T) {
 		{"remote manager", "configuration", func() { e.config.Webhook.Manager = "http://192.0.2.1:8080" }},
 		{"manager with path", "configuration", func() { e.config.Webhook.Manager += "/elsewhere" }},
 	} {
-		e.config, e.records = good, records
-		e.writeRecords()
+		e.config, e.allowlist = good, allowlist
+		e.writeAllowlist()
 		c.change()
 		if err := e.tryStart(); err == nil {
 			t.Error(c.name, "started")
@@ -709,11 +1028,9 @@ func TestStartupFailsClosed(t *testing.T) {
 	if broker.Provision(context.Background(), good) == nil {
 		t.Error("provisioned over an existing store")
 	}
-	// Positive control: the unchanged inputs serve. The higher version covers
-	// cases above that reached policy installation.
-	e.config, e.records = good, records
-	e.records.Version = 9
-	e.writeRecords()
+	// Positive control: the unchanged inputs serve.
+	e.config, e.allowlist = good, allowlist
+	e.writeAllowlist()
 	e.start()
 	body := queued(mainRepo, 1)
 	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
@@ -753,9 +1070,10 @@ func TestConfigIsStrict(t *testing.T) {
 	}
 }
 
-func TestSecretsFromEnvironment(t *testing.T) {
+func TestSecretsAndAllowlistFromEnvironment(t *testing.T) {
 	e := newEnv(t)
-	e.config.AppKeyFile, e.config.WebhookSecretFile = "", ""
+	e.config.AppKeyFile, e.config.WebhookSecretFile, e.config.Allowlist = "", "", ""
+	t.Setenv(broker.AllowlistEnv, string(fixture.JSON(e.allowlist)))
 	t.Setenv("GHARP_APP_PRIVATE_KEY", string(appKey))
 	t.Setenv(broker.WebhookSecretEnv, webhookSecret)
 	e.start()

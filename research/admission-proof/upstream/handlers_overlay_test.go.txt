@@ -13,7 +13,7 @@ import (
 )
 
 func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
-	for _, scenario := range []string{"allowed", "unapproved-org", "all-mode", "internal", "stale", "api-down", "no-pilot"} {
+	for _, scenario := range []string{"allowed", "unapproved-org", "internal", "stale", "api-down", "no-pilot"} {
 		t.Run(scenario, func(t *testing.T) {
 			h := fixture.NewRepository(t)
 			ctx := context.Background()
@@ -39,8 +39,6 @@ func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
 			switch scenario {
 			case "unapproved-org":
 				s.OrgID = 999
-			case "all-mode":
-				s.Selection = "all"
 			case "internal":
 				s.Visibility = "internal"
 			case "stale":
@@ -99,7 +97,7 @@ func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
 
 // Added only to an isolated pinned checkout by the research runner.
 func TestProofGatewayRealWebhook(t *testing.T) {
-	for _, scenario := range []string{"allowed", "unapproved-org", "all-mode", "internal", "stale", "api-down", "no-pilot"} {
+	for _, scenario := range []string{"allowed", "unapproved-org", "internal", "stale", "api-down", "no-pilot"} {
 		t.Run(scenario, func(t *testing.T) {
 			h := fixture.New(t)
 			body := h.Body(1, "queued")
