@@ -1,25 +1,29 @@
 #!/bin/sh
 # Owner-approved host smoke for the runtime agent's container hardening (#55).
 #
-# It touches ONLY the dedicated rootless Docker daemon named by --docker-host:
-# one internal network, one volume and one container, all named gharp-smoke-*,
-# all removed on exit. It never uses the host Docker, never pulls, never starts
-# a runner, never contacts GitHub and never handles a registration token.
-# Without --execute it only prints what it would do.
+# It touches ONLY the dedicated rootless Docker daemon of --uid, after proving
+# by `docker info` that it is rootless with exactly --data-root and holds no
+# container, volume or gharp-smoke network. It creates one internal network, one
+# volume and one container named gharp-smoke-*, never deletes anything it did
+# not verifiably create itself, never pulls, never starts a runner, never
+# contacts GitHub and never handles a registration token. Anything unknown or
+# unreadable refuses. Without --execute it only prints what it would do.
 #
-#   smoke.sh --image REGISTRY/NAME@sha256:<64 hex> \
-#            --docker-host unix:///run/user/<uid>/docker.sock \
+#   smoke.sh --image REGISTRY/NAME@sha256:<64 hex> --uid <runtime uid> \
+#            --data-root /absolute/dedicated/docker/data/root \
 #            [--docker /path/to/docker] [--execute]
 set -eu
 
 DOCKER=docker
 IMAGE=
-HOST=
+UID_ARG=
+DATA_ROOT=
 EXECUTE=no
 while [ $# -gt 0 ]; do
 	case $1 in
 	--image) IMAGE=${2:-}; shift 2 ;;
-	--docker-host) HOST=${2:-}; shift 2 ;;
+	--uid) UID_ARG=${2:-}; shift 2 ;;
+	--data-root) DATA_ROOT=${2:-}; shift 2 ;;
 	--docker) DOCKER=${2:-}; shift 2 ;;
 	--execute) EXECUTE=yes; shift ;;
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -27,17 +31,14 @@ while [ $# -gt 0 ]; do
 done
 
 fail() { echo "REFUSED: $*" >&2; exit 2; }
+matches() { printf '%s\n' "$1" | grep -Eq "$2"; }
 
-case $IMAGE in
-*@sha256:????????????????????????????????????????????????????????????????) ;;
-*) fail "--image must be a pinned digest, never a tag" ;;
-esac
-case $IMAGE in *[!a-z0-9./:@_-]*) fail "--image has unexpected characters" ;; esac
-case $HOST in
-unix:///run/user/[0-9]*/docker.sock) ;;
-*) fail "--docker-host must be the dedicated rootless socket unix:///run/user/<uid>/docker.sock" ;;
-esac
-case $HOST in *[!a-zA-Z0-9:/._-]*) fail "--docker-host has unexpected characters" ;; esac
+matches "$IMAGE" '^[a-z0-9][a-z0-9./_-]*(:[0-9]+/[a-z0-9._/-]+)?@sha256:[0-9a-f]{64}$' ||
+	fail "--image must be name@sha256:<64 lowercase hex>, never a tag"
+matches "$UID_ARG" '^[1-9][0-9]{0,9}$' || fail "--uid must be the dedicated runtime user's numeric id"
+matches "$DATA_ROOT" '^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' || fail "--data-root must be an absolute canonical path"
+case $DATA_ROOT in */./* | */../* | */. | */..) fail "--data-root must not contain dot segments" ;; esac
+HOST=unix:///run/user/$UID_ARG/docker.sock
 
 NET=gharp-smoke-net
 VOL=gharp-smoke-state
@@ -50,18 +51,19 @@ TMPFS_TMP="/tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700"
 TMPFS_WORK="/actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700"
 
 cat <<PLAN
-Plan (daemon: $HOST)
-  1. refuse unless: not root, socket exists, daemon reports rootless, daemon has NO containers or volumes
+Plan (daemon: $HOST, data root: $DATA_ROOT)
+  1. refuse unless: not root, socket exists, 'docker info' succeeds and reports rootless with exactly this data root,
+     and every inventory command succeeds and shows NO containers, NO volumes and no $NET network
   2. image must already be present locally (no pull): $IMAGE
-  3. docker network create --internal $NET            (no egress)
-  4. docker volume create $VOL
-  5. docker run --name $CTR --pull never --network $NET $HARDEN
+  3. docker network create --internal $NET   (no egress); verify its label and keep its ID
+  4. docker volume create $VOL               ; verify its label
+  5. docker create --name $CTR --pull never --network $NET $HARDEN
        --tmpfs $TMPFS_DIAG --tmpfs $TMPFS_TMP --tmpfs $TMPFS_WORK
        --mount type=volume,source=$VOL,target=/runner-state
-       --entrypoint /bin/sh IMAGE -c <read-only probe: uid, rootfs, caps, cgroup limits, tmpfs size, docker.sock absence>
+       --entrypoint /bin/sh IMAGE -c <read-only probe>; verify its label; start it and read the probe
   6. docker inspect the container and compare HostConfig with the expected values
-  7. remove container, volume and network; verify the daemon is empty again
-Not done: registration, token handling, GitHub, image pull, any other daemon.
+  7. remove exactly the container ID, volume and network ID created above; verify the daemon is empty again
+Not done: registration, token handling, GitHub, image pull, any other daemon, any pre-existing object.
 PLAN
 
 if [ "$EXECUTE" != yes ]; then
@@ -73,23 +75,41 @@ fi
 unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY DOCKER_API_VERSION DOCKER_CONFIG
 DOCKER_HOST=$HOST
 export DOCKER_HOST
-[ -S "${HOST#unix://}" ] || fail "no socket at ${HOST#unix://}; is the dedicated rootless daemon running?"
+[ -S "/run/user/$UID_ARG/docker.sock" ] || fail "no socket at /run/user/$UID_ARG/docker.sock; is the dedicated rootless daemon running?"
 d() { "$DOCKER" "$@"; }
 
-d info --format '{{.SecurityOptions}}' | grep -q rootless || fail "daemon does not report rootless"
-[ -z "$(d ps -a -q)" ] || fail "daemon already has containers; it must be the dedicated, empty one"
-[ -z "$(d volume ls -q)" ] || fail "daemon already has volumes; it must be the dedicated, empty one"
+# Every inventory is read into a variable first, so a failing command refuses
+# instead of looking empty.
+INFO=$(d info --format '{{.ID}}|{{.DockerRootDir}}|{{json .SecurityOptions}}') || fail "docker info failed"
+matches "$INFO" '^[A-Za-z0-9:_-]{8,128}\|[^|]*\|.*"name=rootless".*$' || fail "daemon does not report rootless"
+ROOT=$(printf '%s\n' "$INFO" | cut -d'|' -f2)
+[ "$ROOT" = "$DATA_ROOT" ] || fail "daemon data root is '$ROOT', expected '$DATA_ROOT'"
+CONTAINERS=$(d ps -a -q --no-trunc) || fail "cannot list containers"
+[ -z "$CONTAINERS" ] || fail "daemon already has containers; it must be the dedicated, empty one"
+VOLUMES=$(d volume ls -q) || fail "cannot list volumes"
+[ -z "$VOLUMES" ] || fail "daemon already has volumes; it must be the dedicated, empty one"
+NETWORKS=$(d network ls --format '{{.Name}}') || fail "cannot list networks"
+if printf '%s\n' "$NETWORKS" | grep -Fxq "$NET"; then fail "a network named $NET already exists"; fi
 d image inspect "$IMAGE" >/dev/null 2>&1 || fail "image not present locally (this script never pulls)"
 
+# Each variable is set only after the resource is verifiably ours (created by
+# this run and carrying the smoke label); cleanup removes only those IDs.
+NETID= VOLOK= CID=
 cleanup() {
-	d rm --force --volumes "$CTR" >/dev/null 2>&1 || true
-	d volume rm --force "$VOL" >/dev/null 2>&1 || true
-	d network rm "$NET" >/dev/null 2>&1 || true
+	[ -z "$CID" ] || d rm --force --volumes "$CID" >/dev/null 2>&1 || true
+	[ -z "$VOLOK" ] || d volume rm --force "$VOL" >/dev/null 2>&1 || true
+	[ -z "$NETID" ] || d network rm "$NETID" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
-d network create --internal --label gharp.smoke=1 "$NET" >/dev/null
-d volume create --label gharp.smoke=1 "$VOL" >/dev/null
+NETID_NEW=$(d network create --internal --label gharp.smoke=1 "$NET") || fail "network create failed"
+matches "$NETID_NEW" '^[0-9a-f]{64}$' || fail "unexpected network id"
+[ "$(d network inspect --format '{{index .Labels "gharp.smoke"}}' "$NETID_NEW")" = 1 ] || fail "created network lacks our label"
+NETID=$NETID_NEW
+
+d volume create --label gharp.smoke=1 "$VOL" >/dev/null || fail "volume create failed"
+[ "$(d volume inspect --format '{{index .Labels "gharp.smoke"}}' "$VOL")" = 1 ] || fail "created volume lacks our label"
+VOLOK=1
 
 PROBE='
 echo uid=$(id -u)
@@ -106,11 +126,16 @@ echo cpu_max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)
 set -- $(df -k /actions-runner/_diag | tail -n 1); echo diag_kib=$2
 '
 # shellcheck disable=SC2086
-OUT=$(d run --name "$CTR" --pull never --network "$NET" $HARDEN \
+CID_NEW=$(d create --name "$CTR" --pull never --network "$NET" $HARDEN \
 	--label gharp.smoke=1 \
 	--tmpfs "$TMPFS_DIAG" --tmpfs "$TMPFS_TMP" --tmpfs "$TMPFS_WORK" \
 	--mount "type=volume,source=$VOL,target=/runner-state" \
-	--entrypoint /bin/sh "$IMAGE" -c "$PROBE") || fail "probe container failed"
+	--entrypoint /bin/sh "$IMAGE" -c "$PROBE") || fail "container create failed"
+matches "$CID_NEW" '^[0-9a-f]{64}$' || fail "unexpected container id"
+[ "$(d container inspect --format '{{index .Config.Labels "gharp.smoke"}}' "$CID_NEW")" = 1 ] || fail "created container lacks our label"
+CID=$CID_NEW
+
+OUT=$(d start --attach "$CID") || fail "probe container failed"
 
 bad=0
 check() { # name actual expected
@@ -131,7 +156,7 @@ check diag_kib "$(val diag_kib)" 32768
 # The volume owner is an image contract, not a hardening property: report it.
 echo "INFO statedir=$(val statedir) (the entrypoint needs a writable state dir for uid 1001)"
 
-insp() { d inspect --format "$1" "$CTR"; }
+insp() { d container inspect --format "$1" "$CID"; }
 check HostConfig.Privileged "$(insp '{{.HostConfig.Privileged}}')" false
 check HostConfig.ReadonlyRootfs "$(insp '{{.HostConfig.ReadonlyRootfs}}')" true
 check HostConfig.NetworkMode "$(insp '{{.HostConfig.NetworkMode}}')" "$NET"
@@ -148,9 +173,13 @@ check Devices "$(insp '{{.HostConfig.Devices}}')" "[]"
 check Mounts "$(insp '{{range .Mounts}}{{.Type}} {{end}}')" "volume "
 
 cleanup
+NETID= VOLOK= CID=
 trap - EXIT INT TERM
-[ -z "$(d ps -a -q)" ] || { echo "FAIL leftover containers"; bad=1; }
-[ -z "$(d volume ls -q)" ] || { echo "FAIL leftover volumes"; bad=1; }
-[ -z "$(d network ls -q --filter label=gharp.smoke=1)" ] || { echo "FAIL leftover networks"; bad=1; }
+CONTAINERS=$(d ps -a -q --no-trunc) || { echo "FAIL cannot list containers"; exit 1; }
+VOLUMES=$(d volume ls -q) || { echo "FAIL cannot list volumes"; exit 1; }
+NETWORKS=$(d network ls --format '{{.Name}}') || { echo "FAIL cannot list networks"; exit 1; }
+[ -z "$CONTAINERS" ] || { echo "FAIL leftover containers"; bad=1; }
+[ -z "$VOLUMES" ] || { echo "FAIL leftover volumes"; bad=1; }
+if printf '%s\n' "$NETWORKS" | grep -Fxq "$NET"; then echo "FAIL leftover network"; bad=1; fi
 
 if [ "$bad" = 0 ]; then echo "SMOKE PASSED"; else echo "SMOKE FAILED"; exit 1; fi

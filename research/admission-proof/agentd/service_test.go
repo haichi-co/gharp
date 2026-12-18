@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,13 @@ func TestConfigIsStrictAndPinsImmutableImage(t *testing.T) {
 		"container network": func(c *Config) { c.Docker.Network = "container:abc" },
 		"tcp daemon":        func(c *Config) { c.Docker.Host = "tcp://127.0.0.1:2375" },
 		"host socket":       func(c *Config) { c.Docker.Host = "unix:///var/run/docker.sock" },
+		"dotted socket":     func(c *Config) { c.Docker.Host = "unix:///run/user/995/./docker.sock" },
+		"traversal socket":  func(c *Config) { c.Docker.Host = "unix:///run/user/995/../../../var/run/docker.sock" },
+		"other uid socket":  func(c *Config) { c.Docker.Host = "unix:///run/user/996/docker.sock" },
+		"zero uid":          func(c *Config) { c.Docker.UID = 0; c.Docker.Host = "unix:///run/user/0/docker.sock" },
+		"no data root":      func(c *Config) { c.DataRoot = "" },
+		"relative data":     func(c *Config) { c.DataRoot = "srv/docker" },
+		"dirty data root":   func(c *Config) { c.DataRoot = "/srv//docker/" },
 		"relative docker":   func(c *Config) { c.Docker.Path = "docker" },
 		"public listen":     func(c *Config) { c.Listen = "0.0.0.0:8445" },
 		"no namespace dash": func(c *Config) { c.Namespace = "gharp-pilot" },
@@ -62,6 +70,16 @@ func TestConfigIsStrictAndPinsImmutableImage(t *testing.T) {
 			}
 		})
 	}
+	t.Run("_diag is always required", func(t *testing.T) {
+		for _, list := range [][]Tmpfs{{}, {{Path: "/tmp", Size: "8m"}}} {
+			c := testConfig(filepath.Join(os.TempDir(), "docker"))
+			c.Runner.Tmpfs = list
+			got, err := LoadConfig(writeConfig(t, c))
+			if err != nil || !slices.ContainsFunc(got.Runner.Tmpfs, func(x Tmpfs) bool { return x.Path == diagPath && x.Size == "32m" }) {
+				t.Fatalf("%+v %v", got.Runner.Tmpfs, err)
+			}
+		}
+	})
 	raw := func(s string) string {
 		p := filepath.Join(t.TempDir(), "c.json")
 		_ = os.WriteFile(p, []byte(s), 0o600)
@@ -89,7 +107,7 @@ type remote struct {
 	docker *harness
 }
 
-func startRemote(t *testing.T, settler Settler) *remote {
+func startRemote(t *testing.T) *remote {
 	t.Helper()
 	h := newHarness(t)
 	dir := t.TempDir()
@@ -113,12 +131,12 @@ func startRemote(t *testing.T, settler Settler) *remote {
 	if err = Provision(ctx, c, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	svc, err := Start(ctx, c, Options{Settler: settler})
+	svc, err := Start(ctx, c, Options{Docker: h.cli})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = svc.Close(context.Background()) })
-	if _, err = Start(ctx, c, Options{}); !errors.Is(err, protocol.ErrBusy) {
+	if _, err = Start(ctx, c, Options{Docker: h.cli}); !errors.Is(err, protocol.ErrBusy) {
 		t.Fatalf("second instance: %v", err)
 	}
 	agent, err := protocol.NewRemoteAgent("https://"+addr, protocol.TransportConfig{Certificate: supervisor, Roots: ca.Pool, PeerName: "agent.internal", Timeout: 20 * time.Second})
@@ -132,7 +150,7 @@ func startRemote(t *testing.T, settler Settler) *remote {
 }
 
 func TestServedAgentFollowsTheProtocol(t *testing.T) {
-	r := startRemote(t, settleStub{absent: true, noFuture: true})
+	r := startRemote(t)
 	ctx := context.Background()
 	f, err := r.agent.Fence(ctx, r.owner, nil)
 	if err != nil || !f.NoUntrackedWork || !f.OldRequestsFenced {
@@ -162,16 +180,15 @@ func TestServedAgentFollowsTheProtocol(t *testing.T) {
 	if _, err = r.agent.Cleanup(ctx, r.owner, l); !errors.Is(err, protocol.ErrFenced) {
 		t.Fatalf("old owner cleanup: %v", err)
 	}
-	p, err := r.agent.Cleanup(ctx, next, l)
-	if err != nil || !p.RegistrationAbsent || !p.NoFutureRegistration || !p.RuntimeExited || p.Owner != next {
-		t.Fatalf("%+v %v", p, err)
+	// Local cleanup completes, but the registration is never certified here:
+	// the durable agent refuses an incomplete exit proof, so the lease stays held.
+	for range 2 {
+		if _, err = r.agent.Cleanup(ctx, next, l); !errors.Is(err, protocol.ErrQuarantined) {
+			t.Fatalf("certified without a registration verdict: %v", err)
+		}
 	}
-	// The durable journal is replay-safe: the retired certificate is repeated.
-	if p2, err := r.agent.Cleanup(ctx, next, l); err != nil || p2 != p {
-		t.Fatalf("%+v %v", p2, err)
-	}
-	if _, err = r.agent.Configure(ctx, r.lease, strings.NewReader(canary)); err == nil {
-		t.Fatal("a cleaned key was configured again")
+	if st := r.docker.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
+		t.Fatalf("leftovers %+v", st)
 	}
 	for _, c := range r.docker.calls() {
 		for _, a := range c.Args {
@@ -180,26 +197,21 @@ func TestServedAgentFollowsTheProtocol(t *testing.T) {
 			}
 		}
 	}
-	if st := r.docker.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
-		t.Fatalf("leftovers %+v", st)
-	}
 }
 
-func TestServedAgentWithoutSettlerStaysQuarantined(t *testing.T) {
-	r := startRemote(t, nil)
-	ctx := context.Background()
-	if _, err := r.agent.Fence(ctx, r.owner, nil); err != nil {
+func TestServiceRefusesAnUnverifiedDaemon(t *testing.T) {
+	h := newHarness(t)
+	h.faults(fakeFaults{Rootful: true})
+	c := h.cfg
+	dir := t.TempDir()
+	ca := fixture.NewCA(t)
+	cert, key, caPath := ca.Write(t, dir, "agent", ca.Leaf(t, "agent.internal"))
+	c.Store.Path = filepath.Join(dir, "agent.db")
+	c.TLS = TLS{Cert: cert, Key: key, CA: caPath, PeerName: "supervisor.internal"}
+	if err := Provision(context.Background(), c, Options{Docker: h.cli}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.agent.Configure(ctx, r.lease, strings.NewReader(canary)); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if _, err := r.agent.Cleanup(ctx, r.owner, r.lease); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatalf("certified without GitHub: %v", err)
-		}
-	}
-	if st := r.docker.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
-		t.Fatalf("local cleanup should still be complete: %+v", st)
+	if _, err := Start(context.Background(), c, Options{Docker: h.cli}); err == nil {
+		t.Fatal("started against a rootful daemon")
 	}
 }

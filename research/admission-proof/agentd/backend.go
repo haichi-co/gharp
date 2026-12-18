@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,23 +17,19 @@ import (
 	"gharp.local/admissionproof/protocol"
 )
 
-// Settler is the one thing the agent cannot do itself: ask GitHub whether the
-// runner registration is gone and can never appear. It has no default; the
-// agent holds no GitHub credential. Without a Settler a cleanup that may have
-// seen a registration token is never certified and the lease stays quarantined.
-type Settler interface {
-	RegistrationSettled(context.Context, protocol.Lease) (absent, noFuture bool, err error)
-}
-
 // Backend implements protocol.Agent on the Docker CLI. Wrap it in a
 // protocol.DurableAgent: that supplies the journal, epoch ledger, lifetime lock
 // and the one-active-lease rule. The backend repeats the epoch and
 // one-at-a-time checks so that it is safe on its own.
+//
+// The backend never claims that a GitHub registration is absent or can never
+// appear (RegistrationAbsent and NoFutureRegistration stay false): it has no
+// GitHub credential, and that settlement belongs to the broker (#59). Cleanup
+// reports only local facts about the dedicated daemon.
 type Backend struct {
-	cfg     Config
-	docker  dockerRunner
-	settler Settler
-	log     *slog.Logger
+	cfg    Config
+	docker dockerRunner
+	log    *slog.Logger
 
 	mu      sync.Mutex
 	epoch   uint64
@@ -42,36 +40,56 @@ type Backend struct {
 // run is the in-memory view of the one active lease. It is lost on restart, and
 // everything that depends on it then falls back to the conservative answer.
 type run struct {
-	plan                         plan
-	lease                        protocol.Lease
-	delivered, configured, begun bool
+	plan              plan
+	cfgID, runID      string
+	configured, begun bool
+	// uncertain: a mutating Docker call failed or was cut short, so the daemon
+	// may still complete it later.
+	uncertain bool
 }
 
 type plan struct {
-	key                        protocol.Key
-	name, cfgName              string
-	repoURL, labels, runnerPin string
+	key           protocol.Key
+	name, cfgName string
+	repoURL       string
+	labels        string
 }
 
 var _ protocol.Agent = (*Backend)(nil)
 
 // NewBackend uses the Docker CLI named by the configuration.
-func NewBackend(c Config, s Settler, log *slog.Logger) *Backend {
-	return newBackend(c, newCLI(c.Docker), s, log)
+func NewBackend(c Config, log *slog.Logger) *Backend {
+	return newBackend(c, newCLI(c.Docker), log)
 }
 
-func newBackend(c Config, d dockerRunner, s Settler, log *slog.Logger) *Backend {
+func newBackend(c Config, d dockerRunner, log *slog.Logger) *Backend {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Backend{cfg: c, docker: d, settler: s, log: log, retired: map[string]bool{}}
+	return &Backend{cfg: c, docker: d, log: log, retired: map[string]bool{}}
 }
+
+const (
+	ownerLabel = "gharp.owner"
+	leaseLabel = "gharp.lease"
+	ownerValue = "gharp-agent"
+	cfgSuffix  = "-cfg"
+
+	// Formats shared with the fake daemon in tests; real Docker is host-only.
+	infoFormat      = `{{.ID}}|{{.DockerRootDir}}|{{json .SecurityOptions}}`
+	networkFormat   = `{{.Driver}}`
+	containerFormat = `{{.Id}}|{{.Name}}|{{index .Config.Labels "gharp.owner"}}|{{index .Config.Labels "gharp.lease"}}`
+	volumeFormat    = `{{.Name}}|{{.Driver}}|{{json .Options}}|{{index .Labels "gharp.owner"}}|{{index .Labels "gharp.lease"}}`
+	stateFormat     = `{{json .State}}`
+)
 
 var (
 	repoURL  = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$`)
 	ident    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	idLine   = regexp.MustCompile(`^GHARP_RUNNER_ID=([1-9][0-9]{0,17})$`)
-	cfgSufix = "-cfg"
+	hexID    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	volName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	daemonID = regexp.MustCompile(`^[A-Za-z0-9:_-]{8,128}$`)
 )
 
 // plan validates every value that will reach argv before any effect.
@@ -87,7 +105,7 @@ func (b *Backend) plan(l protocol.Lease) (plan, error) {
 	if m.Namespace != b.cfg.Namespace || q.Image != b.cfg.Image || l.Receipt.Image != b.cfg.Image || m2 == nil || m2[1] == "." || m2[1] == ".." || m2[2] == "." || m2[2] == ".." {
 		return p, protocol.ErrQuarantined
 	}
-	if q.RunnerName != q.ContainerName || !strings.HasPrefix(q.ContainerName, b.cfg.Namespace) || !objectName.MatchString(q.ContainerName) || len(q.ContainerName)+len(cfgSufix) > 128 {
+	if q.RunnerName != q.ContainerName || !strings.HasPrefix(q.ContainerName, b.cfg.Namespace) || !objectName.MatchString(q.ContainerName) || len(q.ContainerName)+len(cfgSuffix) > 128 {
 		return p, protocol.ErrQuarantined
 	}
 	parts := strings.Split(q.Labels, ",")
@@ -103,7 +121,11 @@ func (b *Backend) plan(l protocol.Lease) (plan, error) {
 	if err != nil || want != l.Receipt.LabelsDigest {
 		return p, protocol.ErrQuarantined
 	}
-	return plan{key: k, name: q.ContainerName, cfgName: q.ContainerName + cfgSufix, repoURL: q.RepoURL, labels: q.Labels}, nil
+	return plan{key: k, name: q.ContainerName, cfgName: q.ContainerName + cfgSuffix, repoURL: q.RepoURL, labels: q.Labels}, nil
+}
+
+func ownership(p plan) []string {
+	return []string{"--label", leaseLabel + "=" + p.key.LeaseID, "--label", ownerLabel + "=" + ownerValue}
 }
 
 // create builds the exact argv for one container. There is no host network, no
@@ -113,9 +135,9 @@ func (b *Backend) create(p plan, name, mode string, cfgPhase bool) []string {
 	a := []string{"create", "--name", name, "--pull", "never", "--restart", "no",
 		"--user", runnerUser, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true",
 		"--cpus", runnerCPUs, "--memory", runnerMemory, "--memory-swap", runnerMemory, "--pids-limit", runnerPIDs,
-		"--network", b.cfg.Docker.Network,
-		"--label", "gharp.agent=1", "--label", "gharp.lease=" + p.key.LeaseID, "--label", "gharp.request=" + p.key.RequestID,
-		"--mount", "type=volume,source=" + p.name + ",target=" + b.cfg.Runner.StateDir}
+		"--network", b.cfg.Docker.Network}
+	a = append(a, ownership(p)...)
+	a = append(a, "--mount", "type=volume,source="+p.name+",target="+b.cfg.Runner.StateDir)
 	for _, t := range b.cfg.Runner.Tmpfs {
 		exec := "noexec"
 		if t.Exec {
@@ -143,50 +165,161 @@ func (b *Backend) fenced(k protocol.Key) error {
 	return nil
 }
 
-func (b *Backend) listNames(ctx context.Context, args ...string) (map[string]bool, error) {
+// Verify is run before any effect: the daemon must be the dedicated rootless
+// one (data root, security options, remembered identity) and the dedicated
+// network must exist with the expected driver. Anything unreadable refuses.
+func (b *Backend) Verify(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.verify(ctx)
+}
+
+func (b *Backend) verify(ctx context.Context) error {
+	out, err := b.docker.Run(ctx, nil, "info", "--format", infoFormat)
+	if err != nil {
+		return protocol.ErrQuarantined
+	}
+	f := strings.Split(strings.TrimSpace(string(out)), "|")
+	var opts []string
+	if len(f) != 3 || !daemonID.MatchString(f[0]) || f[1] != b.cfg.DataRoot || json.Unmarshal([]byte(f[2]), &opts) != nil || !slices.Contains(opts, "name=rootless") {
+		return protocol.ErrQuarantined
+	}
+	out, err = b.docker.Run(ctx, nil, "network", "inspect", "--format", networkFormat, b.cfg.Docker.Network)
+	if err != nil || strings.TrimSpace(string(out)) != b.cfg.Docker.NetworkDriver {
+		return protocol.ErrQuarantined
+	}
+	return b.pin(f[0])
+}
+
+// pin remembers the daemon identity beside the journal on first use and
+// compares against it afterwards, so cleanup cannot silently address another
+// daemon behind the same socket path.
+func (b *Backend) pin(id string) error {
+	path := b.cfg.Store.Path + ".daemon"
+	switch have, err := os.ReadFile(path); {
+	case err == nil:
+		if strings.TrimSpace(string(have)) != id {
+			return protocol.ErrQuarantined
+		}
+		return nil
+	case !os.IsNotExist(err):
+		return protocol.ErrQuarantined
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return protocol.ErrQuarantined
+	}
+	_, err = f.WriteString(id + "\n")
+	if cerr := f.Close(); err != nil || cerr != nil {
+		_ = os.Remove(path)
+		return protocol.ErrQuarantined
+	}
+	return nil
+}
+
+// object is one container or volume on the dedicated daemon. A volume that is
+// not a plain local volume never carries an owner.
+type object struct{ id, name, owner, lease string }
+
+func (o object) ownedBy(lease string) bool {
+	return o.owner == ownerValue && o.lease == lease && lease != ""
+}
+
+type inventory struct{ containers, volumes []object }
+
+func (v inventory) all() []object { return append(slices.Clone(v.containers), v.volumes...) }
+
+// onlyOwnedBy reports whether the daemon holds nothing but this lease's objects.
+func (v inventory) onlyOwnedBy(lease string) bool {
+	return !slices.ContainsFunc(v.all(), func(o object) bool { return !o.ownedBy(lease) })
+}
+
+// lines splits complete output; an empty output has no lines.
+func lines(out []byte) []string {
+	var l []string
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		if t := strings.TrimRight(sc.Text(), "\r"); t != "" {
+			l = append(l, t)
+		}
+	}
+	return l
+}
+
+func (b *Backend) rows(ctx context.Context, want int, args ...string) ([][]string, error) {
 	out, err := b.docker.Run(ctx, nil, args...)
 	if err != nil {
 		return nil, protocol.ErrQuarantined
 	}
-	set := map[string]bool{}
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	for sc.Scan() {
-		for _, n := range strings.Split(strings.TrimSpace(sc.Text()), ",") {
-			if n = strings.TrimPrefix(strings.TrimSpace(n), "/"); n != "" {
-				set[n] = true
-			}
+	var rows [][]string
+	for _, l := range lines(out) {
+		f := strings.Split(l, "|")
+		if len(f) != want {
+			return nil, protocol.ErrQuarantined
+		}
+		rows = append(rows, f)
+	}
+	return rows, nil
+}
+
+// inventory lists everything on the daemon, by ID, with its labels. Output
+// that is truncated, malformed or inconsistent fails as a whole.
+func (b *Backend) inventory(ctx context.Context) (inventory, error) {
+	var v inventory
+	out, err := b.docker.Run(ctx, nil, "ps", "--all", "--quiet", "--no-trunc")
+	if err != nil {
+		return v, protocol.ErrQuarantined
+	}
+	ids := lines(out)
+	for i, id := range ids {
+		if !hexID.MatchString(id) || slices.Index(ids, id) != i {
+			return v, protocol.ErrQuarantined
 		}
 	}
-	return set, nil
-}
-func (b *Backend) containers(ctx context.Context) (map[string]bool, error) {
-	return b.listNames(ctx, "ps", "--all", "--no-trunc", "--format", "{{.Names}}")
-}
-func (b *Backend) volumes(ctx context.Context) (map[string]bool, error) {
-	return b.listNames(ctx, "volume", "ls", "--quiet")
-}
-
-type state struct {
-	Status    string
-	ExitCode  int
-	StartedAt string
-}
-
-func (s state) neverStarted() bool {
-	return s.Status == "created" && strings.HasPrefix(s.StartedAt, "0001-01-01")
-}
-func (b *Backend) inspect(ctx context.Context, name string) (state, error) {
-	var s state
-	out, err := b.docker.Run(ctx, nil, "container", "inspect", "--format", "{{json .State}}", name)
-	if err != nil || json.Unmarshal(out, &s) != nil {
-		return state{}, protocol.ErrQuarantined
+	if len(ids) > 0 {
+		rows, err := b.rows(ctx, 4, append([]string{"container", "inspect", "--format", containerFormat}, ids...)...)
+		if err != nil || len(rows) != len(ids) {
+			return v, protocol.ErrQuarantined
+		}
+		for _, r := range rows {
+			if !slices.Contains(ids, r[0]) {
+				return v, protocol.ErrQuarantined
+			}
+			v.containers = append(v.containers, object{r[0], strings.TrimPrefix(r[1], "/"), r[2], r[3]})
+		}
 	}
-	return s, nil
+	out, err = b.docker.Run(ctx, nil, "volume", "ls", "--quiet")
+	if err != nil {
+		return v, protocol.ErrQuarantined
+	}
+	names := lines(out)
+	for i, n := range names {
+		if !volName.MatchString(n) || slices.Index(names, n) != i {
+			return v, protocol.ErrQuarantined
+		}
+	}
+	if len(names) > 0 {
+		rows, err := b.rows(ctx, 5, append([]string{"volume", "inspect", "--format", volumeFormat}, names...)...)
+		if err != nil || len(rows) != len(names) {
+			return v, protocol.ErrQuarantined
+		}
+		for _, r := range rows {
+			if !slices.Contains(names, r[0]) {
+				return v, protocol.ErrQuarantined
+			}
+			o := object{id: r[0], name: r[0], owner: r[3], lease: r[4]}
+			if r[1] != "local" || (r[2] != "null" && r[2] != "{}") {
+				o.owner = "" // a host-backed or plugin volume is never ours
+			}
+			v.volumes = append(v.volumes, o)
+		}
+	}
+	return v, nil
 }
 
-// Fence records the owner epoch and inventories the daemon. Every container or
-// volume that does not belong to the named lease is untracked work; an
-// inventory that fails or names a stranger never certifies "no untracked work".
+// Fence records the owner epoch and inventories the daemon. Any object that is
+// not provably this lease's own is untracked work, so `NoUntrackedWork` is
+// false; an unreadable or inconsistent inventory is an error, never "empty".
 func (b *Backend) Fence(ctx context.Context, o protocol.Owner, l *protocol.Lease) (protocol.FenceProof, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -194,39 +327,54 @@ func (b *Backend) Fence(ctx context.Context, o protocol.Owner, l *protocol.Lease
 		return protocol.FenceProof{}, protocol.ErrFenced
 	}
 	b.epoch = o.Epoch
-	tracked := map[string]bool{}
+	lease := ""
 	switch {
-	case l != nil:
-		if p, err := b.plan(*l); err == nil {
-			tracked[p.name], tracked[p.cfgName] = true, true
-		}
-	case b.active != nil:
-		tracked[b.active.plan.name], tracked[b.active.plan.cfgName] = true, true
+	case l != nil && ident.MatchString(l.Key.LeaseID):
+		lease = l.Key.LeaseID
+	case l == nil && b.active != nil:
+		lease = b.active.plan.key.LeaseID
 	}
-	cs, err := b.containers(ctx)
+	if err := b.verify(ctx); err != nil {
+		return protocol.FenceProof{}, err
+	}
+	inv, err := b.inventory(ctx)
 	if err != nil {
 		return protocol.FenceProof{}, err
 	}
-	vs, err := b.volumes(ctx)
-	if err != nil {
-		return protocol.FenceProof{}, err
-	}
-	clean := true
-	for n := range cs {
-		clean = clean && tracked[n]
-	}
-	for n := range vs {
-		clean = clean && tracked[n]
-	}
+	clean := inv.onlyOwnedBy(lease)
 	b.log.Info("fence", "epoch", o.Epoch, "untracked", !clean)
 	return protocol.FenceProof{Owner: o, OldRequestsFenced: true, NoUntrackedWork: clean}, nil
+}
+
+// effect runs one mutating call; a failure leaves the outcome uncertain.
+func (b *Backend) effect(ctx context.Context, r *run, stdin io.Reader, args ...string) ([]byte, error) {
+	out, err := b.docker.Run(ctx, stdin, args...)
+	if err != nil {
+		r.uncertain = true
+		return nil, protocol.ErrQuarantined
+	}
+	return out, nil
+}
+
+func (b *Backend) created(ctx context.Context, r *run, args []string) (string, error) {
+	out, err := b.effect(ctx, r, nil, args...)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(out))
+	if !hexID.MatchString(id) {
+		r.uncertain = true
+		return "", protocol.ErrQuarantined
+	}
+	return id, nil
 }
 
 // Configure registers the ephemeral runner in a configure-only container whose
 // stdin carries the token. The token is copied once into a private buffer that
 // is wiped on return; it is never an argument, an environment variable, a file
 // or a log value. The container then exits and is removed; the registration
-// lives only in the lease's volume.
+// lives only in the lease's volume. The daemon must be empty before the first
+// creation, so no stranger's object can be reused or adopted.
 func (b *Backend) Configure(ctx context.Context, l protocol.Lease, input io.Reader) (protocol.BootstrapProof, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -250,42 +398,65 @@ func (b *Backend) Configure(ctx context.Context, l protocol.Lease, input io.Read
 	}
 	line := append(append(make([]byte, 0, len(token)+1), token...), '\n')
 	defer wipe(line)
-	r := &run{plan: p, lease: l}
+	if err = b.verify(ctx); err != nil {
+		return protocol.BootstrapProof{}, err
+	}
+	inv, err := b.inventory(ctx)
+	if err != nil || len(inv.all()) != 0 {
+		return protocol.BootstrapProof{}, protocol.ErrQuarantined
+	}
+	r := &run{plan: p}
 	b.active = r
-	if _, err = b.docker.Run(ctx, nil, "volume", "create", "--label", "gharp.agent=1", "--label", "gharp.request="+p.key.RequestID, p.name); err != nil {
+	if _, err = b.effect(ctx, r, nil, "volume", "create", "--driver", "local", "--label", leaseLabel+"="+p.key.LeaseID, "--label", ownerLabel+"="+ownerValue, p.name); err != nil {
+		return protocol.BootstrapProof{}, err
+	}
+	// Docker returns an existing volume of that name without error: read it back.
+	if inv, err = b.inventory(ctx); err != nil || len(inv.containers) != 0 || len(inv.volumes) != 1 || !inv.volumes[0].ownedBy(p.key.LeaseID) || inv.volumes[0].name != p.name {
+		r.uncertain = true
 		return protocol.BootstrapProof{}, protocol.ErrQuarantined
 	}
-	if _, err = b.docker.Run(ctx, nil, b.create(p, p.cfgName, "configure", true)...); err != nil {
-		return protocol.BootstrapProof{}, protocol.ErrQuarantined
+	if r.cfgID, err = b.created(ctx, r, b.create(p, p.cfgName, "configure", true)); err != nil {
+		return protocol.BootstrapProof{}, err
 	}
-	// From here the token may be in the daemon and a registration may follow.
-	r.delivered = true
-	out, err := b.docker.Run(ctx, bytes.NewReader(line), "start", "--attach", "--interactive", p.cfgName)
+	out, err := b.effect(ctx, r, bytes.NewReader(line), "start", "--attach", "--interactive", r.cfgID)
 	defer wipe(out)
 	if err != nil {
-		return protocol.BootstrapProof{}, protocol.ErrQuarantined
+		return protocol.BootstrapProof{}, err
 	}
 	id, ok := runnerID(out)
-	st, err := b.inspect(ctx, p.cfgName)
+	st, err := b.inspect(ctx, r.cfgID)
 	if !ok || err != nil || st.Status != "exited" || st.ExitCode != 0 {
 		return protocol.BootstrapProof{}, protocol.ErrQuarantined
 	}
-	if _, err = b.docker.Run(ctx, nil, "rm", "--volumes", p.cfgName); err != nil {
-		return protocol.BootstrapProof{}, protocol.ErrQuarantined
+	if _, err = b.effect(ctx, r, nil, "rm", "--volumes", r.cfgID); err != nil {
+		return protocol.BootstrapProof{}, err
 	}
 	r.configured = true
 	b.log.Info("configured", "request", p.key.RequestID, "runner", id)
 	return protocol.BootstrapProof{Key: l.Key, RunnerID: id, ProcessExited: true, InputClosed: true, TokenRemoved: true, ListenerNotStarted: true}, nil
 }
 
+type state struct {
+	Status   string
+	ExitCode int
+}
+
+func (b *Backend) inspect(ctx context.Context, id string) (state, error) {
+	var s state
+	out, err := b.docker.Run(ctx, nil, "container", "inspect", "--format", stateFormat, id)
+	if err != nil || json.Unmarshal(out, &s) != nil {
+		return state{}, protocol.ErrQuarantined
+	}
+	return s, nil
+}
+
 // runnerID accepts exactly one GHARP_RUNNER_ID line and ignores all other
-// output, which is never logged.
+// output, which is never logged. Truncated output never reaches here.
 func runnerID(out []byte) (int64, bool) {
 	var id int64
 	n := 0
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	for sc.Scan() {
-		if m := idLine.FindStringSubmatch(strings.TrimSpace(sc.Text())); m != nil {
+	for _, l := range lines(out) {
+		if m := idLine.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
 			id, _ = strconv.ParseInt(m[1], 10, 64)
 			n++
 		}
@@ -303,17 +474,24 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 		return err
 	}
 	r := b.active
-	if r == nil || r.plan.key != k || !r.configured || r.begun {
+	if r == nil || r.plan.key != k || !r.configured || r.begun || r.uncertain {
 		return protocol.ErrReplay
 	}
+	if err := b.verify(ctx); err != nil {
+		return err
+	}
+	inv, err := b.inventory(ctx)
+	if err != nil || len(inv.containers) != 0 || !inv.onlyOwnedBy(k.LeaseID) {
+		return protocol.ErrQuarantined
+	}
 	r.begun = true
-	if _, err := b.docker.Run(ctx, nil, b.create(r.plan, r.plan.name, "listen", false)...); err != nil {
-		return protocol.ErrQuarantined
+	if r.runID, err = b.created(ctx, r, b.create(r.plan, r.plan.name, "listen", false)); err != nil {
+		return err
 	}
-	if _, err := b.docker.Run(ctx, nil, "start", r.plan.name); err != nil {
-		return protocol.ErrQuarantined
+	if _, err = b.effect(ctx, r, nil, "start", r.runID); err != nil {
+		return err
 	}
-	st, err := b.inspect(ctx, r.plan.name)
+	st, err := b.inspect(ctx, r.runID)
 	if err != nil || (st.Status != "running" && st.Status != "exited") {
 		return protocol.ErrQuarantined
 	}
@@ -321,10 +499,12 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 	return nil
 }
 
-// Cleanup removes every container and volume of the lease, then proves absence
-// by inventory. Each removal is retried safely: a missing object is success
-// only if the inventory agrees, and any CLI error that leaves the object in
-// place, or an inventory that cannot be read, keeps the lease.
+// Cleanup removes this lease's own containers and volumes, by ID and only when
+// inspected as carrying this lease's labels, then requires a complete and empty
+// inventory: a stranger, a leftover anonymous volume or another lease's object
+// is never deleted and keeps the lease. It reports local facts only; the
+// registration fields stay false (see Backend), and StartsSettled is true only
+// if this process saw every effect of the lease succeed.
 func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -338,48 +518,34 @@ func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Leas
 	if b.active != nil && b.active.plan.key != p.key {
 		return protocol.ExitProof{}, protocol.ErrQuarantined
 	}
-	before, err := b.containers(ctx)
+	if err = b.verify(ctx); err != nil {
+		return protocol.ExitProof{}, err
+	}
+	inv, err := b.inventory(ctx)
 	if err != nil {
 		return protocol.ExitProof{}, err
 	}
-	// A configure container that never started cannot have delivered a token.
-	never := b.active != nil && !b.active.delivered
-	if !never && before[p.cfgName] && !before[p.name] {
-		if st, e := b.inspect(ctx, p.cfgName); e == nil && st.neverStarted() {
-			never = true
+	for _, c := range inv.containers {
+		if c.ownedBy(p.key.LeaseID) {
+			// Results are ignored on purpose: the inventory below is the verdict.
+			_, _ = b.docker.Run(ctx, nil, "stop", "--time", "5", c.id)
+			_, _ = b.docker.Run(ctx, nil, "rm", "--force", "--volumes", c.id)
 		}
 	}
-	for _, n := range []string{p.name, p.cfgName} {
-		// Results are ignored on purpose: the inventory below is the verdict.
-		_, _ = b.docker.Run(ctx, nil, "stop", "--time", "5", n)
-		_, _ = b.docker.Run(ctx, nil, "rm", "--force", "--volumes", n)
+	for _, v := range inv.volumes {
+		if v.ownedBy(p.key.LeaseID) {
+			_, _ = b.docker.Run(ctx, nil, "volume", "rm", "--force", v.name)
+		}
 	}
-	_, _ = b.docker.Run(ctx, nil, "volume", "rm", "--force", p.name)
-	cs, err := b.containers(ctx)
-	if err != nil {
+	if inv, err = b.inventory(ctx); err != nil {
 		return protocol.ExitProof{}, err
 	}
-	vs, err := b.volumes(ctx)
-	if err != nil {
-		return protocol.ExitProof{}, err
-	}
-	if cs[p.name] || cs[p.cfgName] || vs[p.name] {
+	if len(inv.all()) != 0 {
 		return protocol.ExitProof{}, protocol.ErrQuarantined
 	}
-	absent, noFuture := never, never
-	if !never {
-		if b.settler == nil {
-			// The registration may exist or appear later. Only GitHub can say.
-			b.log.Warn("registration not settled", "request", p.key.RequestID)
-			return protocol.ExitProof{}, protocol.ErrQuarantined
-		}
-		var e error
-		if absent, noFuture, e = b.settler.RegistrationSettled(ctx, l); e != nil || !absent || !noFuture {
-			return protocol.ExitProof{}, protocol.ErrQuarantined
-		}
-	}
+	settled := b.active != nil && !b.active.uncertain
 	b.retired[p.key.RequestID] = true
 	b.active = nil
-	b.log.Info("cleaned", "request", p.key.RequestID, "never_delivered", never)
-	return protocol.ExitProof{Owner: o, LeaseID: p.key.LeaseID, RequestID: p.key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true, RegistrationAbsent: absent, NoFutureRegistration: noFuture}, nil
+	b.log.Info("cleaned", "request", p.key.RequestID, "settled", settled)
+	return protocol.ExitProof{Owner: o, LeaseID: p.key.LeaseID, RequestID: p.key.RequestID, StartsSettled: settled, RuntimeExited: settled, BootstrapExited: settled}, nil
 }

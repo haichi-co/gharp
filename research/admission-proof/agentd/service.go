@@ -17,14 +17,16 @@ import (
 	"gharp.local/admissionproof/protocol"
 )
 
-// effectTimeout bounds every protocol call. The broker's client gives up after
-// 30 seconds, so the agent stops first and reports quarantine, not silence.
+// effectTimeout bounds each protocol call's context. The broker's client gives
+// up after 30 seconds, so the agent normally answers first. It is not a hard
+// guarantee: after cancellation the Docker child may take up to 5 more seconds
+// to be reaped and the journal write has its own timeout, so a slow call can
+// outlast the broker's patience. The broker then treats it as quarantined.
 const effectTimeout = 25 * time.Second
 
 // Options are the injection points of tests and of a future settlement source.
 type Options struct {
-	Log     io.Writer
-	Settler Settler
+	Log io.Writer
 	// Docker replaces the CLI; production leaves it nil.
 	Docker dockerRunner
 }
@@ -42,9 +44,9 @@ func Provision(ctx context.Context, c Config, o Options) error {
 func newBackendFor(c Config, o Options) *Backend {
 	log := slog.New(slog.NewTextHandler(orDiscard(o.Log), nil))
 	if o.Docker != nil {
-		return newBackend(c, o.Docker, o.Settler, log)
+		return newBackend(c, o.Docker, log)
 	}
-	return NewBackend(c, o.Settler, log)
+	return NewBackend(c, log)
 }
 
 func orDiscard(w io.Writer) io.Writer {
@@ -76,7 +78,15 @@ func Start(ctx context.Context, c Config, o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	agent, err := protocol.OpenAgent(ctx, c.Store.Path, c.Store.ID, c.Policy(), newBackendFor(c, o), time.Now, effectTimeout)
+	backend := newBackendFor(c, o)
+	// Refuse to start against anything but the dedicated daemon.
+	vctx, cancel := context.WithTimeout(ctx, effectTimeout)
+	defer cancel()
+	if err = backend.Verify(vctx); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	agent, err := protocol.OpenAgent(ctx, c.Store.Path, c.Store.ID, c.Policy(), backend, time.Now, effectTimeout)
 	if err != nil {
 		_ = lock.Close()
 		return nil, err

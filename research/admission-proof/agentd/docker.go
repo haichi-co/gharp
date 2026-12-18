@@ -42,12 +42,17 @@ func newCLI(d Docker) *cli {
 }
 
 type limitedBuffer struct {
-	buf bytes.Buffer
-	n   int
+	buf  bytes.Buffer
+	n    int
+	over bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if room := l.n - l.buf.Len(); room > 0 {
+	room := l.n - l.buf.Len()
+	if len(p) > room {
+		l.over = true
+	}
+	if room > 0 {
 		l.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
@@ -62,7 +67,8 @@ func (c *cli) Run(ctx context.Context, stdin io.Reader, args ...string) ([]byte,
 	// stderr is dropped: it can echo input and its text is never a verdict.
 	cmd.Stderr = io.Discard
 	cmd.WaitDelay = 5 * time.Second
-	if err := cmd.Run(); err != nil {
+	// A truncated listing is never a complete one: treat it as failure.
+	if err := cmd.Run(); err != nil || out.over {
 		clear(out.buf.Bytes())
 		return nil, errDocker
 	}

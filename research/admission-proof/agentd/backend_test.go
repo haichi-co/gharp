@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,7 @@ const (
 	canary    = "AAAA-synthetic-registration-token-canary"
 	testImage = "ghcr.io/example/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	namespace = "gharp-pilot-"
+	dataRoot  = "/srv/gharp-pilot/docker"
 )
 
 var testLabels = []string{"pilot", "linux", "self-hosted"}
@@ -28,6 +30,7 @@ type harness struct {
 	t     *testing.T
 	dir   string
 	cfg   Config
+	cli   *cli
 	b     *Backend
 	lease protocol.Lease
 	owner protocol.Owner
@@ -37,11 +40,21 @@ func testConfig(docker string) Config {
 	var c Config
 	c.Store.Path, c.Store.ID = "/var/lib/gharp-agent/agent.db", "agent-1"
 	c.BrokerStoreID, c.Namespace, c.Image, c.Labels = "broker-1", namespace, testImage, testLabels
+	c.DataRoot = dataRoot
 	c.Listen = "127.0.0.1:8445"
 	c.TLS = TLS{Cert: "/c", Key: "/k", CA: "/ca", PeerName: "supervisor.internal"}
-	c.Docker = Docker{Path: docker, Host: "unix:///run/user/995/docker.sock", Network: "gharp-jobs"}
+	c.Docker = Docker{Path: docker, UID: 995, Host: "unix:///run/user/995/docker.sock", Network: "gharp-jobs"}
 	c.applyDefaults()
 	return c
+}
+
+// testCLI is the production CLI with one test-only addition: the fake child is
+// a race-instrumented test binary, whose default exit delay would otherwise
+// make every invocation slow. Production keeps its rebuilt environment.
+func testCLI(c Config) *cli {
+	x := newCLI(c.Docker)
+	x.env = append(x.env, "GORACE=atexit_sleep_ms=0")
+	return x
 }
 
 func testLease(job int64, name string, epoch uint64, request string) protocol.Lease {
@@ -72,19 +85,41 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	h := &harness{t: t, dir: dir, cfg: testConfig(path)}
+	h.cfg.Store.Path = filepath.Join(dir, "agent.db")
 	if err = h.cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
-	h.b = NewBackend(h.cfg, nil, nil)
+	h.restart()
 	h.lease = testLease(4, namespace+"4-1234abcd", 1, "request-1")
 	h.owner = protocol.Owner{StoreID: "broker-1", Epoch: 1}
 	return h
+}
+
+// restart models a new agent process: all in-memory state is gone.
+func (h *harness) restart() {
+	h.cli = testCLI(h.cfg)
+	h.b = newBackend(h.cfg, h.cli, nil)
 }
 
 func (h *harness) faults(f fakeFaults) {
 	h.t.Helper()
 	b, _ := json.Marshal(f)
 	if err := os.WriteFile(filepath.Join(h.dir, "faults.json"), b, 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) seed(f func(*fakeState)) {
+	h.t.Helper()
+	var st fakeState
+	if b, err := os.ReadFile(filepath.Join(h.dir, "state.json")); err == nil {
+		if err = json.Unmarshal(b, &st); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	f(&st)
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(h.dir, "state.json"), b, 0o600); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -112,9 +147,23 @@ func (h *harness) calls() []fakeCall {
 	return out
 }
 
+// mutating returns the calls that can change the daemon.
+func (h *harness) mutating() []fakeCall {
+	var out []fakeCall
+	for _, c := range h.calls() {
+		switch sub := c.Args[0]; {
+		case sub == "create" || sub == "start" || sub == "stop" || sub == "rm":
+			out = append(out, c)
+		case sub == "volume" && (c.Args[1] == "create" || c.Args[1] == "rm"):
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func (h *harness) state() fakeState {
 	h.t.Helper()
-	st := fakeState{Containers: map[string]*fakeContainer{}}
+	var st fakeState
 	if b, err := os.ReadFile(filepath.Join(h.dir, "state.json")); err == nil {
 		if err = json.Unmarshal(b, &st); err != nil {
 			h.t.Fatal(err)
@@ -142,31 +191,36 @@ func (h *harness) mark() int { return len(h.calls()) }
 
 func joined(c fakeCall) string { return strings.Join(c.Args, " ") }
 
+func owned(lease string) map[string]string {
+	return map[string]string{ownerLabel: ownerValue, leaseLabel: lease}
+}
+
 func TestLifecycleExactArgvAndTokenIsolation(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "tcp://evil.example:2375")
 	t.Setenv("GITHUB_TOKEN", "ghp_environment_secret")
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	h := newHarness(t)
 	h.fence()
-	proofB := h.configure()
-	if proofB.RunnerID != 4242 || proofB.Key != h.lease.Key || !proofB.ProcessExited || !proofB.InputClosed || !proofB.TokenRemoved || !proofB.ListenerNotStarted {
-		t.Fatalf("bootstrap proof %+v", proofB)
+	b := h.configure()
+	if b.RunnerID != 4242 || b.Key != h.lease.Key || !b.ProcessExited || !b.InputClosed || !b.TokenRemoved || !b.ListenerNotStarted {
+		t.Fatalf("bootstrap proof %+v", b)
 	}
 	if err := h.b.Start(context.Background(), h.lease.Key); err != nil {
 		t.Fatal(err)
 	}
-	h.lease.RunnerID = proofB.RunnerID
-	exit, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
-	if err == nil {
-		t.Fatalf("cleanup without a settlement source must not certify: %+v", exit)
+	p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
+	want := protocol.ExitProof{Owner: h.owner, LeaseID: h.lease.Key.LeaseID, RequestID: h.lease.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true}
+	if err != nil || p != want || p.RegistrationAbsent || p.NoFutureRegistration {
+		t.Fatalf("cleanup %+v %v", p, err)
 	}
 	name, cfg := namespace+"4-1234abcd", namespace+"4-1234abcd-cfg"
+	id1, id2 := strings.Repeat("0", 63)+"1", strings.Repeat("0", 63)+"2"
 	common := func(n string) []string {
 		return []string{"create", "--name", n, "--pull", "never", "--restart", "no",
 			"--user", "1001:1001", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true",
 			"--cpus", "1", "--memory", "3g", "--memory-swap", "3g", "--pids-limit", "512",
 			"--network", "gharp-jobs",
-			"--label", "gharp.agent=1", "--label", "gharp.lease=lease-request-1", "--label", "gharp.request=request-1",
+			"--label", "gharp.lease=lease-request-1", "--label", "gharp.owner=gharp-agent",
 			"--mount", "type=volume,source=" + name + ",target=/runner-state",
 			"--tmpfs", "/actions-runner/_diag:rw,nosuid,nodev,noexec,size=32m,uid=1001,gid=1001,mode=0700",
 			"--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700",
@@ -175,35 +229,31 @@ func TestLifecycleExactArgvAndTokenIsolation(t *testing.T) {
 	wantCfg := append(common(cfg), "--interactive", "--log-driver", "none", "--entrypoint", "/gharp/entrypoint", testImage, "configure", "--state-dir", "/runner-state",
 		"--url", "https://github.com/acme/widgets", "--name", name, "--labels", "pilot,linux,self-hosted")
 	wantRun := append(common(name), "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=1", "--entrypoint", "/gharp/entrypoint", testImage, "listen", "--state-dir", "/runner-state")
-	want := [][]string{
-		{"ps", "--all", "--no-trunc", "--format", "{{.Names}}"}, {"volume", "ls", "--quiet"}, // fence
-		{"volume", "create", "--label", "gharp.agent=1", "--label", "gharp.request=request-1", name},
+	wantMut := [][]string{
+		{"volume", "create", "--driver", "local", "--label", "gharp.lease=lease-request-1", "--label", "gharp.owner=gharp-agent", name},
 		wantCfg,
-		{"start", "--attach", "--interactive", cfg},
-		{"container", "inspect", "--format", "{{json .State}}", cfg},
-		{"rm", "--volumes", cfg},
+		{"start", "--attach", "--interactive", id1},
+		{"rm", "--volumes", id1},
 		wantRun,
-		{"start", name},
-		{"container", "inspect", "--format", "{{json .State}}", name},
-		{"ps", "--all", "--no-trunc", "--format", "{{.Names}}"}, // cleanup inventory
-		{"stop", "--time", "5", name}, {"rm", "--force", "--volumes", name},
-		{"stop", "--time", "5", cfg}, {"rm", "--force", "--volumes", cfg},
+		{"start", id2},
+		{"stop", "--time", "5", id2}, {"rm", "--force", "--volumes", id2},
 		{"volume", "rm", "--force", name},
-		{"ps", "--all", "--no-trunc", "--format", "{{.Names}}"}, {"volume", "ls", "--quiet"},
 	}
-	calls := h.calls()
-	if len(calls) != len(want) {
-		for _, c := range calls {
+	mut := h.mutating()
+	if len(mut) != len(wantMut) {
+		for _, c := range mut {
 			t.Log(joined(c))
 		}
-		t.Fatalf("got %d calls, want %d", len(calls), len(want))
+		t.Fatalf("got %d mutating calls, want %d", len(mut), len(wantMut))
 	}
-	allowedEnv := map[string]bool{"DOCKER_HOST": true, "DOCKER_CONFIG": true, "PATH": true, "SYSTEMROOT": true, "TMPDIR": true, "TEMP": true}
-	stdinCalls := 0
-	for i, c := range calls {
-		if !slices.Equal(c.Args, want[i]) {
-			t.Errorf("call %d:\n got %q\nwant %q", i, c.Args, want[i])
+	for i, c := range mut {
+		if !slices.Equal(c.Args, wantMut[i]) {
+			t.Errorf("mutating call %d:\n got %q\nwant %q", i, c.Args, wantMut[i])
 		}
+	}
+	allowedEnv := map[string]bool{"DOCKER_HOST": true, "DOCKER_CONFIG": true, "PATH": true, "SYSTEMROOT": true, "TMPDIR": true, "TEMP": true, "GORACE": true}
+	stdinCalls := 0
+	for i, c := range h.calls() {
 		for _, a := range c.Args {
 			if strings.Contains(a, canary) {
 				t.Errorf("token in argv of call %d", i)
@@ -217,230 +267,296 @@ func TestLifecycleExactArgvAndTokenIsolation(t *testing.T) {
 			if k == "DOCKER_HOST" && v != "unix:///run/user/995/docker.sock" {
 				t.Errorf("DOCKER_HOST %q", v)
 			}
-		}
-		for _, e := range c.Env {
-			if k, _, _ := strings.Cut(e, "="); !allowedEnv[strings.ToUpper(k)] {
+			if !allowedEnv[strings.ToUpper(k)] {
 				t.Errorf("unexpected environment variable %q", k)
 			}
 		}
 		if c.Stdin != "" {
 			stdinCalls++
-			if i != 4 || c.Stdin != canary+"\n" {
-				t.Errorf("stdin on call %d: %q", i, c.Stdin)
+			if c.Args[0] != "start" || c.Stdin != canary+"\n" {
+				t.Errorf("stdin on call %q: %q", c.Args, c.Stdin)
+			}
+		}
+		all := " " + joined(c) + " "
+		for _, bad := range []string{"--privileged", "docker.sock", "--network host", "--net host", "--pid host", "--ipc host", "--userns", "--device", " --volume ", " -v ", "--env", " -e ", "--env-file", "--publish", "type=bind", "--cap-add", "seccomp=unconfined", "--entrypoint /bin/sh"} {
+			if strings.Contains(all, bad) {
+				t.Errorf("forbidden %q in %q", bad, all)
 			}
 		}
 	}
 	if stdinCalls != 1 {
 		t.Fatalf("token reached %d stdin streams", stdinCalls)
 	}
-	for _, c := range calls {
-		all := " " + joined(c) + " "
-		for _, bad := range []string{"--privileged", "docker.sock", "--network host", "--net host", "--pid host", "--ipc host", "--userns", "--device", " --volume ", " -v ", "--env", " -e ", "--env-file", "--publish", "type=bind", "--cap-add", "--security-opt seccomp=unconfined", "--entrypoint /bin/sh"} {
-			if strings.Contains(all, bad) {
-				t.Errorf("forbidden %q in %q", bad, all)
-			}
-		}
-	}
-	// The files the harness owns hold no token either.
-	entries, _ := os.ReadDir(h.dir)
-	for _, e := range entries {
-		if b, err := os.ReadFile(filepath.Join(h.dir, e.Name())); err == nil && e.Name() != filepath.Base(h.cfg.Docker.Path) && strings.Contains(string(b), canary) && e.Name() != "calls.jsonl" {
-			t.Errorf("token in %s", e.Name())
-		}
-	}
 }
 
-func TestCleanupIsIdempotentAndNeedsSettlement(t *testing.T) {
+// The agent never claims registration facts, however clean the daemon looks.
+func TestCleanupReportsOnlyLocalFacts(t *testing.T) {
 	h := newHarness(t)
 	h.fence()
 	h.configure()
-	if err := h.b.Start(context.Background(), h.lease.Key); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatalf("an unsettled registration was certified: %v", err)
+	for i := range 2 {
+		p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
+		if err != nil || p.RegistrationAbsent || p.NoFutureRegistration {
+			t.Fatalf("%+v %v", p, err)
+		}
+		if p.StartsSettled != (i == 0) {
+			t.Fatalf("round %d: StartsSettled %v", i, p.StartsSettled)
 		}
 		if st := h.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
 			t.Fatalf("local cleanup incomplete: %+v", st)
 		}
 	}
-	// One-at-a-time still holds: the quarantined lease keeps the slot.
-	if _, err := h.b.Configure(context.Background(), testLease(5, namespace+"5-1234abcd", 1, "request-2"), strings.NewReader(canary)); !errors.Is(err, protocol.ErrBusy) {
-		t.Fatalf("second configure: %v", err)
-	}
-	h.b.settler = settleStub{absent: true, noFuture: false}
-	if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
-		t.Fatalf("future registration not excluded: %v", err)
-	}
-	h.b.settler = settleStub{absent: true, noFuture: true}
-	p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
-	want := protocol.ExitProof{Owner: h.owner, LeaseID: h.lease.Key.LeaseID, RequestID: h.lease.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true, RegistrationAbsent: true, NoFutureRegistration: true}
-	if err != nil || p != want {
-		t.Fatalf("proof %+v %v", p, err)
-	}
-	// Repeating after success is harmless and still certified.
-	if p, err = h.b.Cleanup(context.Background(), h.owner, h.lease); err != nil || p != want {
-		t.Fatalf("repeat %+v %v", p, err)
-	}
-	if _, err = h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrReplay) {
+	if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrReplay) {
 		t.Fatalf("a cleaned key must stay fenced: %v", err)
 	}
-	// Now a new lease may run.
 	h.lease = testLease(5, namespace+"5-1234abcd", 1, "request-2")
 	h.configure()
 }
 
-type settleStub struct {
-	absent, noFuture bool
-	err              error
+func TestUncertainEffectsAreNeverReportedSettled(t *testing.T) {
+	for _, sub := range []string{"volume create", "create", "start"} {
+		t.Run(sub, func(t *testing.T) {
+			h := newHarness(t)
+			h.fence()
+			// The CLI "fails" but the daemon completes the request anyway.
+			h.faults(fakeFaults{EffectThenFail: []string{sub}})
+			if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrQuarantined) {
+				t.Fatal(err)
+			}
+			h.faults(fakeFaults{})
+			p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
+			if err != nil || p.StartsSettled || p.RuntimeExited || p.BootstrapExited || p.RegistrationAbsent || p.NoFutureRegistration {
+				t.Fatalf("%+v %v", p, err)
+			}
+			if st := h.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
+				t.Fatalf("leftovers %+v", st)
+			}
+		})
+	}
+	t.Run("restart", func(t *testing.T) {
+		h := newHarness(t)
+		h.fence()
+		h.configure()
+		h.restart()
+		if _, err := h.b.Fence(context.Background(), h.owner, &h.lease); err != nil {
+			t.Fatal(err)
+		}
+		p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
+		if err != nil || p.StartsSettled || p.RegistrationAbsent || p.NoFutureRegistration {
+			t.Fatalf("%+v %v", p, err)
+		}
+	})
 }
 
-func (s settleStub) RegistrationSettled(context.Context, protocol.Lease) (bool, bool, error) {
-	return s.absent, s.noFuture, s.err
+func TestDaemonIdentityIsVerifiedBeforeEffects(t *testing.T) {
+	for name, f := range map[string]fakeFaults{
+		"other data root":   {DataRoot: "/var/lib/docker"},
+		"rootful":           {Rootful: true},
+		"network driver":    {NetDriver: "macvlan"},
+		"missing network":   {NoNetwork: true},
+		"unreadable daemon": {FailAll: true},
+		"bad info":          {DaemonID: "x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.faults(f)
+			if _, err := h.b.Fence(context.Background(), h.owner, nil); !errors.Is(err, protocol.ErrQuarantined) {
+				t.Fatal(err)
+			}
+			if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); err == nil {
+				t.Fatal("configured against an unverified daemon")
+			}
+			if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); err == nil {
+				t.Fatal("cleaned an unverified daemon")
+			}
+			if len(h.mutating()) != 0 {
+				t.Fatal("an unverified daemon was changed")
+			}
+			for _, c := range h.calls() {
+				if c.Args[0] != "info" && c.Args[0] != "network" {
+					t.Fatalf("call %q before verification", c.Args)
+				}
+			}
+		})
+	}
+	t.Run("pinned identity", func(t *testing.T) {
+		h := newHarness(t)
+		h.fence()
+		h.restart()
+		h.faults(fakeFaults{DaemonID: "daemon-bbbb-2222"})
+		if _, err := h.b.Fence(context.Background(), h.owner, nil); !errors.Is(err, protocol.ErrQuarantined) {
+			t.Fatalf("a different daemon behind the same socket: %v", err)
+		}
+		h.faults(fakeFaults{})
+		h.fence()
+	})
 }
 
-func TestSettlerErrorKeepsLease(t *testing.T) {
+func TestOwnershipIsByLabelNotByName(t *testing.T) {
+	name, cfg := namespace+"4-1234abcd", namespace+"4-1234abcd-cfg"
+	cases := map[string]func(*fakeState){
+		"stranger container, expected name": func(s *fakeState) {
+			s.Containers = append(s.Containers, &fakeContainer{ID: strings.Repeat("e", 64), Name: cfg, Status: "exited"})
+		},
+		"stranger volume, expected name": func(s *fakeState) {
+			s.Volumes = append(s.Volumes, &fakeVolume{Name: name, Driver: "local"})
+		},
+		"labelled volume with host-backed options": func(s *fakeState) {
+			s.Volumes = append(s.Volumes, &fakeVolume{Name: name, Driver: "local", Options: map[string]string{"type": "none", "device": "/etc", "o": "bind"}, Labels: owned("lease-request-1")})
+		},
+		"labelled volume with another driver": func(s *fakeState) {
+			s.Volumes = append(s.Volumes, &fakeVolume{Name: name, Driver: "plugin", Labels: owned("lease-request-1")})
+		},
+		"other lease's labelled container": func(s *fakeState) {
+			s.Containers = append(s.Containers, &fakeContainer{ID: strings.Repeat("d", 64), Name: "other", Labels: owned("lease-other"), Status: "running"})
+		},
+		"anonymous volume": func(s *fakeState) {
+			s.Volumes = append(s.Volumes, &fakeVolume{Name: strings.Repeat("c", 64), Driver: "local"})
+		},
+	}
+	for name, seed := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.seed(seed)
+			before := h.state()
+			p, err := h.b.Fence(context.Background(), h.owner, &h.lease)
+			if err != nil || p.NoUntrackedWork || !p.OldRequestsFenced {
+				t.Fatalf("fence %+v %v", p, err)
+			}
+			if _, err = h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrQuarantined) {
+				t.Fatalf("configure: %v", err)
+			}
+			if _, err = h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
+				t.Fatalf("cleanup: %v", err)
+			}
+			if len(h.mutating()) != 0 {
+				t.Fatalf("acted on a stranger: %q", h.mutating())
+			}
+			after := h.state()
+			if len(after.Containers) != len(before.Containers) || len(after.Volumes) != len(before.Volumes) {
+				t.Fatal("a stranger was deleted")
+			}
+		})
+	}
+}
+
+func TestStaleFenceInventoryDoesNotAdmitConfigure(t *testing.T) {
 	h := newHarness(t)
-	h.b.settler = settleStub{err: errors.New("github down")}
+	h.fence() // the daemon was empty here
+	h.seed(func(s *fakeState) {
+		// A same-named volume appears afterwards; real Docker would reuse it.
+		s.Volumes = append(s.Volumes, &fakeVolume{Name: namespace + "4-1234abcd", Driver: "local"})
+	})
+	if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrQuarantined) {
+		t.Fatal(err)
+	}
+	if len(h.mutating()) != 0 {
+		t.Fatalf("created over a stranger: %q", h.mutating())
+	}
+}
+
+func TestVolumeReusedByDockerIsDetectedAfterCreate(t *testing.T) {
+	// A stranger's volume that appears between the empty inventory and our
+	// create is returned by Docker without error; the read-back refuses it.
+	h := newHarness(t)
 	h.fence()
-	h.configure()
-	if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
+	var raced bool
+	h.b.docker = hookRunner{h.cli, func(args []string) {
+		if !raced && len(args) > 1 && args[0] == "volume" && args[1] == "create" {
+			raced = true
+			h.seed(func(s *fakeState) {
+				s.Volumes = append(s.Volumes, &fakeVolume{Name: namespace + "4-1234abcd", Driver: "local"})
+			})
+		}
+	}}
+	if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrQuarantined) {
+		t.Fatal(err)
+	}
+	for _, c := range h.mutating() {
+		if c.Args[0] == "create" {
+			t.Fatal("a container was created on a foreign volume")
+		}
+	}
+	if len(h.state().Volumes) != 1 {
+		t.Fatal("the foreign volume was touched")
+	}
+}
+
+type hookRunner struct {
+	next dockerRunner
+	hook func([]string)
+}
+
+func (r hookRunner) Run(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+	r.hook(args)
+	return r.next.Run(ctx, stdin, args...)
+}
+
+func TestIncompleteOrMalformedInventoryFails(t *testing.T) {
+	for name, f := range map[string]fakeFaults{
+		"truncated":   {Flood: true},
+		"list failed": {FailList: true},
+		"malformed":   {Malformed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.seed(func(s *fakeState) {
+				s.Containers = append(s.Containers, &fakeContainer{ID: strings.Repeat("a", 64), Name: "x"})
+				s.Volumes = append(s.Volumes, &fakeVolume{Name: "v", Driver: "local"})
+			})
+			h.faults(f)
+			if _, err := h.b.Fence(context.Background(), h.owner, nil); !errors.Is(err, protocol.ErrQuarantined) {
+				t.Fatalf("fence: %v", err)
+			}
+			h.faults(fakeFaults{})
+			h.fence2()
+			h.faults(f)
+			if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
+				t.Fatalf("cleanup: %v", err)
+			}
+		})
+	}
+}
+
+// fence2 fences without requiring a clean daemon.
+func (h *harness) fence2() {
+	h.t.Helper()
+	if _, err := h.b.Fence(context.Background(), h.owner, nil); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func TestCLIRejectsTruncatedOutput(t *testing.T) {
+	h := newHarness(t)
+	h.faults(fakeFaults{Flood: true})
+	if out, err := h.cli.Run(context.Background(), nil, "ps"); err == nil {
+		t.Fatalf("accepted %d truncated bytes", len(out))
+	}
+	h.faults(fakeFaults{})
+	if _, err := h.cli.Run(context.Background(), nil, "ps"); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestNeverDeliveredTokenIsProvable(t *testing.T) {
-	t.Run("create failed in this process", func(t *testing.T) {
-		h := newHarness(t)
-		h.fence()
-		h.faults(fakeFaults{Fail: []string{"create"}})
-		if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-		h.faults(fakeFaults{})
-		p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
-		if err != nil || !p.RegistrationAbsent || !p.NoFutureRegistration {
-			t.Fatalf("%+v %v", p, err)
-		}
-		for _, c := range h.calls() {
-			if c.Stdin != "" {
-				t.Fatal("token was delivered")
-			}
-		}
+func TestCleanupNeverDeletesOtherObjects(t *testing.T) {
+	h := newHarness(t)
+	h.fence()
+	h.configure()
+	h.seed(func(s *fakeState) {
+		s.Volumes = append(s.Volumes, &fakeVolume{Name: strings.Repeat("c", 64), Driver: "local"})
 	})
-	t.Run("after a restart a never-started container is proof", func(t *testing.T) {
-		h := newHarness(t)
-		h.fence()
-		h.faults(fakeFaults{Fail: []string{"start"}})
-		if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-		h.faults(fakeFaults{})
-		// The new process lost memory of the attempt (delivered=true was set).
-		h.b = NewBackend(h.cfg, nil, nil)
-		if fp, err := h.b.Fence(context.Background(), h.owner, &h.lease); err != nil || !fp.NoUntrackedWork {
-			t.Fatalf("%+v %v", fp, err)
-		}
-		p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
-		if err != nil || !p.NoFutureRegistration {
-			t.Fatalf("%+v %v", p, err)
-		}
-	})
-	t.Run("after a restart a started container is not", func(t *testing.T) {
-		h := newHarness(t)
-		h.fence()
-		h.configure()
-		h.b = NewBackend(h.cfg, nil, nil)
-		if _, err := h.b.Fence(context.Background(), h.owner, &h.lease); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-	})
-}
-
-func TestUnknownAndFailingDockerNeverSettle(t *testing.T) {
-	t.Run("stranger container is untracked work", func(t *testing.T) {
-		h := newHarness(t)
-		h.fence()
-		other := testLease(9, namespace+"9-abcd1234", 1, "request-9")
-		hh := *h
-		hh.lease = other
-		hh.configure()
-		p, err := h.b.Fence(context.Background(), h.owner, &h.lease)
-		if err != nil || p.NoUntrackedWork || !p.OldRequestsFenced {
-			t.Fatalf("%+v %v", p, err)
-		}
-		// With the right lease the same inventory is tracked.
-		p, err = h.b.Fence(context.Background(), h.owner, &other)
-		if err != nil || !p.NoUntrackedWork {
-			t.Fatalf("%+v %v", p, err)
-		}
-	})
-	t.Run("stranger volume is untracked work", func(t *testing.T) {
-		h := newHarness(t)
-		st := fakeState{Containers: map[string]*fakeContainer{}, Volumes: []string{"unknown-volume"}}
-		b, _ := json.Marshal(st)
-		_ = os.WriteFile(filepath.Join(h.dir, "state.json"), b, 0o600)
-		p, err := h.b.Fence(context.Background(), h.owner, nil)
-		if err != nil || p.NoUntrackedWork {
-			t.Fatalf("%+v %v", p, err)
-		}
-	})
-	t.Run("cli errors at fence", func(t *testing.T) {
-		h := newHarness(t)
-		h.faults(fakeFaults{FailAll: true})
-		if _, err := h.b.Fence(context.Background(), h.owner, nil); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-		h.faults(fakeFaults{FailList: true})
-		if _, err := h.b.Fence(context.Background(), h.owner, nil); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-	})
-	t.Run("cli errors at cleanup", func(t *testing.T) {
-		h := newHarness(t)
-		h.b.settler = settleStub{absent: true, noFuture: true}
-		h.fence()
-		h.configure()
-		h.faults(fakeFaults{FailAll: true})
-		if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-		// Unreadable inventory after the removals is also unsettled.
-		h.faults(fakeFaults{FailList: true})
-		if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-		// A container that refuses removal stays.
-		h.faults(fakeFaults{Stubborn: []string{namespace + "4-1234abcd-cfg"}})
-		_ = os.WriteFile(filepath.Join(h.dir, "state.json"), mustJSON(fakeState{Containers: map[string]*fakeContainer{namespace + "4-1234abcd-cfg": {Status: "exited", Started: true}}}), 0o600)
-		if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-		h.faults(fakeFaults{})
-		if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("missing runner id is not a registration", func(t *testing.T) {
-		h := newHarness(t)
-		h.fence()
-		h.faults(fakeFaults{NoRunnerID: true})
-		if _, err := h.b.Configure(context.Background(), h.lease, strings.NewReader(canary)); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatal(err)
-		}
-	})
-}
-
-func mustJSON(v any) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
+	if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) {
+		t.Fatal(err)
 	}
-	return b
+	st := h.state()
+	if len(st.Volumes) != 1 || st.Volumes[0].Name != strings.Repeat("c", 64) || len(st.Containers) != 0 {
+		t.Fatalf("expected only the leftover anonymous volume: %+v", st)
+	}
+	// Once the operator removes it, the same cleanup completes.
+	h.seed(func(s *fakeState) { s.Volumes = nil })
+	if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestOneRunnerAtATime(t *testing.T) {
@@ -503,7 +619,7 @@ func TestFenceRefusesOlderEpochs(t *testing.T) {
 	// The current epoch works, and an older lease key may be drained by it.
 	h.owner.Epoch = 3
 	h.lease = testLease(4, namespace+"4-1234abcd", 2, "request-1")
-	if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) && err != nil {
+	if _, err := h.b.Cleanup(context.Background(), h.owner, h.lease); err != nil {
 		t.Fatal(err)
 	}
 }

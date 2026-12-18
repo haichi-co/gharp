@@ -13,7 +13,7 @@ import (
 
 // The test binary doubles as a fake docker executable: harness copies it to a
 // file named docker, and this TestMain turns into the fake when run that way.
-// It logs every argv, the whole environment and any stdin, and keeps a tiny
+// It logs every argv, the whole environment and any stdin, and keeps a small
 // container/volume model in a directory beside itself.
 func TestMain(m *testing.M) {
 	exe, _ := os.Executable()
@@ -24,25 +24,43 @@ func TestMain(m *testing.M) {
 }
 
 type fakeContainer struct {
-	Args    []string
-	Status  string
-	Started bool
+	ID, Name string
+	Labels   map[string]string
+	Status   string
+	Started  bool
+}
+type fakeVolume struct {
+	Name, Driver string
+	Options      map[string]string
+	Labels       map[string]string
 }
 type fakeState struct {
-	Containers map[string]*fakeContainer
-	Volumes    []string
+	Counter    int
+	Containers []*fakeContainer
+	Volumes    []*fakeVolume
 }
 type fakeFaults struct {
 	// FailAll makes every invocation exit 1 before any effect.
 	FailAll bool
-	// Fail lists subcommands (first argv word, or "volume create") that exit 1.
+	// Fail lists subcommands (first argv word, or "volume create") that exit 1
+	// before any effect.
 	Fail []string
-	// Stubborn containers survive rm.
+	// EffectThenFail applies the effect but exits 1, like a killed CLI whose
+	// request the daemon still completes.
+	EffectThenFail []string
+	// Stubborn container names survive rm.
 	Stubborn []string
 	// NoRunnerID makes the configure container print no runner id.
 	NoRunnerID bool
 	// FailList makes ps and volume ls fail.
 	FailList bool
+	// Flood makes ps print more than the CLI wrapper's output limit.
+	Flood bool
+	// Malformed makes inspect listings garbage.
+	Malformed bool
+	// Daemon identity knobs; empty means the dedicated rootless daemon.
+	DaemonID, DataRoot, NetDriver string
+	Rootful, NoNetwork            bool
 }
 type fakeCall struct {
 	Args  []string
@@ -57,19 +75,9 @@ func fakeDocker(dir string, args []string) int {
 	}
 	call := fakeCall{Args: args, Env: os.Environ()}
 	stateFile := filepath.Join(dir, "state.json")
-	st := fakeState{Containers: map[string]*fakeContainer{}}
+	var st fakeState
 	if b, err := os.ReadFile(stateFile); err == nil {
 		_ = json.Unmarshal(b, &st)
-	}
-	save := func() {
-		b, _ := json.Marshal(st)
-		_ = os.WriteFile(stateFile, b, 0o600)
-	}
-	logCall := func() {
-		b, _ := json.Marshal(call)
-		f, _ := os.OpenFile(filepath.Join(dir, "calls.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		_, _ = f.Write(append(b, '\n'))
-		_ = f.Close()
 	}
 	flagValue := func(name string) string {
 		i := slices.Index(args, name)
@@ -78,29 +86,74 @@ func fakeDocker(dir string, args []string) int {
 		}
 		return args[i+1]
 	}
-	last := args[len(args)-1]
+	labels := func() map[string]string {
+		m := map[string]string{}
+		for i, a := range args {
+			if a == "--label" && i+1 < len(args) {
+				k, v, _ := strings.Cut(args[i+1], "=")
+				m[k] = v
+			}
+		}
+		return m
+	}
+	find := func(ref string) *fakeContainer {
+		for _, c := range st.Containers {
+			if c.ID == ref || c.Name == ref {
+				return c
+			}
+		}
+		return nil
+	}
 	sub := args[0]
-	if sub == "volume" || sub == "container" {
+	if sub == "volume" || sub == "container" || sub == "network" {
 		sub += " " + args[1]
 	}
+	last := args[len(args)-1]
 	attached := slices.Contains(args, "--attach")
 	if sub == "start" && attached {
 		b, _ := io.ReadAll(os.Stdin)
 		call.Stdin = string(b)
 	}
-	logCall()
+	{
+		b, _ := json.Marshal(call)
+		f, _ := os.OpenFile(filepath.Join(dir, "calls.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		_, _ = f.Write(append(b, '\n'))
+		_ = f.Close()
+	}
 	if faults.FailAll || slices.Contains(faults.Fail, sub) || faults.FailList && (sub == "ps" || sub == "volume ls") {
 		return 1
 	}
+	code := 0
+	if slices.Contains(faults.EffectThenFail, sub) {
+		code = 1
+	}
+	format := flagValue("--format")
 	switch sub {
+	case "info":
+		id, root := orDefault(faults.DaemonID, "daemon-aaaa-1111"), orDefault(faults.DataRoot, "/srv/gharp-pilot/docker")
+		opts := `["name=seccomp,profile=builtin","name=rootless"]`
+		if faults.Rootful {
+			opts = `["name=seccomp,profile=builtin"]`
+		}
+		fmt.Printf("%s|%s|%s\n", id, root, opts)
+		return 0
+	case "network inspect":
+		if faults.NoNetwork {
+			return 1
+		}
+		fmt.Println(orDefault(faults.NetDriver, "bridge"))
+		return 0
 	case "create":
 		name := flagValue("--name")
-		if _, ok := st.Containers[name]; ok {
+		if find(name) != nil {
 			return 125
 		}
-		st.Containers[name] = &fakeContainer{Args: args, Status: "created"}
+		st.Counter++
+		c := &fakeContainer{ID: fmt.Sprintf("%064x", st.Counter), Name: name, Labels: labels(), Status: "created"}
+		st.Containers = append(st.Containers, c)
+		fmt.Println(c.ID)
 	case "start":
-		c := st.Containers[last]
+		c := find(last)
 		if c == nil {
 			return 1
 		}
@@ -115,7 +168,7 @@ func fakeDocker(dir string, args []string) int {
 			c.Status = "running"
 		}
 	case "stop":
-		c := st.Containers[last]
+		c := find(last)
 		if c == nil {
 			return 1
 		}
@@ -123,44 +176,91 @@ func fakeDocker(dir string, args []string) int {
 			c.Status = "exited"
 		}
 	case "rm":
-		if st.Containers[last] == nil {
+		c := find(last)
+		if c == nil || slices.Contains(faults.Stubborn, c.Name) {
 			return 1
 		}
-		if slices.Contains(faults.Stubborn, last) {
-			return 1
-		}
-		delete(st.Containers, last)
+		st.Containers = slices.DeleteFunc(st.Containers, func(x *fakeContainer) bool { return x == c })
 	case "volume create":
-		if slices.Contains(st.Volumes, last) {
-			return 1
+		// Real Docker returns an existing volume of that name without error.
+		if !slices.ContainsFunc(st.Volumes, func(v *fakeVolume) bool { return v.Name == last }) {
+			st.Volumes = append(st.Volumes, &fakeVolume{Name: last, Driver: orDefault(flagValue("--driver"), "local"), Labels: labels()})
 		}
-		st.Volumes = append(st.Volumes, last)
+		fmt.Println(last)
 	case "volume rm":
-		if !slices.Contains(st.Volumes, last) {
+		if !slices.ContainsFunc(st.Volumes, func(v *fakeVolume) bool { return v.Name == last }) {
 			return 1
 		}
-		st.Volumes = slices.DeleteFunc(st.Volumes, func(v string) bool { return v == last })
+		st.Volumes = slices.DeleteFunc(st.Volumes, func(v *fakeVolume) bool { return v.Name == last })
 	case "volume ls":
 		for _, v := range st.Volumes {
-			fmt.Println(v)
+			fmt.Println(v.Name)
 		}
 	case "ps":
-		for n := range st.Containers {
-			fmt.Println(n)
+		if faults.Flood {
+			for range 2000 {
+				fmt.Println(strings.Repeat("a", 64))
+			}
+			return 0
 		}
+		for _, c := range st.Containers {
+			fmt.Println(c.ID)
+		}
+		return 0
 	case "container inspect":
-		c := st.Containers[last]
-		if c == nil {
-			return 1
+		refs := args[slices.Index(args, "--format")+2:]
+		if faults.Malformed && format != stateFormat {
+			fmt.Println("garbage")
+			return 0
 		}
-		started := "0001-01-01T00:00:00Z"
-		if c.Started {
-			started = "2026-12-18T00:00:00Z"
+		for _, ref := range refs {
+			c := find(ref)
+			if c == nil {
+				return 1
+			}
+			switch format {
+			case stateFormat:
+				fmt.Printf("{\"Status\":%q,\"ExitCode\":0}\n", c.Status)
+			case containerFormat:
+				fmt.Printf("%s|/%s|%s|%s\n", c.ID, c.Name, c.Labels[ownerLabel], c.Labels[leaseLabel])
+			default:
+				return 3
+			}
 		}
-		fmt.Printf("{\"Status\":%q,\"ExitCode\":0,\"StartedAt\":%q}\n", c.Status, started)
+		return 0
+	case "volume inspect":
+		if format != volumeFormat {
+			return 3
+		}
+		if faults.Malformed {
+			fmt.Println("garbage")
+			return 0
+		}
+		for _, name := range args[slices.Index(args, "--format")+2:] {
+			i := slices.IndexFunc(st.Volumes, func(v *fakeVolume) bool { return v.Name == name })
+			if i < 0 {
+				return 1
+			}
+			v := st.Volumes[i]
+			opts := "null"
+			if len(v.Options) > 0 {
+				b, _ := json.Marshal(v.Options)
+				opts = string(b)
+			}
+			fmt.Printf("%s|%s|%s|%s|%s\n", v.Name, v.Driver, opts, v.Labels[ownerLabel], v.Labels[leaseLabel])
+		}
+		return 0
 	default:
 		return 2
 	}
-	save()
-	return 0
+	b, _ := json.Marshal(st)
+	_ = os.WriteFile(stateFile, b, 0o600)
+	return code
+}
+
+func orDefault(v, d string) string {
+	if v == "" {
+		return d
+	}
+	return v
 }

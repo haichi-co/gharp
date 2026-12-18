@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gharp.local/admissionproof/ghapi"
@@ -28,6 +30,9 @@ type Config struct {
 	Namespace     string   `json:"namespace"`
 	Image         string   `json:"image"`
 	Labels        []string `json:"labels"`
+	// DataRoot is the dedicated daemon's data root (#11); there is no default,
+	// and the agent refuses to run against a daemon reporting another one.
+	DataRoot string `json:"dataRoot"`
 	// Listen is a loopback host:port. The supervisor reaches it over mutual TLS.
 	Listen string `json:"listen"`
 	TLS    TLS    `json:"tls"`
@@ -48,8 +53,12 @@ type TLS struct {
 type Docker struct {
 	// Path is the absolute path of the docker CLI.
 	Path string `json:"path"`
-	// Host is unix:///absolute/socket of the dedicated rootless daemon.
+	// UID is the dedicated runtime user; Host must be exactly
+	// unix:///run/user/<uid>/docker.sock.
+	UID  int    `json:"uid"`
 	Host string `json:"host"`
+	// NetworkDriver is the expected driver of the pre-created network.
+	NetworkDriver string `json:"networkDriver"`
 	// Network is the pre-created dedicated job network. The agent never
 	// creates networks and refuses host, bridge, none and container networks.
 	Network string `json:"network"`
@@ -74,6 +83,8 @@ type Tmpfs struct {
 }
 
 // Fixed by issue #55 and the #5/#11 evidence; deliberately not configurable.
+const diagPath = "/actions-runner/_diag"
+
 const (
 	runnerUser   = "1001:1001"
 	runnerUID    = "1001"
@@ -98,7 +109,7 @@ var (
 // to be confirmed in the host run.
 func DefaultTmpfs() []Tmpfs {
 	return []Tmpfs{
-		{Path: "/actions-runner/_diag", Size: "32m"},
+		{Path: diagPath, Size: "32m"},
 		{Path: "/tmp", Size: "256m", Exec: true},
 		{Path: "/actions-runner/_work", Size: "1g", Exec: true},
 	}
@@ -126,14 +137,20 @@ func (c *Config) applyDefaults() {
 	if c.Runner.StateDir == "" {
 		c.Runner.StateDir = "/runner-state"
 	}
+	if c.Docker.NetworkDriver == "" {
+		c.Docker.NetworkDriver = "bridge"
+	}
+	// No operator list can drop the _diag mount: without it the runner fails.
 	if c.Runner.Tmpfs == nil {
 		c.Runner.Tmpfs = DefaultTmpfs()
+	} else if !slices.ContainsFunc(c.Runner.Tmpfs, func(t Tmpfs) bool { return t.Path == diagPath }) {
+		c.Runner.Tmpfs = append(c.Runner.Tmpfs, DefaultTmpfs()[0])
 	}
 }
 
 // validate is also the gate for the pinned policy: the image must be a digest.
 func (c Config) validate() error {
-	for _, v := range []string{c.Store.Path, c.Store.ID, c.BrokerStoreID, c.Namespace, c.Image, c.Listen, c.Docker.Path, c.Docker.Host, c.Docker.Network, c.TLS.Cert, c.TLS.Key, c.TLS.CA, c.TLS.PeerName} {
+	for _, v := range []string{c.Store.Path, c.Store.ID, c.BrokerStoreID, c.Namespace, c.Image, c.DataRoot, c.Listen, c.Docker.Path, c.Docker.Host, c.Docker.Network, c.TLS.Cert, c.TLS.Key, c.TLS.CA, c.TLS.PeerName} {
 		if v == "" || strings.ContainsAny(v, "\x00\r\n") {
 			return errConfig
 		}
@@ -160,9 +177,11 @@ func (c Config) validate() error {
 	if !filepath.IsAbs(c.Docker.Path) || (c.Docker.ConfigDir != "" && !filepath.IsAbs(c.Docker.ConfigDir)) {
 		return errConfig
 	}
-	// Only a local unix socket: a TCP daemon could be the host Docker.
-	sock, ok := strings.CutPrefix(c.Docker.Host, "unix://")
-	if !ok || !strings.HasPrefix(sock, "/") || strings.ContainsAny(sock, " \t") || sock == "/var/run/docker.sock" || sock == "/run/docker.sock" {
+	// Exactly the dedicated rootless socket of the configured runtime user.
+	if c.Docker.UID <= 0 || c.Docker.Host != "unix:///run/user/"+strconv.Itoa(c.Docker.UID)+"/docker.sock" {
+		return errConfig
+	}
+	if !canonical(c.DataRoot) || !dnsName.MatchString(c.Docker.NetworkDriver) {
 		return errConfig
 	}
 	switch c.Docker.Network {
@@ -172,17 +191,22 @@ func (c Config) validate() error {
 	if !objectName.MatchString(c.Docker.Network) {
 		return errConfig
 	}
-	if !inPath.MatchString(c.Runner.Entrypoint) || !inPath.MatchString(c.Runner.StateDir) || len(c.Runner.Tmpfs) > 8 {
+	if !canonical(c.Runner.Entrypoint) || !canonical(c.Runner.StateDir) || !inPath.MatchString(c.Runner.Entrypoint) || !inPath.MatchString(c.Runner.StateDir) || len(c.Runner.Tmpfs) > 8 {
 		return errConfig
 	}
 	seen := []string{c.Runner.StateDir}
 	for _, t := range c.Runner.Tmpfs {
-		if !inPath.MatchString(t.Path) || t.Path == "/" || strings.Contains(t.Path, "..") || !tmpfsSize.MatchString(t.Size) || slices.Contains(seen, t.Path) {
+		if !inPath.MatchString(t.Path) || !canonical(t.Path) || t.Path == "/" || !tmpfsSize.MatchString(t.Size) || slices.Contains(seen, t.Path) {
 			return errConfig
 		}
 		seen = append(seen, t.Path)
 	}
 	return nil
+}
+
+// canonical accepts only an absolute path that cleaning would not change.
+func canonical(p string) bool {
+	return strings.HasPrefix(p, "/") && path.Clean(p) == p && !strings.ContainsAny(p, " \t\r\n")
 }
 
 // Policy is the pinned journal policy.
