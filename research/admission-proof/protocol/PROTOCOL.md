@@ -367,3 +367,50 @@ The suite kills real separate processes before commit and after each committed e
 Process kills do not simulate kernel/power failure, dishonest storage flushes, corrupt sector writes, privileged rollback or agent/Docker/GitHub failure. Windows runs local reference tests; Windows ACL and power-loss durability are not established. Hosted Linux CI runs the same tests with the race detector. No OCI access or real credentials/registration occurs.
 
 The original admission controller remains a memory model with its deliberate lost-journal counterexample. The separate durable gateway, command path, agent ledger and constrained reconciler are reference implementations. A real fenced runtime/bootstrap agent and GitHub adapters remain to be integrated and verified. Existing #4/#5/#6, empty live admission and pilot/deployment/publication gates remain unchanged.
+
+## Runtime agent (#55)
+
+`agentd` and `cmd/gharp-agent` are the real `Agent` backend on the Docker CLI, wrapped by `DurableAgent` (journal, epoch ledger, lifetime lock, one active lease) and served by `NewAgentServer` over mutual TLS. Tests use a fake `docker` executable that logs argv, environment and stdin; no real Docker, host or GitHub is involved.
+
+```sh
+gharp-agent -config agent.json -provision   # once; creates the agent journal
+gharp-agent -config agent.json              # serves an existing journal only
+```
+
+The configuration is strict JSON (unknown and duplicate keys refused) and holds no secret and no token. TLS keys are files readable by their owner only.
+
+```json
+{"store": {"path": "/var/lib/gharp-agent/agent.db", "id": "agent-1"},
+ "brokerStoreId": "broker-1", "namespace": "example-pool-",
+ "image": "registry.example/runner@sha256:<64 hex>", "labels": ["self-hosted", "linux", "example-pilot"],
+ "listen": "127.0.0.1:8445",
+ "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "supervisor.internal"},
+ "docker": {"path": "/usr/bin/docker", "host": "unix:///run/user/<uid>/docker.sock", "network": "gharp-jobs"},
+ "runner": {"entrypoint": "/gharp/entrypoint", "stateDir": "/runner-state", "tmpfs": [{"path": "/actions-runner/_diag", "size": "32m"}]}}
+```
+
+`brokerStoreId`, `namespace`, `image` and `labels` are the pinned runtime policy, identical to the broker's. `tls.peerName` is the DNS name the supervisor's client certificate must carry; the agent's own certificate must not carry it. The image must be a digest; a tag is refused, as are a non-loopback `listen`, a `docker.host` that is not a unix socket (the default host socket paths are refused by name), and the networks `host`, `bridge`, `none` and `container:*`. `runner` is optional; the defaults are shown, with `/tmp` (256m, exec) and `/actions-runner/_work` (1g, exec) added. Only `_diag` (32 MiB) is a measured #11 result; the other sizes are starting points. tmpfs counts against the 3 GiB container memory limit.
+
+### What the backend does
+
+The CLI is run from an absolute path with an argv slice, never a shell. Its environment is rebuilt from `DOCKER_HOST`, optional `DOCKER_CONFIG` and `PATH`-like locators; credentials and proxies from the agent's own environment never reach it. Command output is never logged or placed in an error. Every value that reaches argv (names, repository URL, labels, ids, image) is validated against the pinned policy first, and none can begin with `-`.
+
+- **Fence** records the owner epoch (older epochs and other broker ids are refused) and lists every container and volume on the daemon. Anything that is not the named lease's own objects is untracked work, so `NoUntrackedWork` is false; a failed listing is an error, never "empty".
+- **Configure** creates a volume and a configure-only container `<name>-cfg`, then runs `docker start --attach --interactive` with the token on stdin only. The token is copied once into a private buffer, wiped on return, and accepted only as a single line of at most 4096 bytes. The container prints one `GHARP_RUNNER_ID=<n>` line and exits; the agent checks it exited with code 0, removes it, and returns the runner id. The registration lives only in the lease's volume.
+- **Start** creates the listener container `<name>` from the same volume and starts it.
+- **Cleanup** stops and removes both containers and the volume, ignores each command's result, and then decides from a fresh inventory. Anything still present, or an inventory that cannot be read, keeps the lease. It is idempotent.
+- One lease at a time: a second Configure while a lease is held returns busy before any Docker call. A cleaned request id is refused for good (the journal also keeps this across restarts).
+
+Container flags (both containers): `--pull never --restart no --user 1001:1001 --read-only --cap-drop ALL --security-opt no-new-privileges=true --cpus 1 --memory 3g --memory-swap 3g --pids-limit 512 --network <dedicated>`, labels `gharp.agent`, `gharp.lease`, `gharp.request`, the lease's named volume at `stateDir`, the bounded tmpfs mounts, and `--entrypoint` set explicitly. There is no socket mount, bind mount, host network, device, published port, capability, environment variable or privileged mode. The configure container has `--log-driver none`; the listener uses a 10 MiB `local` log.
+
+### Image contract
+
+The pinned image must provide `entrypoint` with two modes: `configure --state-dir D --url URL --name NAME --labels L` reads the token as one line from stdin, registers an ephemeral runner, keeps its state in `D`, prints `GHARP_RUNNER_ID=<n>`, exits 0 and does not start the listener; `listen --state-dir D` runs the listener from that state. `D` must be writable by uid 1001. The stock runner `config.sh` takes the token only as an argument, so a thin wrapper is needed in the image. The `ProcessExited`, `TokenRemoved` and `ListenerNotStarted` fields rely on this contract: the agent verifies the exit code and the single id line, not what happens inside.
+
+### Registration settlement: not possible from the agent
+
+`validExit` requires `RegistrationAbsent` and `NoFutureRegistration`. The agent holds no GitHub credential (the App key lives in the broker's adapter), and absence from a list does not exclude a registration still in flight. So after the local cleanup the agent returns quarantine, and the lease stays held, except where it can prove the token never left: the configure container was created but never started, or a failure happened before delivery in the same process. In that case no registration can exist and the full certificate is returned. `agentd.Settler` is the injection point for a future source of GitHub truth; the binary configures none. Until the protocol carries such a source (for example a broker-side attestation in the cleanup request), every lease that reached token delivery stays quarantined. This is conservative by design, not a defect of the agent.
+
+### Verified only on the host
+
+Not established by the fake: the rootless daemon's actual behaviour for these flags and the effective limits; the image contract and the volume ownership; the exit code semantics of `docker start --attach` on a real daemon; tmpfs sizes under real jobs; whether 25 s per call (the broker's client allows 30 s) covers a real configure; egress restrictions on the job network. `agentd/smoke.sh` checks the hardening flags against the dedicated daemon. It prints its plan and does nothing without `--execute`, requires the rootless socket and an empty daemon, never pulls an image and never handles a token.
