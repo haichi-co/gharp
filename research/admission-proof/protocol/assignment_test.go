@@ -238,7 +238,7 @@ func (f *v2Fixture) effectsWithRetries(forwards, mints, starts, minCleanups int6
 func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64) {
 	f.t.Helper()
 	ctx := context.Background()
-	waitV2(f.t, func() bool { return f.backend.cleanups.Load() == 1 })
+	waitV2(f.t, func() bool { return f.backend.cleanups.Load() >= 1 })
 	// The effect counter advances on entry. Wait for the partial result
 	// before issuing an explicit retry, which would otherwise coalesce.
 	f.supervisor.cleanup.Lock()
@@ -251,16 +251,29 @@ func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64
 	f.effectsWithRetries(forwards, mints, starts, 1)
 	f.settled.Store(true)
 	// The watcher may retire the lease first; the proof is then already settled.
-	if err = f.supervisor.DrainKey(ctx, f.owner, l.Key); err != nil && err != ErrPhase {
-		f.t.Fatal(err)
-	}
+	// A cleanup the watcher has in flight makes the explicit one report busy
+	// rather than queue a second physical attempt; try again until it finishes.
+	waitV2(f.t, func() bool {
+		err = f.supervisor.DrainKey(ctx, f.owner, l.Key)
+		return err == nil || err == ErrPhase
+	})
+	// An active watcher may be retiring the lease at the same moment.
+	waitV2(f.t, func() bool { held, _ := f.store.Current(ctx); return held == nil })
+	f.supervisor.cleanup.Lock()
+	f.supervisor.cleanup.Unlock()
 	held, err = f.store.Current(ctx)
 	r, _ = f.read()
 	if err != nil || held != nil || r.State != "terminal" || r.Receipt != l.Receipt {
 		f.t.Fatal("matching proof did not atomically retire the exact lease", err)
 	}
+	retired := f.backend.cleanups.Load()
 	if err = f.supervisor.DrainKey(ctx, f.owner, l.Key); err != ErrPhase {
 		f.t.Fatal("retired key still grants cleanup", err)
+	}
+	f.supervisor.cleanup.Lock()
+	f.supervisor.cleanup.Unlock()
+	if f.backend.cleanups.Load() != retired {
+		f.t.Fatal("cleanup ran for a retired key")
 	}
 	f.effectsWithRetries(forwards, mints, starts, 2)
 }
