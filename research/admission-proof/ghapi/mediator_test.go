@@ -33,11 +33,14 @@ var testKey = func() *rsa.PrivateKey {
 	return k
 }()
 
-func testPolicy() Policy {
-	return Policy{AppID: 7, Installations: []Installation{
-		{InstallationID: 11, OwnerID: 101, Owner: "acme", Repositories: []Repository{{ID: 1001, FullName: "acme/one"}, {ID: 1002, FullName: "acme/two"}}},
-		{InstallationID: 22, OwnerID: 202, Owner: "other", Repositories: []Repository{{ID: 2001, FullName: "other/repo"}}},
-	}}
+// Stand-ins for the allowlist: acme (org ID 101) admits all its repositories,
+// and other/repo is a single named repository.
+func testOwner(login string, id int64) bool {
+	return strings.EqualFold(login, "acme") && id == 101 || strings.EqualFold(login, "other")
+}
+
+func testRepo(full string) bool {
+	return strings.HasPrefix(strings.ToLower(full), "acme/") || strings.EqualFold(full, "other/repo")
 }
 
 type upstream struct {
@@ -46,6 +49,10 @@ type upstream struct {
 	clock    time.Time
 	// mutate changes the token response before it is sent.
 	mutate func(map[string]any)
+	// installation changes the installation answer before it is sent.
+	installation func(map[string]any)
+	// failInstallation makes the installation lookup fail with 500.
+	failInstallation bool
 }
 
 func (u *upstream) now() time.Time {
@@ -97,18 +104,31 @@ func setup(t *testing.T) (*Mediator, *upstream, *strings.Builder) {
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		u.requests = append(u.requests, r.Method+" "+r.URL.RequestURI())
+		if id, ok := strings.CutPrefix(r.URL.Path, "/app/installations/"); ok && !strings.Contains(id, "/") {
+			verifyJWT(t, r.Header.Get("Authorization"), u.clock)
+			login, owner := "acme", 101
+			if id == "22" {
+				login, owner = "other", 202
+			}
+			out := map[string]any{"id": json.Number(id), "app_id": 7, "suspended_at": nil, "account": map[string]any{"login": login, "id": owner}}
+			if u.installation != nil {
+				u.installation(out)
+			}
+			if u.failInstallation {
+				w.WriteHeader(500)
+				return
+			}
+			reply(w, http.StatusOK, out)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/access_tokens") {
 			verifyJWT(t, r.Header.Get("Authorization"), u.clock)
-			if got := string(body); got != `{"permissions":{"actions":"read","administration":"read","metadata":"read"},"repository_ids":[1001,1002]}` {
+			if got := string(body); got != `{"permissions":{"actions":"read","administration":"read","metadata":"read"}}` {
 				t.Error("unexpected token request", got)
 			}
 			out := map[string]any{
 				"token": "read-token", "expires_at": u.clock.Add(time.Hour).Format(time.RFC3339),
-				"permissions": maps.Clone(readPermissions), "repository_selection": "selected",
-				"repositories": []any{
-					map[string]any{"id": 1001, "full_name": "acme/one", "owner": map[string]any{"id": 101}},
-					map[string]any{"id": 1002, "full_name": "Acme/Two", "owner": map[string]any{"id": 101}},
-				},
+				"permissions": maps.Clone(readPermissions), "repository_selection": "all",
 			}
 			if u.mutate != nil {
 				u.mutate(out)
@@ -122,7 +142,7 @@ func setup(t *testing.T) (*Mediator, *upstream, *strings.Builder) {
 	}))
 	t.Cleanup(server.Close)
 	logs := &strings.Builder{}
-	m, err := New(Config{Policy: testPolicy(), Key: testKey, Transport: toFake(t, server), Now: u.now, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	m, err := New(Config{AppID: 7, Owner: testOwner, Repo: testRepo, Key: testKey, Transport: toFake(t, server), Now: u.now, Logger: slog.New(slog.NewTextHandler(logs, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +191,7 @@ func TestMintAndRead(t *testing.T) {
 		t.Fatal("upstream status and rate-limit headers not passed", w.Code, w.Header())
 	}
 	do(m, "GET", "/repos/acme/two/actions/jobs/5", "read-token", "")
-	want := []string{"POST /app/installations/11/access_tokens", "GET /repos/ACME/One/actions/runners?per_page=100&page=2", "GET /repos/acme/two/actions/jobs/5"}
+	want := []string{"GET /app/installations/11", "POST /app/installations/11/access_tokens", "GET /repos/ACME/One/actions/runners?per_page=100&page=2", "GET /repos/acme/two/actions/jobs/5"}
 	if !slices.Equal(u.calls(), want) {
 		t.Fatal(u.calls())
 	}
@@ -192,30 +212,29 @@ func TestDeniedWithoutForwarding(t *testing.T) {
 		method, target, token, body string
 		status                      int
 	}{
-		"delete runner":           {"DELETE", "/repos/acme/one/actions/runners/9", "read-token", "", 403},
-		"manifest conversion":     {"POST", "/app-manifests/abc/conversions", "", "", 403},
-		"unknown route":           {"GET", "/repos/acme/one", "read-token", "", 403},
-		"root":                    {"GET", "/", "", "", 403},
-		"other method":            {"PUT", "/repos/acme/one/actions/runners", "read-token", "", 403},
-		"head":                    {"HEAD", "/repos/acme/one/actions/runners", "read-token", "", 403},
-		"installation not listed": {"POST", "/app/installations/33/access_tokens", "", "", 403},
-		"installation overflow":   {"POST", "/app/installations/99999999999999999999/access_tokens", "", "", 403},
-		"mint with query":         {"POST", "/app/installations/11/access_tokens?x=1", "", "", 403},
-		"large body":              {"POST", "/app/installations/11/access_tokens", "", strings.Repeat("a", requestLimit+1), 403},
-		"repo not listed":         {"GET", "/repos/acme/three/actions/runners", "read-token", "", 403},
-		"job repo not listed":     {"GET", "/repos/evil/one/actions/jobs/1", "read-token", "", 403},
-		"dot segment":             {"GET", "/repos/acme/../actions/runners", "read-token", "", 403},
-		"encoded slash":           {"GET", "/repos/acme%2Fone/x/actions/runners", "read-token", "", 403},
-		"encoded letter":          {"GET", "/repos/acme/%6Fne/actions/runners", "read-token", "", 403},
-		"trailing slash":          {"GET", "/repos/acme/one/actions/runners/", "read-token", "", 403},
-		"extra query":             {"GET", "/repos/acme/one/actions/runners?page=1&x=1", "read-token", "", 403},
-		"repeated query":          {"GET", "/repos/acme/one/actions/runners?page=1&page=2", "read-token", "", 403},
-		"oversized page":          {"GET", "/repos/acme/one/actions/runners?per_page=101", "read-token", "", 403},
-		"job query":               {"GET", "/repos/acme/one/actions/jobs/1?x=1", "read-token", "", 403},
-		"registration unlisted":   {"POST", "/repos/acme/three/actions/runners/registration-token", "read-token", "", 403},
-		"no token":                {"GET", "/repos/acme/one/actions/runners", "", "", 503},
-		"unknown token":           {"GET", "/repos/acme/one/actions/jobs/1", "forged", "", 503},
-		"other installation":      {"GET", "/repos/other/repo/actions/runners", "read-token", "", 503},
+		"delete runner":         {"DELETE", "/repos/acme/one/actions/runners/9", "read-token", "", 403},
+		"manifest conversion":   {"POST", "/app-manifests/abc/conversions", "", "", 403},
+		"unknown route":         {"GET", "/repos/acme/one", "read-token", "", 403},
+		"root":                  {"GET", "/", "", "", 403},
+		"other method":          {"PUT", "/repos/acme/one/actions/runners", "read-token", "", 403},
+		"head":                  {"HEAD", "/repos/acme/one/actions/runners", "read-token", "", 403},
+		"installation overflow": {"POST", "/app/installations/99999999999999999999/access_tokens", "", "", 403},
+		"mint with query":       {"POST", "/app/installations/11/access_tokens?x=1", "", "", 403},
+		"large body":            {"POST", "/app/installations/11/access_tokens", "", strings.Repeat("a", requestLimit+1), 403},
+		"repo not listed":       {"GET", "/repos/evil/three/actions/runners", "read-token", "", 403},
+		"job repo not listed":   {"GET", "/repos/evil/one/actions/jobs/1", "read-token", "", 403},
+		"dot segment":           {"GET", "/repos/acme/../actions/runners", "read-token", "", 403},
+		"encoded slash":         {"GET", "/repos/acme%2Fone/x/actions/runners", "read-token", "", 403},
+		"encoded letter":        {"GET", "/repos/acme/%6Fne/actions/runners", "read-token", "", 403},
+		"trailing slash":        {"GET", "/repos/acme/one/actions/runners/", "read-token", "", 403},
+		"extra query":           {"GET", "/repos/acme/one/actions/runners?page=1&x=1", "read-token", "", 403},
+		"repeated query":        {"GET", "/repos/acme/one/actions/runners?page=1&page=2", "read-token", "", 403},
+		"oversized page":        {"GET", "/repos/acme/one/actions/runners?per_page=101", "read-token", "", 403},
+		"job query":             {"GET", "/repos/acme/one/actions/jobs/1?x=1", "read-token", "", 403},
+		"registration unlisted": {"POST", "/repos/evil/three/actions/runners/registration-token", "read-token", "", 403},
+		"no token":              {"GET", "/repos/acme/one/actions/runners", "", "", 503},
+		"unknown token":         {"GET", "/repos/acme/one/actions/jobs/1", "forged", "", 503},
+		"other installation":    {"GET", "/repos/other/repo/actions/runners", "read-token", "", 503},
 	} {
 		if w := do(m, c.method, c.target, c.token, c.body); w.Code != c.status {
 			t.Error(name, w.Code, w.Body)
@@ -255,9 +274,6 @@ func TestBroaderTokenDiscarded(t *testing.T) {
 	set := func(key string, value any) func(map[string]any) {
 		return func(out map[string]any) { out[key] = value }
 	}
-	repo := func(id int, name string, owner int) any {
-		return map[string]any{"id": id, "full_name": name, "owner": map[string]any{"id": owner}}
-	}
 	for name, mutate := range map[string]func(map[string]any){
 		"write permission": perms("administration", "write"),
 		"extra permission": perms("contents", "read"),
@@ -267,13 +283,6 @@ func TestBroaderTokenDiscarded(t *testing.T) {
 		},
 		"missing permission": func(out map[string]any) { delete(out["permissions"].(map[string]string), "actions") },
 		"no permissions":     func(out map[string]any) { delete(out, "permissions") },
-		"all repositories":   set("repository_selection", "all"),
-		"no repository list": func(out map[string]any) { delete(out, "repositories") },
-		"extra repository":   set("repositories", []any{repo(1001, "acme/one", 101), repo(1002, "acme/two", 101), repo(3, "acme/x", 101)}),
-		"foreign repository": set("repositories", []any{repo(1001, "acme/one", 101), repo(3, "acme/two", 101)}),
-		"repeated repo":      set("repositories", []any{repo(1001, "acme/one", 101), repo(1001, "acme/one", 101)}),
-		"renamed repository": set("repositories", []any{repo(1001, "acme/one", 101), repo(1002, "acme/renamed", 101)}),
-		"transferred owner":  set("repositories", []any{repo(1001, "acme/one", 101), repo(1002, "acme/two", 999)}),
 		"empty token":        set("token", ""),
 		"long lifetime":      set("expires_at", "2030-01-01T00:00:00Z"),
 		"expired":            set("expires_at", "2000-01-01T00:00:00Z"),
@@ -285,54 +294,138 @@ func TestBroaderTokenDiscarded(t *testing.T) {
 			if w.Code != 502 || strings.Contains(w.Body.String(), "read-token") {
 				t.Fatal(w.Code, w.Body)
 			}
-			if w = do(m, "GET", "/repos/acme/one/actions/runners", "read-token", ""); w.Code != 503 || len(u.calls()) != 1 {
+			if w = do(m, "GET", "/repos/acme/one/actions/runners", "read-token", ""); w.Code != 503 || len(u.calls()) != 2 {
 				t.Fatal("discarded token usable", w.Code)
 			}
 		})
 	}
 }
 
-func TestPolicyFailsClosed(t *testing.T) {
-	good := `{"appId":7,"installations":[{"installationId":11,"ownerId":101,"owner":"acme","repositories":[{"id":1,"fullName":"acme/one"}]}]}`
-	p, err := ParsePolicy(strings.NewReader(good))
-	if err != nil {
+func TestConfigFailsClosed(t *testing.T) {
+	good := Config{AppID: 7, Owner: testOwner, Repo: testRepo, Key: testKey}
+	if _, err := New(good); err != nil {
 		t.Fatal(err)
 	}
-	second := `,{"installationId":22,"ownerId":202,"owner":"b","repositories":[{"id":2,"fullName":"b/two"}]}]}`
-	two := strings.TrimSuffix(good, "]}") + second
-	if _, err = ParsePolicy(strings.NewReader(two)); err != nil {
-		t.Fatal(err)
-	}
-	bad := map[string]string{
-		"empty":                ``,
-		"null":                 `null`,
-		"no installations":     `{"appId":7,"installations":[]}`,
-		"no app":               strings.Replace(good, `"appId":7`, `"appId":0`, 1),
-		"unknown field":        strings.Replace(good, `"appId":7`, `"appId":7,"token":"x"`, 1),
-		"duplicate key":        strings.Replace(good, `"appId":7`, `"appId":7,"AppID":8`, 1),
-		"trailing data":        good + `{}`,
-		"trailing brace":       good + `}`,
-		"configured upstream":  strings.Replace(good, `"appId":7`, `"appId":7,"upstreamApiBase":"https://example.test"`, 1),
-		"foreign owner":        strings.Replace(good, `"acme/one"`, `"other/one"`, 1),
-		"dot repository":       strings.Replace(good, `"acme/one"`, `"acme/.."`, 1),
-		"nested name":          strings.Replace(good, `"acme/one"`, `"acme/one/two"`, 1),
-		"no repositories":      strings.Replace(good, `[{"id":1,"fullName":"acme/one"}]`, `[]`, 1),
-		"duplicate install":    strings.Replace(two, `"installationId":22`, `"installationId":11`, 1),
-		"duplicate owner id":   strings.Replace(two, `"ownerId":202`, `"ownerId":101`, 1),
-		"duplicate repo id":    strings.Replace(two, `"id":2,`, `"id":1,`, 1),
-		"duplicate owner name": strings.ReplaceAll(two, `"owner":"b","repositories":[{"id":2,"fullName":"b/two"}]`, `"owner":"ACME","repositories":[{"id":2,"fullName":"acme/two"}]`),
-		"oversized":            good + strings.Repeat(" ", inputLimit),
-	}
-	for name, raw := range bad {
-		if _, err := ParsePolicy(strings.NewReader(raw)); err == nil {
+	for name, mutate := range map[string]func(*Config){
+		"no key":    func(c *Config) { c.Key = nil },
+		"no app":    func(c *Config) { c.AppID = 0 },
+		"negative":  func(c *Config) { c.AppID = -1 },
+		"nil owner": func(c *Config) { c.Owner = nil },
+		"nil repo":  func(c *Config) { c.Repo = nil },
+	} {
+		c := good
+		mutate(&c)
+		if _, err := New(c); err == nil {
 			t.Error(name, "accepted")
 		}
 	}
-	if _, err = New(Config{Policy: p}); err == nil {
-		t.Error("missing key accepted")
+}
+
+func TestTokenRequestScope(t *testing.T) {
+	// setup's fake fails the test unless the body is exactly the three read
+	// permissions with no repository_ids; check the substance here too.
+	m, u, _ := setup(t)
+	if w := do(m, "POST", "/app/installations/11/access_tokens", "", ""); w.Code != 201 {
+		t.Fatal(w.Code, w.Body)
 	}
-	if _, err = New(Config{Key: testKey}); err == nil {
-		t.Error("empty policy accepted")
+	// An organization admits a repository the mediator was never told about.
+	if w := do(m, "GET", "/repos/acme/never-named/actions/runners", "read-token", ""); w.Code != 403 || !strings.Contains(strings.Join(u.calls(), "\n"), "never-named") {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestDeniedInstallationsMakeNoTokenRequest(t *testing.T) {
+	for name, mutate := range map[string]func(map[string]any){
+		"unlisted owner": func(o map[string]any) { o["account"] = map[string]any{"login": "evil", "id": 5} },
+		"wrong org ID":   func(o map[string]any) { o["account"] = map[string]any{"login": "acme", "id": 999} },
+		"suspended":      func(o map[string]any) { o["suspended_at"] = "2026-12-01T00:00:00Z" },
+		"wrong app":      func(o map[string]any) { o["app_id"] = 8 },
+		"different id":   func(o map[string]any) { o["id"] = 12 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, u, _ := setup(t)
+			u.installation = mutate
+			if w := do(m, "POST", "/app/installations/11/access_tokens", "", ""); w.Code != 403 || strings.Contains(w.Body.String(), "read-token") {
+				t.Fatal(w.Code, w.Body)
+			}
+			if !slices.Equal(u.calls(), []string{"GET /app/installations/11"}) {
+				t.Fatal(u.calls())
+			}
+		})
+	}
+}
+
+func TestIncompleteInstallationAnswerIsBadGateway(t *testing.T) {
+	for name, mutate := range map[string]func(map[string]any){
+		"no suspended_at": func(o map[string]any) { delete(o, "suspended_at") },
+		"no app_id":       func(o map[string]any) { delete(o, "app_id") },
+		"no account":      func(o map[string]any) { delete(o, "account") },
+		"no login":        func(o map[string]any) { o["account"] = map[string]any{"id": 101} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, u, _ := setup(t)
+			u.installation = mutate
+			if w := do(m, "POST", "/app/installations/11/access_tokens", "", ""); w.Code != 502 || len(u.calls()) != 1 {
+				t.Fatal(w.Code, u.calls())
+			}
+		})
+	}
+	m, u, _ := setup(t)
+	u.failInstallation = true
+	if w := do(m, "POST", "/app/installations/11/access_tokens", "", ""); w.Code != 502 || len(u.calls()) != 1 {
+		t.Fatal("failed lookup", w.Code, u.calls())
+	}
+}
+
+func TestUnlistedRepositoryAndForeignTokenMakeNoCall(t *testing.T) {
+	m, u, _ := setup(t)
+	do(m, "POST", "/app/installations/11/access_tokens", "", "")
+	before := len(u.calls())
+	// other/repo is listed, but the token belongs to acme.
+	for _, target := range []string{"/repos/other/repo/actions/runners", "/repos/other/repo/actions/jobs/1", "/repos/evil/x/actions/runners"} {
+		if w := do(m, "GET", target, "read-token", ""); w.Code != 403 && w.Code != 503 {
+			t.Error(target, w.Code)
+		}
+	}
+	if len(u.calls()) != before {
+		t.Fatal("forwarded", u.calls()[before:])
+	}
+}
+
+func TestReadTokenRefusesNonReadBeforeCalling(t *testing.T) {
+	m, u, _ := setup(t)
+	for _, p := range []map[string]string{nil, {"actions": "write"}, {"metadata": "read", "administration": "admin"}, {"actions": ""}} {
+		if _, err := m.app.ReadToken(t.Context(), 11, p); err == nil {
+			t.Error("accepted", p)
+		}
+	}
+	if len(u.calls()) != 0 {
+		t.Fatal(u.calls())
+	}
+}
+
+func TestGrantLoginIsCaseInsensitive(t *testing.T) {
+	m, u, _ := setup(t)
+	u.installation = func(o map[string]any) { o["account"] = map[string]any{"login": "ACME", "id": 101} }
+	do(m, "POST", "/app/installations/11/access_tokens", "", "")
+	before := len(u.calls())
+	do(m, "GET", "/repos/acme/one/actions/runners", "read-token", "")
+	do(m, "GET", "/repos/Acme/one/actions/runners", "read-token", "")
+	if len(u.calls()) != before+2 {
+		t.Fatal("token not served for a repository of its owner", u.calls())
+	}
+}
+
+func TestEmptyAllowlistServesNothing(t *testing.T) {
+	m, u, _ := setup(t)
+	m.owner, m.repo = func(string, int64) bool { return false }, func(string) bool { return false }
+	for _, c := range [][2]string{{"POST", "/app/installations/11/access_tokens"}, {"GET", "/repos/acme/one/actions/runners"}, {"POST", "/repos/acme/one/actions/runners/registration-token"}} {
+		if w := do(m, c[0], c[1], "read-token", ""); w.Code != 403 {
+			t.Error(c, w.Code)
+		}
+	}
+	if slices.Contains(u.calls(), "POST /app/installations/11/access_tokens") {
+		t.Fatal("token requested")
 	}
 }
 

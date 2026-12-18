@@ -64,22 +64,23 @@ func TestProofMediatorFencesDeletion(t *testing.T) {
 		gh.requests = append(gh.requests, r.Method+" "+r.URL.Path)
 		authorization := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/app/installations/11" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":11,"app_id":7,"suspended_at":null,"account":{"login":"acme","id":101}}`)
+			return
+		}
 		if r.URL.Path == "/app/installations/11/access_tokens" {
 			if _, err := jwt.Parse(authorization, func(*jwt.Token) (any, error) { return &appKey.PublicKey, nil }, jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer("7")); err != nil {
 				gh.problems = append(gh.problems, "token request without the mediator JWT")
 			}
-			if string(body) != `{"permissions":{"actions":"read","administration":"read","metadata":"read"},"repository_ids":[1001,1002]}` {
+			if string(body) != `{"permissions":{"actions":"read","administration":"read","metadata":"read"}}` {
 				gh.problems = append(gh.problems, "unexpected token request "+string(body))
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"token": "read-token", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 				"permissions":          map[string]string{"metadata": "read", "actions": "read", "administration": "read"},
-				"repository_selection": "selected",
-				"repositories": []any{
-					map[string]any{"id": 1001, "full_name": "acme/one", "owner": map[string]any{"id": 101}},
-					map[string]any{"id": 1002, "full_name": "acme/two", "owner": map[string]any{"id": 101}},
-				},
+				"repository_selection": "all",
 			})
 			return
 		}
@@ -99,10 +100,8 @@ func TestProofMediatorFencesDeletion(t *testing.T) {
 	}))
 	defer fake.Close()
 
-	policy := ghapi.Policy{AppID: 7, Installations: []ghapi.Installation{{
-		InstallationID: 11, OwnerID: 101, Owner: "acme",
-		Repositories: []ghapi.Repository{{ID: 1001, FullName: "acme/one"}, {ID: 1002, FullName: "acme/two"}},
-	}}}
+	owner := func(login string, id int64) bool { return login == "acme" && id == 101 }
+	repo := func(full string) bool { return strings.HasPrefix(full, "acme/") && full != "acme/outside" }
 	fakeURL, err := url.Parse(fake.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +117,7 @@ func TestProofMediatorFencesDeletion(t *testing.T) {
 	})
 	mediatorLog := &bytes.Buffer{}
 	newMediator := func() *ghapi.Mediator {
-		m, err := ghapi.New(ghapi.Config{Policy: policy, Key: appKey, Transport: transport, Logger: slog.New(slog.NewTextHandler(mediatorLog, nil))})
+		m, err := ghapi.New(ghapi.Config{AppID: 7, Owner: owner, Repo: repo, Key: appKey, Transport: transport, Logger: slog.New(slog.NewTextHandler(mediatorLog, nil))})
 		if err != nil {
 			t.Fatal(err)
 		}
