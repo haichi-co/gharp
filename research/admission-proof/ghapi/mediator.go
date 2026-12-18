@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +38,11 @@ var (
 
 // Config assembles a Mediator. Transport, Now and Logger are optional.
 type Config struct {
-	Policy    Policy
+	AppID int64
+	// Owner admits an installation's account; Repo admits a full name. Both
+	// come from the broker's allowlist, so one file drives both programs.
+	Owner     func(login string, id int64) bool
+	Repo      func(fullName string) bool
 	Key       *rsa.PrivateKey
 	Transport http.RoundTripper
 	Now       func() time.Time
@@ -50,51 +53,38 @@ type Config struct {
 // digests; a restart forgets them and the manager must wait for its own cache
 // to expire before it can read again.
 type Mediator struct {
-	app           *App
-	installations map[int64]Installation
-	repositories  map[string]int64 // lower-case full name -> installation ID
-	now           func() time.Time
-	log           *slog.Logger
+	app   *App
+	appID int64
+	owner func(string, int64) bool
+	repo  func(string) bool
+	now   func() time.Time
+	log   *slog.Logger
 
 	mu     sync.Mutex
 	minted map[[sha256.Size]byte]grant
 }
 
 type grant struct {
-	installation int64
-	expires      time.Time
+	login   string // lower case
+	expires time.Time
 }
 
 // New validates the configuration and returns a fail-closed handler.
 func New(c Config) (*Mediator, error) {
-	p := c.Policy
-	p.Installations = slices.Clone(p.Installations)
-	if err := p.validate(); err != nil {
-		return nil, err
-	}
-	if c.Key == nil {
+	if c.Key == nil || c.Owner == nil || c.Repo == nil {
 		return nil, errKey
 	}
-	app, err := NewApp(p.AppID, c.Key, c.Transport, c.Now)
+	app, err := NewApp(c.AppID, c.Key, c.Transport, c.Now)
 	if err != nil {
 		return nil, err
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
-	m := &Mediator{
-		app: app, now: app.now, log: c.Logger,
-		installations: map[int64]Installation{}, repositories: map[string]int64{},
+	return &Mediator{
+		app: app, appID: c.AppID, owner: c.Owner, repo: c.Repo, now: app.now, log: c.Logger,
 		minted: map[[sha256.Size]byte]grant{},
-	}
-	for _, in := range p.Installations {
-		in.Repositories = slices.Clone(in.Repositories)
-		m.installations[in.InstallationID] = in
-		for _, repo := range in.Repositories {
-			m.repositories[strings.ToLower(repo.FullName)] = in.InstallationID
-		}
-	}
-	return m, nil
+	}, nil
 }
 
 // Server wraps the mediator with bounded timeouts and header size.
@@ -158,23 +148,33 @@ func pagination(r *http.Request) bool {
 
 func (m *Mediator) mint(w http.ResponseWriter, r *http.Request, rawID string) {
 	id, err := strconv.ParseInt(rawID, 10, 64)
-	in, ok := m.installations[id]
-	if err != nil || !ok {
+	if err != nil {
 		m.deny(w, "access_token", "")
 		return
 	}
-	// Whatever the manager sent is ignored: the assertion, scope and
-	// permissions of the upstream request are the mediator's own.
-	token, err := m.app.InstallationToken(r.Context(), in, readPermissions)
-	if err == nil {
-		err = m.remember(token.Value, grant{in.InstallationID, token.ExpiresAt})
-	}
+	info, err := m.app.Installation(r.Context(), id)
 	if err != nil {
-		m.record("access_token", "rejected", in.Owner, http.StatusBadGateway)
+		m.record("access_token", "rejected", "", http.StatusBadGateway)
 		message(w, http.StatusBadGateway, "gharp mediator could not obtain a read-only token")
 		return
 	}
-	m.record("access_token", "allowed", in.Owner, http.StatusCreated)
+	if info.ID != id || info.AppID != m.appID || info.SuspendedAt != nil || !m.owner(info.Account.Login, info.Account.ID) {
+		m.deny(w, "access_token", "")
+		return
+	}
+	login := strings.ToLower(info.Account.Login)
+	// Whatever the manager sent is ignored: the assertion, scope and
+	// permissions of the upstream request are the mediator's own.
+	token, err := m.app.ReadToken(r.Context(), id, readPermissions)
+	if err == nil {
+		err = m.remember(token.Value, grant{login, token.ExpiresAt})
+	}
+	if err != nil {
+		m.record("access_token", "rejected", login, http.StatusBadGateway)
+		message(w, http.StatusBadGateway, "gharp mediator could not obtain a read-only token")
+		return
+	}
+	m.record("access_token", "allowed", login, http.StatusCreated)
 	reply(w, http.StatusCreated, map[string]any{"token": token.Value, "expires_at": token.ExpiresAt.UTC().Format(time.RFC3339)})
 }
 
@@ -194,22 +194,21 @@ func (m *Mediator) remember(token string, g grant) error {
 	return nil
 }
 
-func (m *Mediator) live(token string, installation int64) bool {
+func (m *Mediator) live(token, owner string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g, ok := m.minted[sha256.Sum256([]byte(token))]
-	return ok && g.installation == installation && g.expires.After(m.now())
+	return ok && strings.EqualFold(g.login, owner) && g.expires.After(m.now())
 }
 
 func (m *Mediator) read(w http.ResponseWriter, r *http.Request, route, owner, name string) {
 	full := owner + "/" + name
-	installation, ok := m.repositories[strings.ToLower(full)]
-	if !ownerName.MatchString(owner) || !validRepo(name) || !ok {
+	if !ownerName.MatchString(owner) || !validRepo(name) || !m.repo(full) {
 		m.deny(w, route, "")
 		return
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || len(r.Header.Values("Authorization")) != 1 || !m.live(token, installation) {
+	if !ok || len(r.Header.Values("Authorization")) != 1 || !m.live(token, owner) {
 		// Not 401 or 403: upstream reads those on a job as "App uninstalled"
 		// and marks the job cancelled, for example after a mediator restart.
 		m.record(route, "unknown_token", full, http.StatusServiceUnavailable)
@@ -255,7 +254,7 @@ func (m *Mediator) read(w http.ResponseWriter, r *http.Request, route, owner, na
 // placeholder never reaches GitHub. The broker mints real registrations.
 func (m *Mediator) placeholder(w http.ResponseWriter, owner, name string) {
 	full := owner + "/" + name
-	if _, ok := m.repositories[strings.ToLower(full)]; !ownerName.MatchString(owner) || !validRepo(name) || !ok {
+	if !ownerName.MatchString(owner) || !validRepo(name) || !m.repo(full) {
 		m.deny(w, "registration_token", "")
 		return
 	}

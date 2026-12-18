@@ -40,28 +40,25 @@ Pilot evidence must establish actual repository-only ephemeral configure, one-jo
 
 | Manager request | Mediator behavior |
 | --- | --- |
-| Installation token for a policy installation | Ignore the manager's JWT. Sign its own and request exactly the policy repository IDs with `metadata`, `actions` and `administration` at `read`. Discard a response with other permissions, a write level, another repository selection, a different repository set or owner, a renamed repository or an implausible expiry (502). |
-| Runner list or job read for a policy repository | Forward only with a live token the mediator minted for that installation. Pass status, body and rate-limit headers through. |
-| Registration token for a policy repository | Answer locally with a non-functional placeholder. The broker issues real registrations. |
+| Installation token for an installation | Ignore the manager's JWT. Sign its own and read the installation: it must be this App's, not suspended, and its account must be allowed by the allowlist (an organization entry, or the owner of a repository entry; a pinned organization ID must match). If not, 403 and no token is requested. If the lookup fails, 502. Otherwise request `metadata`, `actions` and `administration` at `read` with **no** `repository_ids`. Discard a response with other permissions, a write level or an implausible expiry (502). |
+| Runner list or job read for an allowlisted repository | Forward only with a live token the mediator minted for that repository's owner. Pass status, body and rate-limit headers through. |
+| Registration token for an allowlisted repository | Answer locally with a non-functional placeholder. The broker issues real registrations. |
 | Everything else, including runner DELETE and manifest conversion | 403, nothing forwarded. |
 
 ```sh
-gharp-ghapi -policy policy.json -listen 127.0.0.1:8081 -key-file /run/credentials/app.pem
+gharp-ghapi -allowlist allowlist.json -listen 127.0.0.1:8081 -key-file /run/credentials/app.pem
 # without -key-file the key is read from GHARP_APP_PRIVATE_KEY (or -key-env NAME)
 ```
 
-The mediator sends the App JWT only to `https://api.github.com`. Neither the policy nor a flag can change that host; tests substitute the HTTP transport. The policy still grants repository access, so only reviewed changes may write it and the mediator's service account should have read-only access to the file.
+The mediator sends the App JWT only to `https://api.github.com`. Neither the allowlist nor a flag can change that host; tests substitute the HTTP transport. Only reviewed changes may write the allowlist, and the mediator's service account should have read-only access to the file.
 
-The policy is non-secret JSON, decoded strictly:
+The mediator reads the broker's own `allowlist.json` (see the [repository adapter](#github-repository-adapter-45)) through `ghrepo.ParseAllowlist`, so adding an organization or repository is one edit for both programs. There is no separate mediator policy and no `-policy` flag.
 
-```json
-{"appId": 1, "installations": [{"installationId": 2, "ownerId": 3, "owner": "example-org",
-  "repositories": [{"id": 4, "fullName": "example-org/example-repo"}]}]}
-```
+**Read scope is wider than what is served.** The mediator's read-only token covers every repository of an approved installation, not only the allowlisted ones; requesting the minimum repository set is shelved in [#68](https://github.com/haichi-co/gharp/issues/68). What the mediator serves is still limited: a read or placeholder needs the repository to be allowlisted by name (a repository entry, or an organization entry for its owner), and a read also needs the token to belong to that repository's owner. **ID pins on repository entries are enforced by the broker, not the mediator**; the mediator checks names, plus the pinned ID of an organization entry against the installation's account. An empty allowlist starts and serves nothing.
 
 The key source is one file or one environment variable. On Unix a key file must grant nothing to group or others. Windows mode bits say nothing about ACLs, so protect the file separately. The listener is loopback TCP or a Unix socket. The unmodified manager cannot dial a Unix socket, so that form needs a forwarder.
 
-**A token the mediator does not know gets 503, not 401 or 403.** Upstream reads an unauthorized job lookup as an uninstalled App and marks the job cancelled. Minted tokens are held in memory as digests, so after a restart the manager's cached token is refused until upstream re-mints, up to about 55 minutes later. Reads fail as transient errors meanwhile: the stale-job sweep leaves rows alone, and the scheduler may launch without a job-state check, which the broker performs independently. A repository removed from the policy still gets 403.
+**A token the mediator does not know gets 503, not 401 or 403.** Upstream reads an unauthorized job lookup as an uninstalled App and marks the job cancelled. Minted tokens are held in memory as digests, so after a restart the manager's cached token is refused until upstream re-mints, up to about 55 minutes later. Reads fail as transient errors meanwhile: the stale-job sweep leaves rows alone, and the scheduler may launch without a job-state check, which the broker performs independently. A repository removed from the allowlist still gets 403.
 
 `upstream/mediator_overlay_test.go.txt` runs the real upstream `github.Client` and reconciler against the mediator and a fake GitHub at both pins. It shows denied deletions never reach GitHub while both sweeps continue.
 
