@@ -48,6 +48,12 @@ func validBootstrap(p BootstrapProof, k Key) bool {
 func validExit(p ExitProof, o Owner, k Key) bool {
 	return p.Owner == o && p.LeaseID == k.LeaseID && p.RequestID == k.RequestID && p.StartsSettled && p.RuntimeExited && p.BootstrapExited && p.RegistrationAbsent && p.NoFutureRegistration
 }
+
+// validLocalExit is the proof of local cleanup alone: the agent holds no GitHub
+// credential, so both registration facts must stay false here.
+func validLocalExit(p ExitProof, o Owner, k Key) bool {
+	return p.Owner == o && p.LeaseID == k.LeaseID && p.RequestID == k.RequestID && p.StartsSettled && p.RuntimeExited && p.BootstrapExited && !p.RegistrationAbsent && !p.NoFutureRegistration
+}
 func sameBinding(a, b Lease) bool {
 	return a.Key == b.Key && a.Receipt == b.Receipt && a.Manifest != nil && b.Manifest != nil && *a.Manifest == *b.Manifest && a.TokenExpiresUnix == b.TokenExpiresUnix
 }
@@ -70,7 +76,7 @@ func validAgentState(st *state) bool {
 		leases[k.LeaseID] = true
 		jobs[r.Lease.Receipt.JobID] = true
 		switch r.Status {
-		case "unseen", "configuring", "configured", "starting", "running", "cleaning", "unknown", "retired":
+		case "unseen", "configuring", "configured", "starting", "running", "cleaning", "unknown", "retired", "cleaned", "released":
 		default:
 			return false
 		}
@@ -80,11 +86,16 @@ func validAgentState(st *state) bool {
 		if (r.Status == "configured" || r.Status == "starting" || r.Status == "running") && !validBootstrap(r.Bootstrap, k) {
 			return false
 		}
-		if r.Status == "retired" {
-			if !validExit(r.Exit, r.Exit.Owner, k) || r.Exit.Owner.StoreID != a.Pins.BrokerStoreID || r.Exit.Owner.Epoch < k.Epoch || r.Exit.Owner.Epoch > a.Epoch {
+		if r.Status == "retired" || r.Status == "cleaned" || r.Status == "released" {
+			valid := validLocalExit
+			if r.Status == "retired" {
+				valid = validExit
+			}
+			if !valid(r.Exit, r.Exit.Owner, k) || r.Exit.Owner.StoreID != a.Pins.BrokerStoreID || r.Exit.Owner.Epoch < k.Epoch || r.Exit.Owner.Epoch > a.Epoch {
 				return false
 			}
-		} else {
+		}
+		if r.Status != "retired" && r.Status != "released" {
 			if active != "" {
 				return false
 			}
@@ -94,9 +105,27 @@ func validAgentState(st *state) bool {
 	return active == a.Active
 }
 
+// releaseCleaned retires a "cleaned" active record once the broker has moved
+// on. The broker has one lease slot and cannot reserve another lease until the
+// old one is retired in its store, so a request for a different lease (or none)
+// from the current fenced owner proves that retirement.
+func releaseCleaned(st *agentState, next string) {
+	if r, ok := st.Records[st.Active]; ok && r.Status == "cleaned" && r.Lease.Key.RequestID != next {
+		r.Status = "released"
+		st.Records[st.Active] = r
+		st.Active = ""
+	}
+}
+
 // DurableAgent owns a separate pinned journal and a lifetime OS lock. Backend
 // certificates remain necessary: this controller cannot settle external calls
 // that survived process death, or infer GitHub settlement from local state.
+//
+// A lease ends "retired" when the backend proved the registration gone, or
+// "cleaned" when it proved only local cleanup. A cleaned record stays active
+// and repeats its proof; it becomes "released" (inactive history) once the
+// broker moves on, see releaseCleaned. The agent never claims a registration
+// fact itself.
 type DurableAgent struct {
 	store   *Store
 	lock    *os.File
@@ -198,7 +227,7 @@ func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, n
 		a.Ready = false
 		a.NoUntracked = false
 		for key, r := range a.Records {
-			if r.Status != "retired" {
+			if r.Status != "retired" && r.Status != "cleaned" && r.Status != "released" {
 				r.Status = "unknown"
 				a.Records[key] = r
 			}
@@ -292,6 +321,13 @@ func (a *DurableAgent) Fence(ctx context.Context, o Owner, l *Lease) (FenceProof
 			if !a.pins.allows(*l) || l.Key.Epoch > o.Epoch {
 				return ErrQuarantined
 			}
+		}
+		next := ""
+		if l != nil {
+			next = l.Key.RequestID
+		}
+		releaseCleaned(st, next)
+		if l != nil {
 			if r, ok := st.Records[l.Key.RequestID]; ok {
 				if !sameBinding(r.Lease, *l) {
 					return ErrQuarantined
@@ -350,6 +386,7 @@ func (a *DurableAgent) Configure(ctx context.Context, l Lease, input io.Reader) 
 				return ErrReplay
 			}
 		}
+		releaseCleaned(st, l.Key.RequestID)
 		if st.Active != "" {
 			return ErrBusy
 		}
@@ -430,7 +467,7 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 			return ErrQuarantined
 		}
 		old = r
-		if r.Status == "retired" {
+		if r.Status == "retired" || r.Status == "cleaned" || r.Status == "released" {
 			return nil
 		}
 		if st.Active != l.Key.RequestID {
@@ -446,7 +483,7 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 	if err != nil {
 		return ExitProof{}, err
 	}
-	if old.Status == "retired" {
+	if old.Status == "retired" || old.Status == "cleaned" || old.Status == "released" {
 		p := old.Exit
 		p.Owner = o
 		return p, nil
@@ -455,16 +492,27 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 		l.RunnerID = old.Bootstrap.RunnerID
 	}
 	proof, err := a.backend.Cleanup(ctx, o, l)
-	if err != nil || ctx.Err() != nil || !validExit(proof, o, l.Key) {
+	status := "retired"
+	if err == nil && ctx.Err() == nil && !validExit(proof, o, l.Key) {
+		// Local cleanup alone: record it, never claim the registration facts.
+		proof.RegistrationAbsent, proof.NoFutureRegistration = false, false
+		status = "cleaned"
+		if !validLocalExit(proof, o, l.Key) {
+			err = ErrQuarantined
+		}
+	}
+	if err != nil || ctx.Err() != nil {
 		a.unknown(l.Key.RequestID)
 		return ExitProof{}, ErrQuarantined
 	}
 	err = a.result(func(st *agentState) error {
 		r := st.Records[l.Key.RequestID]
-		r.Status = "retired"
+		r.Status = status
 		r.Exit = proof
 		st.Records[l.Key.RequestID] = r
-		st.Active = ""
+		if status == "retired" {
+			st.Active = ""
+		}
 		return nil
 	})
 	if err != nil {

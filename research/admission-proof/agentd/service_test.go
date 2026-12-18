@@ -180,15 +180,21 @@ func TestServedAgentFollowsTheProtocol(t *testing.T) {
 	if _, err = r.agent.Cleanup(ctx, r.owner, l); !errors.Is(err, protocol.ErrFenced) {
 		t.Fatalf("old owner cleanup: %v", err)
 	}
-	// Local cleanup completes, but the registration is never certified here:
-	// the durable agent refuses an incomplete exit proof, so the lease stays held.
+	// Local cleanup is proven and repeatable; the registration is never
+	// certified here, so the broker settles it. A new job is then accepted.
 	for range 2 {
-		if _, err = r.agent.Cleanup(ctx, next, l); !errors.Is(err, protocol.ErrQuarantined) {
-			t.Fatalf("certified without a registration verdict: %v", err)
+		p, err := r.agent.Cleanup(ctx, next, l)
+		if err != nil || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || p.RegistrationAbsent || p.NoFutureRegistration {
+			t.Fatalf("local proof: %+v %v", p, err)
 		}
 	}
 	if st := r.docker.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
 		t.Fatalf("leftovers %+v", st)
+	}
+	n := testLease(6, namespace+"6-1234abcd", 2, "request-3")
+	n.TokenExpiresUnix = r.lease.TokenExpiresUnix
+	if _, err = r.agent.Configure(ctx, n, strings.NewReader(canary)); err != nil {
+		t.Fatalf("configure after local cleanup: %v", err)
 	}
 	for _, c := range r.docker.calls() {
 		for _, a := range c.Args {
