@@ -271,7 +271,7 @@ func TestV2RevocationAfterReady(t *testing.T) {
 				reason = "authority"
 			case "policy":
 				f.a.beforeJob = func() {
-					if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 2, ExpiresAt: f.now().Add(time.Hour)}); err != nil {
+					if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{}); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -313,22 +313,17 @@ func TestV2QueueRacesBinding(t *testing.T) {
 
 func TestV2TrustDrift(t *testing.T) {
 	for mode, drift := range map[string]func(*ScopeSnapshot){
-		"public":            func(v *ScopeSnapshot) { v.Visibility = "public" },
-		"internal":          func(v *ScopeSnapshot) { v.Visibility = "internal" },
-		"user":              func(v *ScopeSnapshot) { v.OwnerType = "User" },
-		"all":               func(v *ScopeSnapshot) { v.Selection = "all" },
-		"removed":           func(v *ScopeSnapshot) { v.Selected = false },
-		"suspended":         func(v *ScopeSnapshot) { v.Suspended = true },
-		"account":           func(v *ScopeSnapshot) { v.AccountID++ },
-		"app":               func(v *ScopeSnapshot) { v.AppID++ },
-		"org":               func(v *ScopeSnapshot) { v.Identity.OrgID++ },
-		"repo":              func(v *ScopeSnapshot) { v.Identity.RepoID++ },
-		"rename":            func(v *ScopeSnapshot) { v.Identity.FullName += "-other" },
-		"installation":      func(v *ScopeSnapshot) { v.Identity.InstallationID++ },
-		"runner-policy":     func(v *ScopeSnapshot) { v.RepoRunnerAllowed = false },
-		"unknown":           func(v *ScopeSnapshot) { v.TrustDigest = "" },
-		"untrusted-context": func(v *ScopeSnapshot) { v.TrustDigest = strings.Repeat("c", 64) },
-		"expired":           func(*ScopeSnapshot) {},
+		"public":       func(v *ScopeSnapshot) { v.Visibility = "public" },
+		"internal":     func(v *ScopeSnapshot) { v.Visibility = "internal" },
+		"user":         func(v *ScopeSnapshot) { v.OwnerType = "User" },
+		"removed":      func(v *ScopeSnapshot) { v.Selected = false },
+		"suspended":    func(v *ScopeSnapshot) { v.Suspended = true },
+		"account":      func(v *ScopeSnapshot) { v.AccountID++ },
+		"app":          func(v *ScopeSnapshot) { v.AppID++ },
+		"org":          func(v *ScopeSnapshot) { v.Identity.OrgID++ },
+		"repo":         func(v *ScopeSnapshot) { v.Identity.RepoID++ },
+		"rename":       func(v *ScopeSnapshot) { v.Identity.FullName += "-other" },
+		"installation": func(v *ScopeSnapshot) { v.Identity.InstallationID++ },
 	} {
 		for _, phase := range []Phase{"none", Reserved, Minting, TokenReady, Bootstrapping, Registered, Running} {
 			t.Run(mode+"/"+string(phase), func(t *testing.T) {
@@ -347,10 +342,6 @@ func TestV2TrustDrift(t *testing.T) {
 				f.a.mu.Lock()
 				drift(&f.a.scope)
 				f.a.mu.Unlock()
-				if mode == "expired" {
-					f.advance(time.Hour)
-					f.job(4, 0, "queued")
-				}
 				switch phase {
 				case "none":
 					f.status(f.event(4, 0, "queued", "deny"), 200)

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,14 +77,9 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if c.validate() != nil {
 		return fail("configuration")
 	}
-	file, err := os.Open(filepath.Clean(c.Records))
+	allowlist, err := loadAllowlist(c.Allowlist)
 	if err != nil {
-		return fail("trust records")
-	}
-	records, err := ghrepo.ParseRecords(file)
-	_ = file.Close()
-	if err != nil {
-		return fail("trust records")
+		return fail("allowlist")
 	}
 	keyEnv, secretEnv := "", ""
 	if c.AppKeyFile == "" {
@@ -123,7 +119,7 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 			return fail("agent certificate names the manager")
 		}
 	}
-	adapter, err := ghrepo.New(ghrepo.Config{Records: records, Key: key, Transport: o.GitHub})
+	adapter, err := ghrepo.New(ghrepo.Config{Allowlist: allowlist, Key: key, Transport: o.GitHub})
 	if err != nil {
 		return fail("GitHub adapter")
 	}
@@ -162,21 +158,16 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 		}
 		listeners = append(listeners, l)
 	}
-	config := proof.Config{AppID: records.AppID, Namespace: c.Namespace, Image: c.Image, Labels: c.Labels,
+	config := proof.Config{AppID: allowlist.AppID, Namespace: c.Namespace, Image: c.Image, Labels: c.Labels,
 		PilotLabel: c.PilotLabel, WebhookSecret: webhookSecret, MaxSnapshotAge: observationAge}
 	gate, supervisor, owner, err := protocol.RecoverGateway(ctx, b.store, config, adapter, timing, adapter, b.agent, time.Now, effectTimeout)
 	if err != nil {
 		return abort("recovery")
 	}
-	// An unchanged restart keeps the stored policy. Anything else must carry a
-	// higher version, or the gateway clears the policy as poison.
-	policy := records.Policy()
-	installed, err := gate.Installed(ctx, policy)
-	if err == nil && !installed {
-		err = gate.ReplacePolicy(ctx, policy)
-	}
-	if err != nil {
-		return abort("policy (changed records need a higher version)")
+	// Installing the same allowlist again changes nothing. A changed one takes
+	// effect now and revokes receipts it no longer allows.
+	if err = gate.ReplacePolicy(ctx, allowlist.Policy()); err != nil {
+		return abort("allowlist policy")
 	}
 	launcher, err := protocol.NewCommandAdapter(supervisor, c.Namespace)
 	if err != nil {
@@ -269,4 +260,18 @@ func (b *Broker) release() {
 	if b.lock != nil { // Last, after the store is closed.
 		_ = b.lock.Close()
 	}
+}
+
+// loadAllowlist reads the file, or AllowlistEnv when no file is named. Changing
+// it takes effect at the next start.
+func loadAllowlist(path string) (ghrepo.Allowlist, error) {
+	if path == "" {
+		return ghrepo.ParseAllowlist(strings.NewReader(os.Getenv(AllowlistEnv)))
+	}
+	file, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return ghrepo.Allowlist{}, err
+	}
+	defer file.Close()
+	return ghrepo.ParseAllowlist(file)
 }

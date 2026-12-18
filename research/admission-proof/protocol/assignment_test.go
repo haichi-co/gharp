@@ -73,8 +73,7 @@ func timedFixture(t *testing.T, timing Timing) *v2Fixture {
 	f.gateway.now = f.now
 	f.a = &assignmentAuthority{now: f.now, jobs: map[int64]JobObservation{}, scope: ScopeSnapshot{
 		Identity: f.id, AppID: f.cfg.AppID, AccountID: f.id.OrgID, OwnerType: "Organization",
-		Visibility: "private", Selection: "selected", Selected: true, RepoRunnerAllowed: true,
-		TrustDigest: fixtureTrust, ObservedAt: f.now(),
+		Visibility: "private", Selected: true, ObservedAt: f.now(),
 	}}
 	f.gateway.authority = f.a
 	f.backend.cleanup = func(_ context.Context, o Owner, l Lease) (ExitProof, error) {
@@ -460,7 +459,7 @@ func TestV2StartRace(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("start hung")
 	}
-	if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{Version: 2, ExpiresAt: f.now().Add(time.Hour)}); err != nil {
+	if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	close(ack)
@@ -541,7 +540,7 @@ func TestV2KnownCompletionOutage(t *testing.T) {
 				f.advance(time.Hour)
 				f.gateway.notify()
 				waitV2(t, func() bool { return f.backend.cleanups.Load() == 1 })
-				reason = "scope" // expiry won, but completion must still be recorded
+				reason = "runtime-timeout" // the runtime limit won, but completion must still be recorded
 			}
 			f.a.mu.Lock()
 			f.a.scopeErr, f.a.jobErr = errors.New(tokenCanary), errors.New(tokenCanary)

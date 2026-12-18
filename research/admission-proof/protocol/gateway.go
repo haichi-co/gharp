@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,8 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,34 +29,26 @@ type gatewayDelivery struct {
 type gatewayState struct {
 	ConfigDigest string
 	Revision     uint64
-	Policy       *RepoPolicy
-	Deliveries   map[string]gatewayDelivery
-	Ingress      map[string]string
-	Revocations  map[string]uint64
-	// RevokedAt is the time a review must be later than to lift each revocation.
-	RevokedAt map[string]time.Time `json:",omitempty"`
+	// Removals counts signed removal events. A queued admission that observed
+	// GitHub before one must not commit after it; receipts do not carry it.
+	Removals   uint64 `json:",omitempty"`
+	Policy     *RepoPolicy
+	Deliveries map[string]gatewayDelivery
+	Ingress    map[string]string
 }
 
 func validGatewayState(g *gatewayState) bool {
 	if g == nil {
 		return true
 	}
-	if !digest.MatchString(g.ConfigDigest) || g.Deliveries == nil || g.Ingress == nil || g.Revocations == nil {
+	if !digest.MatchString(g.ConfigDigest) || g.Deliveries == nil || g.Ingress == nil {
 		return false
 	}
-	if g.Policy != nil && (g.Policy.Version != g.Revision || !validPolicy(*g.Policy)) {
+	if g.Policy != nil && !validPolicy(*g.Policy) {
 		return false
 	}
 	for id, hash := range g.Ingress {
 		if len(id) == 0 || len(id) > 128 || !digest.MatchString(hash) {
-			return false
-		}
-	}
-	for key, rev := range g.Revocations {
-		install, repo, ok := strings.Cut(key, "/")
-		i, e1 := strconv.ParseInt(install, 10, 64)
-		r, e2 := strconv.ParseInt(repo, 10, 64)
-		if !ok || e1 != nil || e2 != nil || i <= 0 || r < 0 || rev > g.Revision || key != scopeKey(i, r) {
 			return false
 		}
 	}
@@ -66,33 +59,25 @@ func validGatewayState(g *gatewayState) bool {
 	}
 	return true
 }
-func pilotOrg(name string) bool {
-	owner, _, _ := strings.Cut(name, "/")
-	switch strings.ToLower(owner) {
-	case "haichi-co", "attention-spa", "dhdarchive":
-		return true
-	}
-	return false
-}
 
-func scopeKey(installation, repo int64) string {
-	return strconv.FormatInt(installation, 10) + "/" + strconv.FormatInt(repo, 10)
-}
+var orgName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 
 func validPolicy(p RepoPolicy) bool {
-	if p.Version == 0 || p.ExpiresAt.IsZero() {
-		return false
-	}
-	names := map[string]bool{}
-	repos := map[int64]bool{}
-	for _, entry := range p.Entries {
-		id := entry.Identity
-		r := Receipt{JobID: 1, AppID: 1, Identity: id, PolicyRevision: 1, AdmissionDigest: strings.Repeat("a", 64), LabelsDigest: strings.Repeat("b", 64), Image: "fixture@sha256:" + strings.Repeat("c", 64)}
-		if !pilotOrg(id.FullName) || !digest.MatchString(entry.Digest) || entry.ExpiresAt.IsZero() || !validReceipt(r) || names[id.FullName] || repos[id.RepoID] {
+	seen := map[string]bool{}
+	for _, entry := range p.Orgs {
+		key := "o/" + strings.ToLower(entry.Name)
+		if !orgName.MatchString(entry.Name) || entry.ID < 0 || seen[key] {
 			return false
 		}
-		names[id.FullName] = true
-		repos[id.RepoID] = true
+		seen[key] = true
+	}
+	for _, entry := range p.Repos {
+		key := "r/" + strings.ToLower(entry.Name)
+		owner, repo, _ := strings.Cut(entry.Name, "/")
+		if !fullName.MatchString(entry.Name) || !orgName.MatchString(owner) || repo == "." || repo == ".." || entry.ID < 0 || seen[key] {
+			return false
+		}
+		seen[key] = true
 	}
 	return true
 }
@@ -167,7 +152,7 @@ func NewDurableGateway(ctx context.Context, s *Store, o Owner, c proof.Config, a
 	configDigest := hex.EncodeToString(sum[:])
 	err = s.change(ctx, &o, func(st *state) error {
 		if st.Gateway == nil {
-			st.Gateway = &gatewayState{ConfigDigest: configDigest, Deliveries: map[string]gatewayDelivery{}, Ingress: map[string]string{}, Revocations: map[string]uint64{}}
+			st.Gateway = &gatewayState{ConfigDigest: configDigest, Deliveries: map[string]gatewayDelivery{}, Ingress: map[string]string{}}
 		}
 		if st.Gateway.ConfigDigest != configDigest {
 			return ErrStore
@@ -207,6 +192,20 @@ func revokeRecord(st *state, id int64, at time.Time, reason string) {
 	markDemand(st, id, "revoked", at)
 }
 
+// canonical lower-cases and sorts entries, so equivalent lists compare equal.
+func canonical(l []Allowed) []Allowed {
+	l = slices.Clone(l)
+	for i := range l {
+		l[i].Name = strings.ToLower(l[i].Name)
+	}
+	slices.SortFunc(l, func(a, b Allowed) int { return cmp.Or(strings.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID)) })
+	return l
+}
+
+// ReplacePolicy installs the allowlist. The same policy again changes nothing,
+// so a restart can install it unconditionally. Any difference takes a new
+// revision, which also revokes every receipt the new policy no longer allows;
+// an invalid one is denied and clears the policy.
 func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error {
 	defer g.notify()
 	denied := false
@@ -215,28 +214,18 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 		if gate == nil || gate.ConfigDigest != g.configDigest {
 			return ErrStore
 		}
-		old := gate.Policy
-		valid := validPolicy(p) && p.Version > gate.Revision && p.ExpiresAt.After(g.now())
-		if p.Version > gate.Revision {
-			gate.Revision = p.Version
+		valid := validPolicy(p)
+		if gate.Policy != nil && valid && slices.Equal(gate.Policy.Orgs, canonical(p.Orgs)) && slices.Equal(gate.Policy.Repos, canonical(p.Repos)) {
+			return nil
 		}
+		gate.Revision++
 		if valid {
-			p.ExpiresAt = p.ExpiresAt.UTC()
-			p.Entries = slices.Clone(p.Entries)
-			for i := range p.Entries {
-				p.Entries[i].ExpiresAt = p.Entries[i].ExpiresAt.UTC()
-				p.Entries[i].ReviewedAt = p.Entries[i].ReviewedAt.UTC()
-			}
-			gate.Policy = &p
+			gate.Policy = &RepoPolicy{Orgs: canonical(p.Orgs), Repos: canonical(p.Repos)}
 		} else {
-			gate.Policy = nil
-			denied = true
+			gate.Policy, denied = nil, true
 		}
 		for id, r := range st.Receipts {
-			entry, ok := g.trust(st, r.Receipt.Identity)
-			if !ok || old != nil && !slices.ContainsFunc(old.Entries, func(v RepoTrust) bool {
-				return v.Identity == entry.Identity && v.Digest == entry.Digest
-			}) {
+			if !g.policyAllows(st, r.Receipt.Identity) {
 				revokeRecord(st, id, g.now(), "scope")
 			}
 		}
@@ -251,58 +240,9 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 	return nil
 }
 
-// Installed reports whether exactly this policy, at this version, is the one
-// stored. A service that restarts uses it to avoid replacing a policy with
-// itself, which ReplacePolicy rejects as poison. It changes nothing.
-func (g *DurableGateway) Installed(ctx context.Context, p RepoPolicy) (bool, error) {
-	found := false
-	err := g.store.change(ctx, &g.owner, func(st *state) error {
-		gate := st.Gateway
-		if gate == nil || gate.ConfigDigest != g.configDigest {
-			return ErrStore
-		}
-		old := gate.Policy
-		found = old != nil && old.Version == p.Version && gate.Revision == p.Version && old.ExpiresAt.Equal(p.ExpiresAt) &&
-			slices.EqualFunc(old.Entries, p.Entries, func(a, b RepoTrust) bool {
-				return a.Identity == b.Identity && a.Digest == b.Digest && a.ExpiresAt.Equal(b.ExpiresAt) && a.ReviewedAt.Equal(b.ReviewedAt)
-			})
-		return nil
-	})
-	return found, err
-}
-
-func (g *DurableGateway) trust(st *state, id proof.Identity) (RepoTrust, bool) {
-	p := st.Gateway
-	if p == nil || p.ConfigDigest != g.configDigest || p.Policy == nil || !g.now().Before(p.Policy.ExpiresAt) {
-		return RepoTrust{}, false
-	}
-	for _, entry := range p.Policy.Entries {
-		if entry.Identity == id && g.now().Before(entry.ExpiresAt) && reviewedSinceRevocation(p, entry) {
-			return entry, true
-		}
-	}
-	return RepoTrust{}, false
-}
-
-// reviewedSinceRevocation reports whether the entry's review is later than
-// every revocation that covers it. A revocation never lapses with a newer
-// policy version, and one with no recorded time never lapses.
-func reviewedSinceRevocation(g *gatewayState, entry RepoTrust) bool {
-	id := entry.Identity
-	for _, key := range []string{scopeKey(id.InstallationID, 0), scopeKey(id.InstallationID, id.RepoID)} {
-		if _, revoked := g.Revocations[key]; !revoked {
-			continue
-		}
-		if at, ok := g.RevokedAt[key]; !ok || !entry.ReviewedAt.After(at) {
-			return false
-		}
-	}
-	return true
-}
-
 func (g *DurableGateway) policyAllows(st *state, id proof.Identity) bool {
-	_, ok := g.trust(st, id)
-	return ok
+	p := st.Gateway
+	return p != nil && p.ConfigDigest == g.configDigest && p.Policy != nil && p.Policy.Allows(id)
 }
 
 type demandObservation struct {
@@ -472,7 +412,7 @@ func deliveryStatus(gate *gatewayState, id, hash, semantic string) int {
 }
 
 func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEvent, delivery, hash, semantic string) (bool, int) {
-	var revision uint64
+	var revision, removals uint64
 	status := 0
 	queued := kind == "workflow_job" && e.Action == "queued"
 	err := g.store.change(ctx, &g.owner, func(st *state) error {
@@ -480,7 +420,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 		if gate == nil || gate.ConfigDigest != g.configDigest {
 			return ErrStore
 		}
-		revision = gate.Revision
+		revision, removals = gate.Revision, gate.Removals
 		status = deliveryStatus(gate, delivery, hash, semantic)
 		if status != http.StatusConflict {
 			gate.Ingress[delivery] = hash
@@ -541,7 +481,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 			switch action {
 			case "queued":
 				receipt := Receipt{jobID, g.cfg.AppID, e.identity(), gate.Revision, hash, g.labels, g.cfg.Image}
-				if gate.Revision != revision || !validReceipt(receipt) || st.Assignments[jobID].JobID != 0 ||
+				if gate.Revision != revision || gate.Removals != removals || !validReceipt(receipt) || st.Assignments[jobID].JobID != 0 ||
 					(exists && (r.Receipt != receipt || r.State != "admitted" || !demandQueued(r))) {
 					return nil
 				}
@@ -635,38 +575,10 @@ func (g *DurableGateway) revokeInstallation(st *state, kind string, e gatewayEve
 	if !removal || e.Installation.ID <= 0 {
 		return false
 	}
-	gate := st.Gateway
-	if gate.RevokedAt == nil {
-		gate.RevokedAt = map[string]time.Time{}
-	}
-	revoke := func(repo int64) {
-		key := scopeKey(e.Installation.ID, repo)
-		// No review already installed may lift this, even one dated in the
-		// future or one that a clock set back makes look later.
-		cutoff := g.now().UTC()
-		if previous := gate.RevokedAt[key]; previous.After(cutoff) {
-			cutoff = previous
-		}
-		if gate.Policy != nil {
-			for _, entry := range gate.Policy.Entries {
-				id := entry.Identity
-				covered := id.InstallationID == e.Installation.ID && (repo == 0 || id.RepoID == repo)
-				if covered && entry.ReviewedAt.After(cutoff) {
-					cutoff = entry.ReviewedAt
-				}
-			}
-		}
-		gate.Revocations[key], gate.RevokedAt[key] = gate.Revision, cutoff
-	}
-	if kind == "installation" {
-		revoke(0)
-	} else {
-		for _, repo := range e.Removed {
-			if repo.ID > 0 {
-				revoke(repo.ID)
-			}
-		}
-	}
+	// A queued admission that observed GitHub before this event must not commit
+	// after it. Any signed removal counts, listed or not, so an outsider can
+	// only make one in-flight admission retry; existing receipts are untouched.
+	st.Gateway.Removals++
 	known := false
 	for id, r := range st.Receipts {
 		if r.Receipt.Identity.InstallationID != e.Installation.ID {

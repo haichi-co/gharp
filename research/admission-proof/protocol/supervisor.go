@@ -163,7 +163,7 @@ func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 			r := st.Receipts[l.Receipt.JobID]
 			if l.Phase == Running || l.Phase == StartRequested {
 				now := gate.now()
-				entry, ok := gate.trust(st, l.Receipt.Identity)
+				ok := gate.policyAllows(st, l.Receipt.Identity)
 				limit, reason := gate.timing.MaxRuntime, "runtime-timeout"
 				if r.ActualJobID == 0 {
 					limit, reason = gate.timing.AssignmentWait, "assignment-timeout"
@@ -181,8 +181,6 @@ func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 					requestDrain(st, "scope")
 				case remaining <= 0:
 					requestDrain(st, reason)
-				default:
-					remaining = min(remaining, entry.ExpiresAt.Sub(now), st.Gateway.Policy.ExpiresAt.Sub(now))
 				}
 				last = now
 			}
