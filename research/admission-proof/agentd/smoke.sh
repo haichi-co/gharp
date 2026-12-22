@@ -133,7 +133,6 @@ d volume create --label gharp.smoke=$RUN "$VOL" >/dev/null || fail "volume creat
 [ "$(d volume inspect --format '{{index .Labels "gharp.smoke"}}' "$VOL")" = "$RUN" ] || fail "created volume lacks our label"
 [ "$(d volume inspect --format '{{.Driver}}' "$VOL")" = local ] || fail "created volume is not a local volume"
 VOLOK=1
-[ "$(d volume inspect --format '{{.Driver}}' "$VOL")" = local ] || fail "created volume is not a local volume"
 
 PROBE='
 echo uid=$(id -u)
