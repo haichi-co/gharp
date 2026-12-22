@@ -87,7 +87,7 @@ Copy `dist/` and `deploy/` to the host. `dist/` is not committed.
 docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/runner-image
 ```
 
-A pilot needs the image **published to a registry**. The agent pins `name@sha256:<64 hex>` and never pulls, and a `docker load`ed image has no repository digest, so loading it on the host is not enough. After publishing, pull that exact reference as the pilot account on the pilot daemon. Where to publish is open question 1.
+A pilot needs the image **published to a registry**. The agent pins `name@sha256:<64 hex>` and never pulls, and a `docker load`ed image has no repository digest, so loading it on the host is not enough. After publishing, pull that exact reference as the pilot account on the pilot daemon. Publish with the **Publish pilot runner image** workflow on `main`. Verify the `haichi-co/gharp-runner` package is private and copy the digest-pinned reference from the run summary. Use this same reference for promotion after pilot verification.
 
 ### 2. Owner-only: create the GitHub App and its secrets
 
@@ -329,7 +329,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 
 ## Open questions
 
-1. **Where to publish the runner image (blocks a live run).** `deploy/runner-image` builds it, but no registry holds it, so there is no `name@sha256:` reference to configure. Publishing is an owner decision.
+1. **Initial private image publication (blocks a live run).** Run the manual workflow to publish to `ghcr.io/haichi-co/gharp-runner`, verify private visibility, and pin the resulting digest. Configure host-side pull access separately.
 2. **Pilot runtime details (blocks a live run).** Missing: the pilot account's name, the Docker CLI's absolute path, how the runtime (user manager, rootless daemon, mount of `/srv/gharp-pilot`) is started and stopped, and the job network's egress controls. The units assume uid 995 and socket `/run/user/995/docker.sock` (from #11).
 3. **Doppler secret names** above are proposals; nothing exists in `infra-auth` / `prd` yet.
 4. **Label case.** README says `Linux`, `trusted`; the agent accepts lowercase labels only.
