@@ -43,7 +43,7 @@ func TestParseAllowlist(t *testing.T) {
 }
 
 func TestAllowsOwnerAndName(t *testing.T) {
-	a, err := ghrepo.ParseAllowlist(strings.NewReader(`{"appId":1,"orgs":[{"name":"Acme","id":101},{"name":"loose"}],"repos":[{"fullName":"Solo/One","id":5}]}`))
+	a, err := ghrepo.ParseAllowlist(strings.NewReader(`{"appId":1,"orgs":[{"name":"Acme","id":101},{"name":"loose"}],"repos":[{"fullName":"Solo/One","id":5},{"fullName":"ACME/explicit","id":6}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
