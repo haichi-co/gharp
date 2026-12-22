@@ -545,11 +545,21 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 // inspected as carrying this lease's labels, then requires a complete and empty
 // inventory: a stranger, a leftover anonymous volume or another lease's object
 // is never deleted and keeps the lease. It reports local facts only; the
-// registration fields stay false (see Backend), and StartsSettled is true only
-// if this process saw every effect of the lease succeed (a repeat keeps the
-// first verdict). A nil error always means a complete inventory showed the
-// daemon empty, also for a lease this backend never saw.
+// registration fields stay false (see Backend). A nil error always means a
+// complete inventory showed the daemon empty, also for a lease this backend
+// never saw.
 func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	return b.cleanup(ctx, o, l, false)
+}
+
+// CleanupAfterStart accepts the durable agent's committed start receipt for
+// this lease. Configure and Start return success only after their Docker
+// mutations complete. The daemon checks and exit checks are still required.
+func (b *Backend) CleanupAfterStart(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	return b.cleanup(ctx, o, l, true)
+}
+
+func (b *Backend) cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease, startRecorded bool) (protocol.ExitProof, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	p, err := b.plan(l)
@@ -587,9 +597,12 @@ func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Leas
 	if len(inv.all()) != 0 {
 		return protocol.ExitProof{}, protocol.ErrQuarantined
 	}
-	settled := b.retired[p.key.RequestID]
-	if b.active != nil {
-		settled = !b.active.uncertain
+	settled, retired := b.retired[p.key.RequestID]
+	if !retired {
+		settled = startRecorded
+		if b.active != nil {
+			settled = !b.active.uncertain
+		}
 	}
 	b.retired[p.key.RequestID] = settled
 	b.active = nil

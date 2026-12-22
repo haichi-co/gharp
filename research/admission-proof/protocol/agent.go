@@ -117,9 +117,17 @@ func releaseCleaned(st *agentState, next string) {
 	}
 }
 
+// A backend can opt in to recovering a committed start. It must return from
+// Configure and Start successfully only after every launch effect has settled.
+// CleanupAfterStart can then use that evidence after revalidating the lease
+// and verifying runtime and bootstrap exit.
+type cleanupAfterStart interface {
+	CleanupAfterStart(context.Context, Owner, Lease) (ExitProof, error)
+}
+
 // DurableAgent owns a separate pinned journal and a lifetime OS lock. Backend
-// certificates remain necessary: this controller cannot settle external calls
-// that survived process death, or infer GitHub settlement from local state.
+// certificates remain necessary: this controller cannot settle unknown external
+// calls or infer GitHub settlement from local state.
 //
 // A lease ends "retired" when the backend proved the registration gone, or
 // "cleaned" when it proved only local cleanup. A lease that never reached
@@ -136,6 +144,8 @@ type DurableAgent struct {
 	pins    agentPins
 	now     func() time.Time
 	timeout time.Duration
+	// Only the running record loaded on open can supply recovery evidence.
+	recoveredRunning Key
 }
 
 var _ Agent = (*DurableAgent)(nil)
@@ -217,6 +227,7 @@ func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, n
 		_ = lock.Close()
 		return nil, err
 	}
+	var recoveredRunning Key
 	err = s.change(ctx, nil, func(st *state) error {
 		if provision {
 			st.Agent = &agentState{Pins: pins, Records: map[string]agentRecord{}}
@@ -228,7 +239,13 @@ func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, n
 		a.Ready = false
 		a.NoUntracked = false
 		for key, r := range a.Records {
-			if r.Status != "retired" && r.Status != "cleaned" && r.Status != "released" && r.Status != "unseen" {
+			switch r.Status {
+			case "running":
+				// This commits only after a successful Start. The record
+				// can only be cleaned up, since Start requires "configured".
+				recoveredRunning = r.Lease.Key
+			case "retired", "cleaned", "released", "unseen":
+			default:
 				r.Status = "unknown"
 				a.Records[key] = r
 			}
@@ -240,7 +257,10 @@ func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, n
 		_ = lock.Close()
 		return nil, err
 	}
-	return &DurableAgent{s, lock, make(chan struct{}, 1), false, b, pins, now, timeout}, nil
+	return &DurableAgent{
+		store: s, lock: lock, gate: make(chan struct{}, 1), backend: b, pins: pins,
+		now: now, timeout: timeout, recoveredRunning: recoveredRunning,
+	}, nil
 }
 func (a *DurableAgent) enter(ctx context.Context) error {
 	select {
@@ -514,7 +534,12 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 	if old.Bootstrap.RunnerID > 0 {
 		l.RunnerID = old.Bootstrap.RunnerID
 	}
-	proof, err := a.backend.Cleanup(ctx, o, l)
+	var proof ExitProof
+	if backend, ok := a.backend.(cleanupAfterStart); ok && old.Status == "running" && a.recoveredRunning == l.Key {
+		proof, err = backend.CleanupAfterStart(ctx, o, l)
+	} else {
+		proof, err = a.backend.Cleanup(ctx, o, l)
+	}
 	status := "retired"
 	if unseen {
 		// Nothing was ever configured here, so the backend only removes leftovers

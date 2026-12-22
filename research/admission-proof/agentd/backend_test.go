@@ -331,6 +331,9 @@ func TestUncertainEffectsAreNeverReportedSettled(t *testing.T) {
 			if p, err = h.b.Cleanup(context.Background(), h.owner, h.lease); err != nil || p.StartsSettled {
 				t.Fatalf("repeat after uncertain effect: %+v %v", p, err)
 			}
+			if p, err = h.b.CleanupAfterStart(context.Background(), h.owner, h.lease); err != nil || p.StartsSettled {
+				t.Fatalf("restart recovery overrode a negative verdict: %+v %v", p, err)
+			}
 			if st := h.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
 				t.Fatalf("leftovers %+v", st)
 			}
