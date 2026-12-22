@@ -102,12 +102,19 @@ jobs:
           echo "entrypoint exit $status after $(( $(date +%s) - start ))s"
           echo "--- stdout"; cat "$RUNNER_TEMP/stdout.log"
           echo "--- stderr"; cat "$RUNNER_TEMP/stderr.log"
-          hardened --entrypoint /bin/sh gharp-runner:probe -c \
-            'du -sh /runner-state/runner; ls -la /runner-state /runner-state/runner; cat /runner-state/configure.log' >"$RUNNER_TEMP/volume.log" 2>&1
-          echo "--- volume"; cat "$RUNNER_TEMP/volume.log"
           [ "$status" -eq 1 ]
           [ ! -s "$RUNNER_TEMP/stdout.log" ]
           grep -q 'runner configuration failed' "$RUNNER_TEMP/stderr.log"
+          hardened --entrypoint /bin/sh gharp-runner:probe -euc '
+            [ ! -e /runner-state/configure.log ]
+            cd /runner-state/runner
+            status=0
+            ACTIONS_RUNNER_INPUT_TOKEN=bogus HOME=/tmp ./config.sh \
+              --unattended --ephemeral --disableupdate --no-default-labels \
+              --url https://github.com/haichi-co/gharp-ci-probe-does-not-exist \
+              --name ci-probe --labels ci-probe --work /actions-runner/_work || status=$?
+            [ "$status" -ne 0 ]
+          ' >"$RUNNER_TEMP/volume.log" 2>&1
           grep -q 'Http response code: NotFound' "$RUNNER_TEMP/volume.log"
           if grep -iE 'unhandled exception|already configured|read-only file system|access to the path|unauthorizedaccess|ioexception|notfoundexception|bogus' "$RUNNER_TEMP/volume.log"; then
             echo 'the runner failed before reaching GitHub, or printed the token' >&2

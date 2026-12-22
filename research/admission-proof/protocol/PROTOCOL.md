@@ -427,7 +427,7 @@ Container flags (both containers): `--pull never --restart no --user 1001:1001 -
 
 ### Image contract
 
-The pinned image must provide `entrypoint` with two modes: `configure --state-dir D --url URL --name NAME --labels L` reads the token as one line from stdin, registers an ephemeral runner, keeps its state in `D`, prints `GHARP_RUNNER_ID=<n>`, exits 0 and does not start the listener; `listen --state-dir D` runs the listener from that state. `D` must be writable by uid 1001. The stock runner `config.sh` takes the token only as an argument, so a thin wrapper is needed in the image. The `ProcessExited`, `TokenRemoved` and `ListenerNotStarted` fields rely on this contract: the agent verifies the exit code and the single id line, not what happens inside.
+The pinned image must provide `entrypoint` with two modes: `configure --state-dir D --url URL --name NAME --labels L` reads the token as one line from stdin, registers an ephemeral runner, keeps its state in `D`, prints `GHARP_RUNNER_ID=<n>`, exits 0 and does not start the listener; `listen --state-dir D` runs the listener from that state. `D` must be writable by uid 1001. The wrapper passes the token to the pinned runner's `config.sh` in `ACTIONS_RUNNER_INPUT_TOKEN` for that command only, keeps the token out of argv, and discards configuration output. The `ProcessExited`, `TokenRemoved` and `ListenerNotStarted` fields rely on this contract: the agent verifies the exit code and the single id line, not what happens inside.
 
 ### Registration is never claimed by the agent
 

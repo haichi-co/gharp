@@ -83,6 +83,7 @@ printf '%s' "$HOME" >"$log/config.home"
 printf '%s' "$0" >"$log/config.path"
 echo 'GHARP_RUNNER_ID=999'
 echo 'noise' >&2
+printf '%s\n' "${ACTIONS_RUNNER_INPUT_TOKEN-}" >&2
 printf '\357\273\277%s\n' '`+runner+`' >"${0%/*}/.runner"
 echo '{}' >"${0%/*}/.credentials"
 exit `+string(rune('0'+exit))+"\n")
@@ -156,8 +157,8 @@ func TestRunnerEntrypointConfigure(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(i.root, ".runner")); !errors.Is(err, os.ErrNotExist) {
 			t.Error("registration written into the image's root")
 		}
-		if log, err := os.ReadFile(filepath.Join(i.state, "configure.log")); err != nil || !strings.Contains(string(log), "noise") || strings.Contains(string(log), token) {
-			t.Errorf("configure.log: %q %v", log, err)
+		if _, err := os.Stat(filepath.Join(i.state, "configure.log")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("configure output persisted in the volume: %v", err)
 		}
 	}
 }

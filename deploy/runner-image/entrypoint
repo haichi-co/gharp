@@ -77,12 +77,12 @@ configure() {
 	copy || fail 'cannot copy the runner'
 
 	# The token goes in the environment of this one command, never in argv. The
-	# runner never prints it; its output stays in the volume, for diagnosis only.
+	# runner output is discarded so it cannot persist in listener state.
 	status=0
 	ACTIONS_RUNNER_INPUT_TOKEN="$token" HOME=/tmp "$RUN_DIR/config.sh" \
 		--unattended --ephemeral --disableupdate --no-default-labels \
 		--url "$url" --name "$name" --labels "$labels" --work "$RUNNER_ROOT/_work" \
-		</dev/null >"$STATE_DIR/configure.log" 2>&1 || status="$?"
+		</dev/null >/dev/null 2>&1 || status="$?"
 	unset token
 	[ "$status" -eq 0 ] || fail 'runner configuration failed'
 
