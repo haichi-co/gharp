@@ -15,7 +15,8 @@
 #            [--docker /path/to/docker] [--execute]
 #
 # --agent-store is the agent's store.path; the smoke refuses to run while the
-# agent holds PATH.lock (or when that lock cannot be tested without flock).
+# agent holds PATH.lock (or when that lock cannot be acquired). It holds the
+# same exclusive lock through final cleanup and inventory verification.
 set -eu
 
 DOCKER=docker
@@ -63,7 +64,7 @@ TMPFS_WORK="/actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001
 cat <<PLAN
 Plan (daemon: $HOST, data root: $DATA_ROOT)
   1. refuse unless: not root, socket exists, 'docker info' succeeds and reports rootless with exactly this data root,
-     the agent does not hold $AGENT_STORE.lock, and every inventory command succeeds and shows NO containers, NO volumes and no gharp-smoke-* network
+     this smoke holds $AGENT_STORE.lock exclusively, and every inventory command succeeds and shows NO containers, NO volumes and no gharp-smoke-* network
   2. image must already be present locally (no pull): $IMAGE
   3. docker network create --internal $NET   (no egress); verify its label (gharp.smoke=$RUN) and keep its ID
   4. docker volume create $VOL               ; verify its label
@@ -81,12 +82,14 @@ if [ "$EXECUTE" != yes ]; then
 	exit 0
 fi
 
-# The agent's own daemon must not be in use: its lifetime lock is PATH.lock.
-if [ -e "$AGENT_STORE.lock" ]; then
-	command -v flock >/dev/null 2>&1 || fail "flock is missing; cannot prove the agent is stopped"
-	flock -n "$AGENT_STORE.lock" true || fail "the agent holds $AGENT_STORE.lock; stop it first"
-fi
+# Before the lock: a root-owned lock file would lock the agent out.
 [ "$(id -u)" != 0 ] || fail "must not run as root"
+# Hold the same lifetime lock as the agent, even before first provisioning.
+# A probe followed by release would allow the agent to start during the smoke.
+command -v flock >/dev/null 2>&1 || fail "flock is missing; cannot acquire the agent lock"
+umask 077
+exec 9>>"$AGENT_STORE.lock"
+flock -n 9 || fail "the agent holds $AGENT_STORE.lock or the lock is unavailable"
 unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY DOCKER_API_VERSION DOCKER_CONFIG
 DOCKER_HOST=$HOST
 export DOCKER_HOST
@@ -128,6 +131,7 @@ NETID=$NETID_NEW
 
 d volume create --label gharp.smoke=$RUN "$VOL" >/dev/null || fail "volume create failed"
 [ "$(d volume inspect --format '{{index .Labels "gharp.smoke"}}' "$VOL")" = "$RUN" ] || fail "created volume lacks our label"
+[ "$(d volume inspect --format '{{.Driver}}' "$VOL")" = local ] || fail "created volume is not a local volume"
 VOLOK=1
 [ "$(d volume inspect --format '{{.Driver}}' "$VOL")" = local ] || fail "created volume is not a local volume"
 
