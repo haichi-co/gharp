@@ -305,24 +305,45 @@ func TestSmokeScriptHardening(t *testing.T) {
 			t.Fatalf("%d %q %q", code, out, calls)
 		}
 	})
+	t.Run("refuses root before creating the lock file", func(t *testing.T) {
+		if _, err := exec.LookPath("flock"); err != nil {
+			t.Skip("no flock")
+		}
+		store := filepath.Join(t.TempDir(), "agent.db")
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "id"), []byte("#!/bin/sh\necho 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, code, calls := smoke(t, bin+string(os.PathListSeparator)+path, "--agent-store", store, "--execute")
+		if code != 2 || calls != "" || !strings.Contains(out, "must not run as root") {
+			t.Fatalf("%d %q %q", code, out, calls)
+		}
+		// A root-owned lock file would lock the agent's account out.
+		if _, err := os.Stat(store + ".lock"); !os.IsNotExist(err) {
+			t.Fatal("lock file created before the root check", err)
+		}
+	})
 	t.Run("holds the agent lock until exit even when initially absent", func(t *testing.T) {
-		flock, err := exec.LookPath("flock")
+		real, err := exec.LookPath("flock")
 		if err != nil {
 			t.Skip("no flock")
 		}
 		store := filepath.Join(t.TempDir(), "agent.db")
 		bin := t.TempDir()
-		// The root check is after acquisition and before any Docker call.
-		// A second independent open must fail while the script is alive.
-		stub := "#!/bin/sh\nif flock -n '" + store + ".lock' true; then echo LOCK_NOT_HELD >&2; else echo LOCK_HELD >&2; fi\necho 0\n"
-		if err := os.WriteFile(filepath.Join(bin, "id"), []byte(stub), 0o755); err != nil {
+		// The wrapper takes the lock as the script asks, then checks that an
+		// independent open cannot take it while the script is alive.
+		wrapper := "#!/bin/sh\n'" + real + "' \"$@\" || exit $?\nif '" + real + "' -n '" + store + ".lock' true; then echo LOCK_NOT_HELD >&2; else echo LOCK_HELD >&2; fi\n"
+		if err := os.WriteFile(filepath.Join(bin, "flock"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "id"), []byte("#!/bin/sh\necho 1000\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		out, code, calls := smoke(t, bin+string(os.PathListSeparator)+path, "--agent-store", store, "--execute")
 		if code != 2 || calls != "" || !strings.Contains(out, "LOCK_HELD") || strings.Contains(out, "LOCK_NOT_HELD") {
 			t.Fatalf("%d %q %q", code, out, calls)
 		}
-		if err := exec.Command(flock, "-n", store+".lock", "true").Run(); err != nil {
+		if err := exec.Command(real, "-n", store+".lock", "true").Run(); err != nil {
 			t.Fatal("lock was not released on exit", err)
 		}
 	})

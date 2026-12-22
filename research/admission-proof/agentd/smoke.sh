@@ -82,13 +82,14 @@ if [ "$EXECUTE" != yes ]; then
 	exit 0
 fi
 
+# Before the lock: a root-owned lock file would lock the agent out.
+[ "$(id -u)" != 0 ] || fail "must not run as root"
 # Hold the same lifetime lock as the agent, even before first provisioning.
 # A probe followed by release would allow the agent to start during the smoke.
 command -v flock >/dev/null 2>&1 || fail "flock is missing; cannot acquire the agent lock"
 umask 077
 exec 9>>"$AGENT_STORE.lock"
 flock -n 9 || fail "the agent holds $AGENT_STORE.lock or the lock is unavailable"
-[ "$(id -u)" != 0 ] || fail "must not run as root"
 unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY DOCKER_API_VERSION DOCKER_CONFIG
 DOCKER_HOST=$HOST
 export DOCKER_HOST
