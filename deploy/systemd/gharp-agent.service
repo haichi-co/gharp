@@ -8,6 +8,9 @@
 Description=gharp runtime agent (dedicated rootless daemon only)
 Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
 After=network.target
+# Keep the broker present whenever this agent is active, including after a crash.
+# Stop the agent (or both units together) to keep the broker stopped.
+Upholds=gharp-broker.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

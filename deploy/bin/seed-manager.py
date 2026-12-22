@@ -8,11 +8,12 @@ so start the manager once to create its schema, stop it, then run this.
 Secrets are read from files and never printed.
 
   seed-manager.py --db /var/lib/gharp-manager/gharp.db --base-url https://HOST \
-      --app-id 123 --webhook-secret-file /etc/gharp/secrets/webhook-secret \
-      --pem-file /etc/gharp/secrets/manager-unregistered.pem \
+      --app-id 123 --webhook-secret-file /run/credentials/gharp-seed-manager.service/webhook-secret \
+      --pem-file /run/credentials/gharp-seed-manager.service/manager-unregistered.pem \
       --installation INSTALLATION_ID:ACCOUNT_ID:LOGIN [--installation ...] [--force]
 
-Run as the manager's user (sudo -u gharp-manager) so file ownership is kept.
+Run as the manager's user via the transient service in the runbook, which
+passes only the two needed credentials without changing root-only permissions.
 installation_repos is not touched: the manager fills it from queued webhooks.
 """
 import argparse

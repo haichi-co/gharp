@@ -12,7 +12,7 @@ Issue #56 names `deploy/` and `docs/runbook.md`, and neither `AGENTS.md` nor `RE
 
 ```text
 deploy/systemd/      gharp-agent, gharp-ghapi, gharp-broker, gharp-manager units
-                     (gharp-broker is BindsTo gharp-agent, see the coupling note below)
+                     (broker BindsTo agent; agent Upholds broker, see the coupling note below)
 deploy/sysusers.d/   the three service users (the agent uses the existing pilot account)
 deploy/tmpfiles.d/   directories and modes
 deploy/etc/          *.example templates, placeholders only
@@ -26,7 +26,7 @@ deploy/bin/          gen-tls.sh, gen-unregistered-pem.sh, fetch-secrets.sh, extr
 | `gharp-broker` | `gharp-broker` | 8080 webhook, 8443 command, 8444 reconciler | 256M, 25% CPU, 128 tasks |
 | `gharp-manager` | `gharp-manager` | 9000 (binds all interfaces; the unit's IP filter makes it loopback-only) | 256M, 25% CPU, 128 tasks |
 
-The 1.25 CPU / 4 GiB / 768-task slice from #5/#11 belongs to the pilot account's cgroup and bounds the job containers; the units above add about 0.9 GiB outside it. **Broker and agent are coupled (#67).** `gharp-broker.service` has `BindsTo=` and `After=gharp-agent.service`. The broker keeps using the session it opened with one agent process, and a restarted agent refuses that session, so the lease would stay stuck until someone restarted the broker. Now systemd stops the broker whenever the agent stops and restarts it when the agent is restarted, including a crash restart by `Restart=on-failure`. Consequences: stopping the agent stops the broker; restarting the agent restarts both; restarting the broker alone does not touch the agent. This has not been run on a host (see [what was not verified](#what-was-not-verified)).
+The 1.25 CPU / 4 GiB / 768-task slice from #5/#11 belongs to the pilot account's cgroup and bounds the job containers; the units above add about 0.9 GiB outside it. **Broker and agent are coupled (#67).** `gharp-broker.service` has `BindsTo=` and `After=gharp-agent.service`. The broker keeps using the session it opened with one agent process, and a restarted agent refuses that session, so the lease would stay stuck until someone restarted the broker. `BindsTo=` with `After=` stops the broker when the agent is inactive; the agent's `Upholds=gharp-broker.service` starts the broker whenever the agent is active and the broker is inactive or failed. Consequences: stopping the agent stops the broker; the agent's recovery starts the broker again; restarting the broker alone does not touch the agent. To keep the broker stopped, stop the agent as well (or stop both in one transaction). This has not been run on a host (see [what was not verified](#what-was-not-verified)).
 
 `gharp-agent` and `gharp-manager` have `IPAddressDeny=any` with loopback allowed, which also keeps the manager away from GitHub at the host (the mediator's open gate). Job containers are not covered by that filter.
 
@@ -103,10 +103,11 @@ Do this before the configuration files, because the App ID goes into them.
 
 ```sh
 PILOT=$(getent passwd 995 | cut -d: -f1); echo "pilot account: $PILOT"
-sudo install -m 0644 deploy/sysusers.d/gharp.conf /etc/sysusers.d/gharp.conf && sudo systemd-sysusers
+sudo install -m 0644 deploy/sysusers.d/gharp.conf /etc/sysusers.d/gharp.conf && sudo systemd-sysusers /etc/sysusers.d/gharp.conf
 sed "s/gharp-pilot/$PILOT/g" deploy/tmpfiles.d/gharp.conf | sudo tee /etc/tmpfiles.d/gharp.conf >/dev/null
-sudo systemd-tmpfiles --create
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/gharp.conf
 sudo install -m 0755 -o root -g root dist/gharp-* /opt/gharp/bin/
+sudo install -m 0755 -o root -g root deploy/bin/seed-manager.py /opt/gharp/bin/
 sudo ln -sf /opt/gharp/bin/gharp-docker /opt/gharp/shim/docker
 ```
 
@@ -180,22 +181,26 @@ The manager keeps its App record in its own SQLite store; no flag or variable se
 
 ```sh
 sudo systemctl start gharp-manager; sleep 5; sudo systemctl stop gharp-manager
-sudo -u gharp-manager deploy/bin/seed-manager.py --db /var/lib/gharp-manager/gharp.db \
+sudo systemd-run --unit=gharp-seed-manager --wait --collect --pipe \
+  --uid=gharp-manager --gid=gharp-manager --property=UMask=0077 \
+  --property=LoadCredential=webhook-secret:/etc/gharp/secrets/webhook-secret \
+  --property=LoadCredential=manager-unregistered.pem:/etc/gharp/secrets/manager-unregistered.pem \
+  /opt/gharp/bin/seed-manager.py --db /var/lib/gharp-manager/gharp.db \
   --base-url https://<PUBLIC_HOST> --app-id <APP_ID> \
-  --webhook-secret-file /etc/gharp/secrets/webhook-secret \
-  --pem-file /etc/gharp/secrets/manager-unregistered.pem \
+  --webhook-secret-file /run/credentials/gharp-seed-manager.service/webhook-secret \
+  --pem-file /run/credentials/gharp-seed-manager.service/manager-unregistered.pem \
   --installation <INSTALLATION_ID>:<ORG_ID>:<ORG>      # repeat per organization
 ```
 
-The installation ID is the number in the URL after installing the App (`https://github.com/organizations/<ORG>/settings/installations/<ID>`); the account ID is `gh api orgs/<ORG> -q .id`. `--base-url` must equal `BASE_URL` exactly. The script (python3 standard library only) writes `app_config` and `installations`, nothing else, is safe to re-run, never prints a secret, and refuses to run while `gharp-manager` is active unless `--force`. The manager fills `installation_repos` itself from queued webhooks; the `installations` row must exist before the first job. The manager's webhook secret must be the real one (it re-verifies the forwarded signature; an empty secret never verifies); the PEM is the unregistered one.
+The transient service runs as `gharp-manager` and receives only the two specified credentials; the root-only source files and directory retain their modes. Do not copy the real App key to the manager or relax secret permissions. The installation ID is the number in the URL after installing the App (`https://github.com/organizations/<ORG>/settings/installations/<ID>`); the account ID is `gh api orgs/<ORG> -q .id`. `--base-url` must equal `BASE_URL` exactly. The script (python3 standard library only) writes `app_config` and `installations`, nothing else, is safe to re-run, never prints a secret, and refuses to run while `gharp-manager` is active unless `--force`. The manager fills `installation_repos` itself from queued webhooks; the `installations` row must exist before the first job. The manager's webhook secret must be the real one (it re-verifies the forwarded signature; an empty secret never verifies); the PEM is the unregistered one.
 
-Do not `systemctl enable` yet: the pilot runtime is not autostarted, so the agent cannot start at boot. Once enabled, the broker follows the agent (`BindsTo=`).
+Do not `systemctl enable` yet: the pilot runtime is not autostarted, so the agent cannot start at boot. Once the agent is started, it upholds the broker (`Upholds=`), even before enabling either unit.
 
 ## Start order, health checks, how to tell it works
 
 ```sh
 sudo systemctl start gharp-agent gharp-ghapi
-sudo systemctl start gharp-broker      # recovery needs the agent reachable; BindsTo= would start it anyway
+sudo systemctl start gharp-broker      # also started by the agent's Upholds=
 sudo systemctl start gharp-manager
 # then the ingress (last, so no webhook arrives before the stack is up)
 systemctl is-active gharp-agent gharp-ghapi gharp-broker gharp-manager
@@ -219,8 +224,6 @@ gh api orgs/<ORG> -q .id               # numeric organization ID
 gh api repos/<OWNER>/<REPO> -q .id     # numeric repository ID
 sudoedit /etc/gharp/allowlist.json     # add {"name":"<ORG>","id":<ORG_ID>} to "orgs" or {"fullName":"<OWNER>/<REPO>","id":<REPO_ID>} to "repos"
 python3 -m json.tool /etc/gharp/allowlist.json >/dev/null && echo json ok
-sudo systemctl restart gharp-broker
-systemctl is-active gharp-broker
 ```
 
 Include the numeric ID: a name alone is accepted, but the ID survives a rename and a recreated name does not inherit access. Names match case-insensitively; an organization entry admits all its repositories; a duplicate or malformed entry stops the broker from starting (it names the stage `allowlist` and serves nothing). The mediator reads the same file (#60): the whole change is this one edit plus a restart of **both** `gharp-broker` and `gharp-ghapi`.
@@ -245,18 +248,19 @@ GitHub must be able to reach exactly one thing: `POST https://<PUBLIC_HOST>/gith
 ```sh
 cloudflared tunnel create gharp-pilot
 cloudflared tunnel route dns gharp-pilot <PUBLIC_HOST>
-# /etc/cloudflared/config.yml
+# /etc/gharp/cloudflared.yml (dedicated config; root-only credentials)
 #   tunnel: <TUNNEL_ID>
-#   credentials-file: /etc/cloudflared/<TUNNEL_ID>.json
+#   credentials-file: /etc/gharp/secrets/<TUNNEL_ID>.json
 #   ingress:
 #     - hostname: <PUBLIC_HOST>
 #       path: ^/github/webhook$
 #       service: http://127.0.0.1:8080
 #     - service: http_status:404
-sudo cloudflared service install
+# Install the generated tunnel credentials root-only at the path above.
+sudo cloudflared tunnel --config /etc/gharp/cloudflared.yml run gharp-pilot
 ```
 
-Tailscale Funnel to `127.0.0.1:8080` is the alternative. `cloudflared` is not part of this kit's units and was not checked on the host. Set `BASE_URL` in `manager.env` to `https://<PUBLIC_HOST>` (upstream requires it and treats it as sticky). Outbound needs: `api.github.com` (broker, mediator), `ghcr.io` (image pulls by the pilot daemon). Job egress is the #5 gate.
+The example runs only the dedicated pilot tunnel in the foreground. Configure its persistent service separately if needed; do not install, stop, or overwrite a shared Cloudflare service or route. Tailscale Funnel to `127.0.0.1:8080` is the alternative. `cloudflared` is not part of this kit's units and was not checked on the host. Set `BASE_URL` in `manager.env` to `https://<PUBLIC_HOST>` (upstream requires it and treats it as sticky). Outbound needs: `api.github.com` (broker, mediator), `ghcr.io` (image pulls by the pilot daemon). Job egress is the #5 gate.
 
 ## Recreating the job network
 
@@ -272,9 +276,9 @@ Then, as the pilot account against the pilot socket only, remove and recreate th
 
 Applies to #69. **Recognize it:** the agent or the whole host restarted while a job was running, and afterwards no new job starts although the slot should be free: jobs with the test label stay queued, the broker keeps failing at start with a `recovery` stage (or runs but never admits a job), and `systemctl` shows it restarting until the start limit. The repository does not document the log text, and none of this has been seen on a host. First rule out the ordinary delays: wait out the 2-minute settlement grace after the last container was removed, and check that GitHub is reachable and the repository is still allowlisted (a removed repository's lease cannot be settled). Only then do the manual recovery, and only with the owner's approval.
 
-1. **Stop the stack**, ingress first so no webhook arrives: `sudo systemctl stop cloudflared gharp-manager gharp-broker gharp-agent` (skip `cloudflared` if the App's webhook was set to inactive instead).
+1. **Stop the stack**, ingress first so no webhook arrives: disable this App's webhook (or stop only its dedicated ingress), then `sudo systemctl stop gharp-manager gharp-broker gharp-agent`. Never stop a shared ingress service.
 2. **Confirm on the pilot socket that no container or volume exists**, as the pilot account against `unix:///run/user/995/docker.sock` only: `docker ps -a -q` and `docker volume ls -q` must both print nothing. If anything is listed, stop here: read its `gharp.lease` label, remove it by hand only when it is the job's own, and ask the owner if unsure.
-3. **Confirm on GitHub that the runner is gone**, for every repository that ran a job: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | select(.name | startswith("gharp-pilot-")) | {id, name, status}'` prints nothing. A leftover can be removed in the repository's Settings, Actions, Runners, or with `gh api -X DELETE repos/<OWNER>/<REPO>/actions/runners/<ID>`.
+3. **Confirm on GitHub that the runner is gone**, for every repository that ran a job: `gh api --paginate repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | select(.name | startswith("gharp-pilot-")) | {id, name, status}'` prints nothing and exits successfully. A leftover can be removed in the repository's Settings, Actions, Runners, or with `gh api -X DELETE repos/<OWNER>/<REPO>/actions/runners/<ID>`.
 4. **Move both journals aside, never delete them:**
 
    ```sh
@@ -297,10 +301,9 @@ Start with the unique test label `gharp-pilot-test` (already in the templates). 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
 
 ```sh
-sudo systemctl stop cloudflared          # or switch the App's webhook to inactive
-# let a running job finish (watch it in GitHub), then:
-sudo systemctl stop gharp-broker         # ingress first; a held lease stays for the next start to drain
-sudo systemctl stop gharp-manager gharp-ghapi gharp-agent
+# First disable this App's webhook or stop only its dedicated ingress.
+# Let a running job finish (watch it in GitHub), then stop both coupled units:
+sudo systemctl stop gharp-manager gharp-ghapi gharp-broker gharp-agent
 sudo systemctl disable gharp-broker gharp-manager gharp-ghapi gharp-agent   # only if they were ever enabled
 ```
 
@@ -308,9 +311,9 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 
 ## Known limits
 
-- **After a job the slot stays held for at least the 2-minute settlement grace** (#59); a GitHub error extends it. Absence for two minutes plus a dead container is an operational judgment, not proof that no registration can complete; the residual risk is in `protocol/PROTOCOL.md`, Registration settlement. A repository removed from the allowlist cannot be settled and its lease stays quarantined.
+- **After a job the slot stays held for at least the 2-minute settlement grace** (#59, approved for the restricted pilot only; not production); a GitHub error extends it. Absence for two minutes plus a dead container is an operational judgment, not proof that no registration can complete; the residual risk is in `protocol/PROTOCOL.md`, Registration settlement. A repository removed from the allowlist cannot be settled and its lease stays quarantined.
 - Allowlist changes take effect only at a restart of `gharp-broker` and `gharp-ghapi`; a mediator restart leaves the manager's reads failing for up to about 55 minutes.
-- Restarting or stopping the agent restarts or stops the broker (`BindsTo=`, #67).
+- Stopping the agent stops the broker (`BindsTo=`); agent recovery upholds the broker (`Upholds=`, #67). Stop both to keep the broker down.
 - Resource limits on the four services, the tmpfs sizes (`/tmp` 256m, `_work` 1g; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
 - The mediator does not authenticate the manager; only loopback reachability protects it. Job containers must not reach it (job network rules, #5).
 - Ghost registrations are no longer cleaned up by the manager; cleanup rests on the broker's settlement (#59).
@@ -329,8 +332,8 @@ Settled since the first draft: the token placeholder (hidden in a template comme
 
 No host, Doppler, GitHub App or network was touched, so none of the following ran: installing or starting any unit; the `LoadCredential` paths and sandbox directives on Ubuntu 24.04; `IPAddressDeny` behavior; the pilot socket and agent hardening on the real daemon, including `smoke.sh --execute` (only its dry run was run); the extract script; `fetch-secrets.sh` against Doppler; `seed-manager.py` against a real manager schema (it was run only against a stand-in with the documented table and column names); cloudflared; the manager starting with this environment; a webhook, a job, or any GitHub permission set.
 
-**The `BindsTo=` coupling of broker and agent (#67) is untested.** Whether systemd really restarts the broker when it restarts the agent after a crash, whether the broker's start limit (5 in 300 s) is hit by an agent that keeps crashing, and what the broker does when its agent restarts during a drain, are all unobserved.
+**The `BindsTo=`/`Upholds=` coupling of broker and agent (#67) is untested on a running host.** Whether systemd really restarts the broker when it restarts the agent after a crash, whether the broker's start limit (5 in 300 s) is hit by an agent that keeps crashing, and what the broker does when its agent restarts during a drain, are all unobserved.
 
 **The recovery procedure and the network recreation steps were never executed**: they were derived from the code and `PROTOCOL.md`, not run against a real stuck lease. The log text that identifies a stuck lease is not documented.
 
-Checked offline, on the Linux sandbox: `systemd-analyze verify` on the four units reports only that the binaries under `/opt/gharp/bin` do not exist there; with stand-in executables in a scratch root it prints nothing and exits 0 (a syntax and dependency check, not a sandbox-behavior check). `deploytest` loads each `deploy/etc/*.json.example` through the real `broker.LoadConfig`, `agentd.LoadConfig` and `ghrepo.ParseAllowlist` after replacing placeholders with dummy values, shows the unedited allowlist refused, and checks the cross-file values listed above and in the unit files. The scripts pass `bash -n` or `sh -n` matching their shebangs, and `seed-manager.py` passes `py_compile`; `shellcheck` is not available here. `gen-tls.sh` was run end to end earlier with OpenSSL 3.5.6 and passed its own role-separation checks (Ubuntu ships OpenSSL 3.0, not run). The smoke script's dry run prints its plan with the options used in this runbook. Flag, field and variable names come from the code, `PROTOCOL.md` and upstream v1.3.3's `internal/config/config.go`.
+Checked offline, on the Linux sandbox: `systemd-analyze verify` on the four units reports only that the binaries under `/opt/gharp/bin` do not exist there; with stand-in executables in a scratch root it prints nothing and exits 0 (a syntax and dependency check, not a sandbox-behavior check). `deploytest` loads each `deploy/etc/*.json.example` through the real `broker.LoadConfig`, `agentd.LoadConfig` and `ghrepo.ParseAllowlist` after replacing placeholders with dummy values, shows the unedited allowlist refused, and checks the cross-file values listed above and in the unit files. The scripts pass `bash -n` or `sh -n` matching their shebangs, and `seed-manager.py` passes Python syntax checks; their executable modes are checked by `deploytest`; `shellcheck` is not available here. `gen-tls.sh` was run end to end earlier with OpenSSL 3.5.6 and passed its own role-separation checks (Ubuntu ships OpenSSL 3.0, not run). The smoke script's dry run prints its plan with the options used in this runbook. Flag, field and variable names come from the code, `PROTOCOL.md` and upstream v1.3.3's `internal/config/config.go`.

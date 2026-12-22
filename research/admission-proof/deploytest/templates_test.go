@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -186,6 +187,9 @@ func TestTemplatesAgree(t *testing.T) {
 	if want := "/run/user/" + strconv.Itoa(a.Docker.UID) + "/docker.sock"; !strings.Contains(read(t, "systemd/gharp-agent.service"), want) || a.Docker.Host != "unix://"+want {
 		t.Errorf("agent unit and agent.json disagree on the socket %s", want)
 	}
+	if !strings.Contains(read(t, "systemd/gharp-agent.service"), "\nUpholds=gharp-broker.service\n") {
+		t.Error("agent unit must uphold the broker after restart (#67)")
+	}
 	unit := read(t, "systemd/gharp-broker.service")
 	for _, want := range []string{"BindsTo=gharp-agent.service", "After=network-online.target gharp-agent.service"} {
 		if !strings.Contains(unit, want) {
@@ -242,4 +246,19 @@ func contains(l []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func TestDeploymentScriptsExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no Unix executable mode")
+	}
+	for _, name := range []string{"extract-manager.sh", "fetch-secrets.sh", "gen-tls.sh", "gen-unregistered-pem.sh", "seed-manager.py"} {
+		info, err := os.Stat(filepath.Join(deployDir, "bin", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o111 != 0o111 {
+			t.Errorf("%s must be executable, got %v", name, info.Mode())
+		}
+	}
 }
