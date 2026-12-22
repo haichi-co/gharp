@@ -181,7 +181,7 @@ func (c Config) validate() error {
 	if c.Docker.UID <= 0 || c.Docker.Host != "unix:///run/user/"+strconv.Itoa(c.Docker.UID)+"/docker.sock" {
 		return errConfig
 	}
-	if !canonical(c.DataRoot) || !dnsName.MatchString(c.Docker.NetworkDriver) {
+	if !canonical(c.DataRoot) || c.Docker.NetworkDriver != "bridge" {
 		return errConfig
 	}
 	switch c.Docker.Network {
@@ -196,13 +196,27 @@ func (c Config) validate() error {
 	}
 	seen := []string{c.Runner.StateDir}
 	for _, t := range c.Runner.Tmpfs {
-		if !inPath.MatchString(t.Path) || !canonical(t.Path) || t.Path == "/" || !tmpfsSize.MatchString(t.Size) || slices.Contains(seen, t.Path) {
+		if !inPath.MatchString(t.Path) || !canonical(t.Path) || t.Path == "/" || !tmpfsSize.MatchString(t.Size) {
+			return errConfig
+		}
+		// _diag is a measured result (#11): any other size, or exec, is a mistake.
+		if t.Path == diagPath && (t.Size != "32m" || t.Exec) {
+			return errConfig
+		}
+		if slices.ContainsFunc(seen, func(o string) bool { return overlaps(o, t.Path) }) || within(c.Runner.Entrypoint, t.Path) {
 			return errConfig
 		}
 		seen = append(seen, t.Path)
 	}
 	return nil
 }
+
+// within reports whether a equals b or lies below it, by whole path segments.
+func within(a, b string) bool {
+	return a == b || b == "/" || strings.HasPrefix(a, b+"/")
+}
+
+func overlaps(a, b string) bool { return within(a, b) || within(b, a) }
 
 // canonical accepts only an absolute path that cleaning would not change.
 func canonical(p string) bool {

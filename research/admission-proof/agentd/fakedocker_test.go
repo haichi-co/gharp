@@ -59,8 +59,10 @@ type fakeFaults struct {
 	// Malformed makes inspect listings garbage.
 	Malformed bool
 	// Daemon identity knobs; empty means the dedicated rootless daemon.
-	DaemonID, DataRoot, NetDriver string
-	Rootful, NoNetwork            bool
+	DaemonID, DataRoot, NetDriver, NetID string
+	Rootful, NoNetwork                   bool
+	// Repeat makes inspect repeat its first row in place of its last.
+	Repeat bool
 }
 type fakeCall struct {
 	Args  []string
@@ -141,7 +143,7 @@ func fakeDocker(dir string, args []string) int {
 		if faults.NoNetwork {
 			return 1
 		}
-		fmt.Println(orDefault(faults.NetDriver, "bridge"))
+		fmt.Printf("%s|%s\n", orDefault(faults.NetID, fmt.Sprintf("%064x", 0xabc)), orDefault(faults.NetDriver, "bridge"))
 		return 0
 	case "create":
 		name := flagValue("--name")
@@ -213,6 +215,9 @@ func fakeDocker(dir string, args []string) int {
 			fmt.Println("garbage")
 			return 0
 		}
+		if faults.Repeat && len(refs) > 1 {
+			refs = append(refs[:len(refs)-1:len(refs)-1], refs[0])
+		}
 		for _, ref := range refs {
 			c := find(ref)
 			if c == nil {
@@ -236,7 +241,11 @@ func fakeDocker(dir string, args []string) int {
 			fmt.Println("garbage")
 			return 0
 		}
-		for _, name := range args[slices.Index(args, "--format")+2:] {
+		names := args[slices.Index(args, "--format")+2:]
+		if faults.Repeat && len(names) > 1 {
+			names = append(names[:len(names)-1:len(names)-1], names[0])
+		}
+		for _, name := range names {
 			i := slices.IndexFunc(st.Volumes, func(v *fakeVolume) bool { return v.Name == name })
 			if i < 0 {
 				return 1
