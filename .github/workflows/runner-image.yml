@@ -77,3 +77,34 @@ jobs:
             echo 'ACTIONS_RUNNER_INPUT_TOKEN was not read' >&2
             exit 1
           fi
+      - name: Run the real config.sh under the agent's hardening
+        # An amd64 copy of the same image, so that .NET runs natively. With no
+        # network, config.sh must get past its local checks and fail only when
+        # it tries to reach GitHub: the links in the read-only root must not
+        # read as "already configured", and writes must land in the volume.
+        run: |
+          docker buildx build --platform linux/amd64 --load -t gharp-runner:probe \
+            --build-arg BASE=docker.io/myoung34/github-runner@sha256:0ca11a2a3ac73b479efbc1240ec6baf9d386d765154bf93312190db83238e37e \
+            deploy/runner-image
+          docker volume create --driver local gharp-probe-state
+          status=0
+          docker run --rm --platform linux/amd64 --read-only --user 1001:1001 --cap-drop ALL \
+            --security-opt no-new-privileges=true --network none \
+            --tmpfs /actions-runner/_diag:rw,nosuid,nodev,noexec,size=32m,uid=1001,gid=1001,mode=0700 \
+            --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700 \
+            --tmpfs /actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700 \
+            --mount type=volume,source=gharp-probe-state,target=/runner-state \
+            -e ACTIONS_RUNNER_INPUT_TOKEN=bogus -e HOME=/tmp --entrypoint /actions-runner/config.sh gharp-runner:probe \
+            --unattended --ephemeral --disableupdate --no-default-labels \
+            --url https://github.com/haichi-co/gharp-ci-probe-does-not-exist --name ci-probe --labels ci-probe \
+            --work /actions-runner/_work >"$RUNNER_TEMP/config.log" 2>&1 || status=$?
+          echo "--- config.sh (exit $status)"; cat "$RUNNER_TEMP/config.log"
+          echo "--- volume after the run"
+          docker run --rm --platform linux/amd64 --user 1001:1001 --network none \
+            --mount type=volume,source=gharp-probe-state,target=/runner-state \
+            --entrypoint /bin/ls gharp-runner:probe -la /runner-state
+          [ "$status" -ne 0 ]
+          if grep -iE 'already configured|read-only file system|access to the path|unauthorizedaccess|ioexception' "$RUNNER_TEMP/config.log"; then
+            echo 'config.sh failed locally under the hardening, before reaching GitHub' >&2
+            exit 1
+          fi

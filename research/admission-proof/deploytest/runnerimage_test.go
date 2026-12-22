@@ -276,7 +276,10 @@ func TestRunnerEntrypointUsage(t *testing.T) {
 }
 
 func TestRunnerImageAgreesWithTheAgent(t *testing.T) {
-	if got := match(t, "Dockerfile", `(?m)^FROM (\S+)$`); got != runnerBase {
+	if got := match(t, "Dockerfile", `(?m)^ARG BASE=(\S+)$`); got != runnerBase {
+		t.Errorf("ARG BASE=%s", got)
+	}
+	if got := match(t, "Dockerfile", `(?m)^FROM (\S+)$`); got != "${BASE}" {
 		t.Errorf("FROM %s", got)
 	}
 	if got, want := strings.Fields(match(t, "entrypoint", `(?m)^STATE_FILES='([^']*)'$`)), linkedFiles(t); !slices.Equal(got, want) {
