@@ -6,14 +6,13 @@ FROM ${BASE}
 
 USER root
 COPY --chown=0:0 entrypoint /gharp/entrypoint
-# The agent runs the root read-only, so the files config.sh writes there are
-# links into the lease's volume. A new empty volume copies /runner-state's owner.
+# The agent runs the root read-only; the entrypoint copies the runner into the
+# lease's volume. A new empty volume copies /runner-state's owner and mode.
+# No links to state files here: the runner reads a dangling link as an
+# existing file and crashes (seen in CI on #78).
 RUN chown 0:0 /gharp /gharp/entrypoint \
 	&& chmod 0755 /gharp /gharp/entrypoint \
-	&& install -d -o 1001 -g 1001 -m 0700 /runner-state \
-	&& for f in .runner .credentials .credentials_rsaparams .env .path; do \
-		rm -f "/actions-runner/$f" && ln -s "/runner-state/$f" "/actions-runner/$f" || exit 1; \
-	done
+	&& install -d -o 1001 -g 1001 -m 0700 /runner-state
 
 USER 1001:1001
 ENTRYPOINT ["/gharp/entrypoint"]

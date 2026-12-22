@@ -33,13 +33,8 @@ func match(t *testing.T, file, pattern string) string {
 	return m[0][1]
 }
 
-func linkedFiles(t *testing.T) []string {
-	t.Helper()
-	return strings.Fields(match(t, "Dockerfile", `for f in ([^;]+);`))
-}
-
 // image is the entrypoint over temporary runner and state directories.
-type image struct{ sh, dir, root, state, script string }
+type image struct{ sh, dir, root, state, copy, script string }
 
 func newImage(t *testing.T) image {
 	t.Helper()
@@ -48,8 +43,8 @@ func newImage(t *testing.T) image {
 		t.Skip("no sh")
 	}
 	dir := t.TempDir()
-	i := image{sh, dir, filepath.Join(dir, "root"), filepath.Join(dir, "state"), filepath.Join(dir, "entrypoint")}
-	for _, d := range []string{filepath.Join(i.root, "bin"), i.state} {
+	i := image{sh, dir, filepath.Join(dir, "root"), filepath.Join(dir, "state"), filepath.Join(dir, "state", "runner"), filepath.Join(dir, "entrypoint")}
+	for _, d := range []string{filepath.Join(i.root, "bin"), filepath.Join(i.root, "externals", "node24"), filepath.Join(i.root, "_diag"), filepath.Join(i.root, "_work"), i.state} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -63,13 +58,9 @@ func newImage(t *testing.T) image {
 		script = strings.Replace(script, "\n"+name+"\n", "\n"+variable+"='"+path+"'\n", 1)
 	}
 	i.put(t, i.script, script)
-	for _, f := range linkedFiles(t) {
-		if err := os.Symlink(filepath.Join(i.state, f), filepath.Join(i.root, f)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	i.put(t, filepath.Join(i.root, ".setup_info"), "{}")
 	i.config(t, `{"agentId": 4242, "agentName": "x"}`, 0)
-	i.put(t, filepath.Join(i.root, "bin", "Runner.Listener"), "#!/bin/sh\nprintf '%s\\n' \"$@\" >'"+i.dir+"/listener.argv'\nprintf '%s' \"$HOME\" >'"+i.dir+"/listener.home'\n")
+	i.put(t, filepath.Join(i.root, "bin", "Runner.Listener"), "#!/bin/sh\nprintf '%s\\n' \"$@\" >'"+i.dir+"/listener.argv'\nprintf '%s' \"$HOME\" >'"+i.dir+"/listener.home'\nprintf '%s' \"$0\" >'"+i.dir+"/listener.path'\n")
 	return i
 }
 
@@ -89,6 +80,7 @@ log='`+i.dir+`'
 printf '%s\n' "$@" >"$log/config.argv"
 printf '%s' "${ACTIONS_RUNNER_INPUT_TOKEN-}" >"$log/config.token"
 printf '%s' "$HOME" >"$log/config.home"
+printf '%s' "$0" >"$log/config.path"
 echo 'GHARP_RUNNER_ID=999'
 echo 'noise' >&2
 printf '\357\273\277%s\n' '`+runner+`' >"${0%/*}/.runner"
@@ -146,6 +138,26 @@ func TestRunnerEntrypointConfigure(t *testing.T) {
 		}
 		if home, _ := i.log(t, "config.home"); home != "/tmp" {
 			t.Errorf("HOME = %q", home)
+		}
+		// It ran from the copy in the volume, with the registration written there.
+		if path, _ := i.log(t, "config.path"); path != filepath.Join(i.copy, "config.sh") {
+			t.Errorf("config.sh ran from %q", path)
+		}
+		for _, f := range []string{".runner", ".credentials", ".setup_info", "bin/Runner.Listener"} {
+			if info, err := os.Lstat(filepath.Join(i.copy, f)); err != nil || !info.Mode().IsRegular() {
+				t.Errorf("%s not copied: %v", f, err)
+			}
+		}
+		for _, f := range []string{"_diag", "_work", "externals"} {
+			if target, err := os.Readlink(filepath.Join(i.copy, f)); err != nil || target != filepath.Join(i.root, f) {
+				t.Errorf("%s not linked to the image: %q %v", f, target, err)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(i.root, ".runner")); !errors.Is(err, os.ErrNotExist) {
+			t.Error("registration written into the image's root")
+		}
+		if log, err := os.ReadFile(filepath.Join(i.state, "configure.log")); err != nil || !strings.Contains(string(log), "noise") || strings.Contains(string(log), token) {
+			t.Errorf("configure.log: %q %v", log, err)
 		}
 	}
 }
@@ -227,9 +239,11 @@ func TestRunnerEntrypointRefusesBeforeConfig(t *testing.T) {
 			}
 		})
 	}
-	t.Run("existing runner state", func(t *testing.T) {
+	t.Run("existing runner copy", func(t *testing.T) {
 		i := newImage(t)
-		i.put(t, filepath.Join(i.state, ".runner"), "{}")
+		if err := os.Mkdir(i.copy, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		out, _, code := i.run(t, ok, i.configureArgs()...)
 		if _, ran := i.log(t, "config.argv"); code != 1 || out != "" || ran {
 			t.Fatalf("code %d, stdout %q, config.sh ran %v", code, out, ran)
@@ -247,11 +261,17 @@ func TestRunnerEntrypointListen(t *testing.T) {
 		}
 	}
 	refused(i.state)
-	i.put(t, filepath.Join(i.state, ".runner"), "{}")
+	if _, _, code := i.run(t, runnerToken+"\n", i.configureArgs()...); code != 0 {
+		t.Fatal("configure failed")
+	}
+	i.put(t, filepath.Join(i.copy, ".credentials"), "")
 	refused(i.state)
-	i.put(t, filepath.Join(i.state, ".credentials"), "")
+	if err := os.Remove(filepath.Join(i.copy, ".runner")); err != nil {
+		t.Fatal(err)
+	}
+	i.put(t, filepath.Join(i.copy, ".credentials"), "{}")
 	refused(i.state)
-	i.put(t, filepath.Join(i.state, ".credentials"), "{}")
+	i.put(t, filepath.Join(i.copy, ".runner"), "{}")
 	refused("/elsewhere")
 
 	if _, errOut, code := i.run(t, "", "listen", "--state-dir", i.state); code != 0 {
@@ -262,6 +282,9 @@ func TestRunnerEntrypointListen(t *testing.T) {
 	}
 	if home, _ := i.log(t, "listener.home"); home != "/tmp" {
 		t.Errorf("HOME = %q", home)
+	}
+	if path, _ := i.log(t, "listener.path"); path != filepath.Join(i.copy, "bin", "Runner.Listener") {
+		t.Errorf("listener ran from %q", path)
 	}
 }
 
@@ -282,8 +305,11 @@ func TestRunnerImageAgreesWithTheAgent(t *testing.T) {
 	if got := match(t, "Dockerfile", `(?m)^FROM (\S+)$`); got != "${BASE}" {
 		t.Errorf("FROM %s", got)
 	}
-	if got, want := strings.Fields(match(t, "entrypoint", `(?m)^STATE_FILES='([^']*)'$`)), linkedFiles(t); !slices.Equal(got, want) {
-		t.Errorf("entrypoint lists %q, Dockerfile links %q", got, want)
+	if got := strings.Fields(match(t, "entrypoint", `(?m)^LINKED='([^']*)'$`)); !slices.Equal(got, []string{"_diag", "_work", "externals"}) {
+		t.Errorf("entrypoint links %q", got)
+	}
+	if strings.Contains(read(t, "runner-image/Dockerfile"), "ln -s") {
+		t.Error("the Dockerfile must not link state files: the runner reads a dangling link as a file")
 	}
 
 	// Without a runner section the agent applies its defaults.
@@ -306,8 +332,7 @@ func TestRunnerImageAgreesWithTheAgent(t *testing.T) {
 	for _, want := range []string{
 		"COPY --chown=0:0 entrypoint " + a.Runner.Entrypoint + "\n",
 		"ENTRYPOINT [\"" + a.Runner.Entrypoint + "\"]\n",
-		"install -d -o 1001 -g 1001 -m 0700 " + a.Runner.StateDir + " ",
-		"ln -s \"" + a.Runner.StateDir + "/$f\" \"" + root + "/$f\"",
+		"install -d -o 1001 -g 1001 -m 0700 " + a.Runner.StateDir + "\n",
 		"\nUSER 1001:1001\nENTRYPOINT",
 	} {
 		if !strings.Contains(docker, want) {

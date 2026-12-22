@@ -6,8 +6,11 @@ LC_ALL=C
 
 RUNNER_ROOT=/actions-runner
 STATE_DIR=/runner-state
-# Linked by the Dockerfile from RUNNER_ROOT into STATE_DIR.
-STATE_FILES='.runner .credentials .credentials_rsaparams .env .path'
+# The runner writes its registration into its own directory, which is
+# read-only here, so configure copies it into the volume and both modes run it
+# from there. The bounded tmpfs mounts and the large externals stay linked.
+RUN_DIR="$STATE_DIR/runner"
+LINKED='_diag _work externals'
 
 fail() {
 	printf 'gharp entrypoint: %s\n' "$1" >&2
@@ -18,6 +21,18 @@ usage() {
 	printf '%s\n' 'usage: entrypoint configure --state-dir D --url URL --name NAME --labels L' \
 		'       entrypoint listen --state-dir D' >&2
 	exit 2
+}
+
+copy() {
+	mkdir -m 0700 "$RUN_DIR" || return 1
+	for entry in "$RUNNER_ROOT"/* "$RUNNER_ROOT"/.[!.]* "$RUNNER_ROOT"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		base="${entry##*/}"
+		case " $LINKED " in
+		*" $base "*) ln -s "$entry" "$RUN_DIR/$base" || return 1 ;;
+		*) cp -RP "$entry" "$RUN_DIR/$base" || return 1 ;;
+		esac
+	done
 }
 
 configure() {
@@ -51,7 +66,7 @@ configure() {
 		esac
 		[ "${#label}" -le 128 ] || fail 'invalid labels'
 	done
-	[ ! -e "$STATE_DIR/.runner" ] && [ ! -L "$STATE_DIR/.runner" ] || fail 'already configured'
+	[ ! -e "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ] || fail 'already configured'
 
 	IFS= read -r token || fail 'no token line'
 	[ -n "$token" ] && [ "${#token}" -le 4096 ] || fail 'invalid token'
@@ -59,18 +74,21 @@ configure() {
 	*"$(printf '\r')"*) fail 'invalid token' ;;
 	esac
 
-	# The token goes in the environment of this one command, never in argv.
+	copy || fail 'cannot copy the runner'
+
+	# The token goes in the environment of this one command, never in argv. The
+	# runner never prints it; its output stays in the volume, for diagnosis only.
 	status=0
-	ACTIONS_RUNNER_INPUT_TOKEN="$token" HOME=/tmp "$RUNNER_ROOT/config.sh" \
+	ACTIONS_RUNNER_INPUT_TOKEN="$token" HOME=/tmp "$RUN_DIR/config.sh" \
 		--unattended --ephemeral --disableupdate --no-default-labels \
 		--url "$url" --name "$name" --labels "$labels" --work "$RUNNER_ROOT/_work" \
-		</dev/null >/dev/null 2>&1 || status="$?"
+		</dev/null >"$STATE_DIR/configure.log" 2>&1 || status="$?"
 	unset token
 	[ "$status" -eq 0 ] || fail 'runner configuration failed'
 
-	[ -f "$STATE_DIR/.runner" ] || fail 'no runner state'
+	[ -f "$RUN_DIR/.runner" ] || fail 'no runner state'
 	# Splitting at JSON punctuation also drops a leading byte order mark.
-	id="$(tr '{},' '\n\n\n' <"$STATE_DIR/.runner" |
+	id="$(tr '{},' '\n\n\n' <"$RUN_DIR/.runner" |
 		sed -n 's/^.*"agentId"[[:space:]]*:[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p')"
 	# Two matches leave a newline, which is refused like any other non-digit.
 	case "$id" in
@@ -84,11 +102,11 @@ listen() {
 	[ "$#" -eq 2 ] && [ "$1" = --state-dir ] || usage
 	[ "$2" = "$STATE_DIR" ] || fail 'wrong state directory'
 	for f in .runner .credentials; do
-		[ -f "$STATE_DIR/$f" ] && [ -s "$STATE_DIR/$f" ] || fail 'not configured'
+		[ -f "$RUN_DIR/$f" ] && [ -s "$RUN_DIR/$f" ] || fail 'not configured'
 	done
 	export HOME=/tmp
-	# Not run.sh: it copies a file into the read-only root.
-	exec "$RUNNER_ROOT/bin/Runner.Listener" run
+	# Not run.sh: it rewrites a helper script beside itself on every start.
+	exec "$RUN_DIR/bin/Runner.Listener" run
 }
 
 [ "$#" -gt 0 ] || usage
