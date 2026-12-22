@@ -441,3 +441,85 @@ func TestAssembledAgentRestartAfterLocalCleanup(t *testing.T) {
 	}
 	c.settledThenSecondJob()
 }
+
+// failFirstToken makes GitHub answer 500 to the first registration-token
+// request only.
+func (c *chain) failFirstToken() {
+	c.github.Lock()
+	defer c.github.Unlock()
+	failed := false
+	c.github.Override = func(route string, out map[string]any) (int, map[string]any) {
+		if route != "registration" || failed {
+			return 0, nil
+		}
+		failed = true
+		return http.StatusInternalServerError, map[string]any{}
+	}
+}
+
+// queueRefused sends job 1 while the first token request fails: the launch is
+// refused, nothing was ever configured, and no runner exists to delete.
+func (c *chain) queueRefused(job int64) {
+	c.t.Helper()
+	c.github.Lock()
+	c.github.Job = fixture.JobAnswer(1, 500, "queued", 0, "")
+	c.github.Runs, c.github.Jobs = map[string][]int64{}, map[int64][]any{}
+	c.github.Unlock()
+	if code := c.send("queued-"+strconv.FormatInt(job, 10), assembledEvent("queued", map[string]any{"id": job, "labels": assembledLabels})); code != http.StatusAccepted {
+		c.t.Fatal("queued", job, code, c.github.Calls())
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.started) != 1 || c.started[0] == nil {
+		c.t.Fatal("launch 1 must fail ", c.started)
+	}
+}
+
+// slotFreesThenSecondJob: the unconfigured lease settles without any GitHub
+// deletion, and job 2 runs with exactly two token requests in total.
+func (c *chain) slotFreesThenSecondJob() {
+	c.t.Helper()
+	c.waitRetired()
+	c.requireDaemonEmpty()
+	if got := c.deletes(); len(got) != 0 {
+		c.t.Fatal("deleted ", got)
+	}
+	c.requireTokens(1)
+	c.queue(2)
+	c.requireOnlyJob(2)
+	c.requireTokens(2)
+	if got := c.deletes(); len(got) != 0 {
+		c.t.Fatal("deleted ", got)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.started) != 2 || c.started[0] == nil || c.started[1] != nil {
+		c.t.Fatal("launches ", c.started)
+	}
+}
+
+// A GitHub hiccup on the registration token must not block the slot: the agent
+// never configured the lease, so its cleanup is proved locally.
+func TestAssembledFailedTokenRequestFreesSlot(t *testing.T) {
+	c := newChain(t)
+	c.failFirstToken()
+	c.queueRefused(1)
+	c.slotFreesThenSecondJob()
+}
+
+// The same when the broker restarts while the slot is still held.
+func TestAssembledFailedTokenRequestFreesSlotAfterBrokerRestart(t *testing.T) {
+	c := newChain(t)
+	c.stopBroker()
+	c.grace = time.Hour
+	c.startBroker()
+	c.failFirstToken()
+	c.queueRefused(1)
+	if c.held() == nil {
+		t.Fatal("slot freed before the restart")
+	}
+	c.stopBroker()
+	c.grace = 50 * time.Millisecond
+	c.startBroker()
+	c.slotFreesThenSecondJob()
+}

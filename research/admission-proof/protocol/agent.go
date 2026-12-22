@@ -122,7 +122,8 @@ func releaseCleaned(st *agentState, next string) {
 // that survived process death, or infer GitHub settlement from local state.
 //
 // A lease ends "retired" when the backend proved the registration gone, or
-// "cleaned" when it proved only local cleanup. A cleaned record stays active
+// "cleaned" when it proved only local cleanup. A lease that never reached
+// "configuring" is "unseen" (see Cleanup) and ends "cleaned" the same way. A cleaned record stays active
 // and repeats its proof; it becomes "released" (inactive history) once the
 // broker moves on, see releaseCleaned. The agent never claims a registration
 // fact itself.
@@ -227,7 +228,7 @@ func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, n
 		a.Ready = false
 		a.NoUntracked = false
 		for key, r := range a.Records {
-			if r.Status != "retired" && r.Status != "cleaned" && r.Status != "released" {
+			if r.Status != "retired" && r.Status != "cleaned" && r.Status != "released" && r.Status != "unseen" {
 				r.Status = "unknown"
 				a.Records[key] = r
 			}
@@ -463,7 +464,25 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 			return ErrFenced
 		}
 		r, ok := st.Records[l.Key.RequestID]
-		if !ok || !sameBinding(r.Lease, l) {
+		if !ok {
+			// Configure journals "configuring" before any backend call, so a
+			// lease without a record never caused an effect through this journal.
+			releaseCleaned(st, l.Key.RequestID)
+			if st.Active != "" || l.RunnerID != 0 || l.Key.Epoch > o.Epoch {
+				return ErrQuarantined
+			}
+			for _, x := range st.Records {
+				if x.Lease.Key.LeaseID == l.Key.LeaseID || x.Lease.Receipt.JobID == l.Receipt.JobID {
+					return ErrQuarantined
+				}
+			}
+			r = agentRecord{Lease: l, Status: "unseen"}
+			st.Records[l.Key.RequestID] = r
+			st.Active = l.Key.RequestID
+			old = r
+			return nil
+		}
+		if !sameBinding(r.Lease, l) {
 			return ErrQuarantined
 		}
 		old = r
@@ -475,6 +494,9 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 		}
 		if l.RunnerID > 0 && l.RunnerID != r.Bootstrap.RunnerID {
 			return ErrQuarantined
+		}
+		if r.Status == "unseen" {
+			return nil // Sticky: a failed attempt must not turn it into unknown.
 		}
 		r.Status = "cleaning"
 		st.Records[l.Key.RequestID] = r
@@ -488,12 +510,23 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 		p.Owner = o
 		return p, nil
 	}
+	unseen := old.Status == "unseen"
 	if old.Bootstrap.RunnerID > 0 {
 		l.RunnerID = old.Bootstrap.RunnerID
 	}
 	proof, err := a.backend.Cleanup(ctx, o, l)
 	status := "retired"
-	if err == nil && ctx.Err() == nil && !validExit(proof, o, l.Key) {
+	if unseen {
+		// Nothing was ever configured here, so the backend only removes leftovers
+		// and verifies an empty daemon: a nil error is a complete empty inventory.
+		status = "cleaned"
+		if err == nil && ctx.Err() == nil && proof.Owner == o && proof.LeaseID == l.Key.LeaseID && proof.RequestID == l.Key.RequestID {
+			proof.StartsSettled, proof.RuntimeExited, proof.BootstrapExited = true, true, true
+			proof.RegistrationAbsent, proof.NoFutureRegistration = false, false
+		} else {
+			return ExitProof{}, ErrQuarantined
+		}
+	} else if err == nil && ctx.Err() == nil && !validExit(proof, o, l.Key) {
 		// Local cleanup alone: record it, never claim the registration facts.
 		proof.RegistrationAbsent, proof.NoFutureRegistration = false, false
 		status = "cleaned"
