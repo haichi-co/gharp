@@ -1,0 +1,38 @@
+{
+  "store": { "path": "/var/lib/gharp-broker/broker.db", "id": "broker-1" },
+  "allowlist": "/etc/gharp/allowlist.json",
+  "appKeyFile": "/run/credentials/gharp-broker.service/app.pem",
+  "webhookSecretFile": "/run/credentials/gharp-broker.service/webhook-secret",
+  "namespace": "gharp-pilot-",
+  "image": "<RUNNER_IMAGE_REF>@sha256:<64_HEX>",
+  "labels": ["self-hosted", "linux", "gharp-pilot-test"],
+  "pilotLabel": "gharp-pilot-test",
+  "webhook": { "listen": "127.0.0.1:8080", "manager": "http://127.0.0.1:9000" },
+  "command": {
+    "listen": "127.0.0.1:8443",
+    "tls": {
+      "cert": "/etc/gharp/tls/broker-command.crt",
+      "key": "/run/credentials/gharp-broker.service/command.key",
+      "ca": "/etc/gharp/tls/ca-command.crt",
+      "peerName": "manager-command.gharp.internal"
+    }
+  },
+  "reconciler": {
+    "listen": "127.0.0.1:8444",
+    "tls": {
+      "cert": "/etc/gharp/tls/broker-reconciler.crt",
+      "key": "/run/credentials/gharp-broker.service/reconciler.key",
+      "ca": "/etc/gharp/tls/ca-reconciler.crt",
+      "peerName": "manager-reconciler.gharp.internal"
+    }
+  },
+  "agent": {
+    "url": "https://127.0.0.1:8445",
+    "tls": {
+      "cert": "/etc/gharp/tls/broker-supervisor.crt",
+      "key": "/run/credentials/gharp-broker.service/supervisor.key",
+      "ca": "/etc/gharp/tls/ca-agent.crt",
+      "peerName": "agent.gharp.internal"
+    }
+  }
+}

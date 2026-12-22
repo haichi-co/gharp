@@ -1,0 +1,69 @@
+# Admission broker: signed webhook ingress, allowlist, registration tokens
+# (App key with administration:write), command/reconciler endpoints for the
+# manager, supervisor client for the agent. One instance per store path.
+[Unit]
+Description=gharp admission broker
+Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
+# Recovery at start needs the agent reachable, so order after it.
+# BindsTo= also couples the lifetimes (#67): the broker keeps using the session
+# it opened with one agent process, and a restarted agent refuses that session,
+# so a lease would stay stuck until the broker restarted. BindsTo= and After=
+# stop the broker when the agent goes inactive. The agent's Upholds= starts it
+# again when the agent is active, including after crash recovery. To keep the
+# broker stopped, stop the agent as well. Not yet verified on the host.
+After=network-online.target gharp-agent.service
+Wants=network-online.target
+BindsTo=gharp-agent.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=gharp-broker
+Group=gharp-broker
+# Files below are root-owned 0600 on disk; systemd hands each service its own
+# 0400 copy under /run/credentials/gharp-broker.service/ (broker.json names them).
+LoadCredential=app.pem:/etc/gharp/secrets/app.pem
+LoadCredential=webhook-secret:/etc/gharp/secrets/webhook-secret
+LoadCredential=command.key:/etc/gharp/tls/keys/broker-command.key
+LoadCredential=reconciler.key:/etc/gharp/tls/keys/broker-reconciler.key
+LoadCredential=supervisor.key:/etc/gharp/tls/keys/broker-supervisor.key
+ExecStart=/opt/gharp/bin/gharp-broker -config /etc/gharp/broker.json
+ReadWritePaths=/var/lib/gharp-broker
+WorkingDirectory=/var/lib/gharp-broker
+Restart=on-failure
+RestartSec=10s
+# Shutdown stops ingress, then the manager endpoints (drain up to 1 minute).
+TimeoutStopSec=75s
+
+MemoryMax=256M
+CPUQuota=25%
+TasksMax=128
+LimitNOFILE=2048
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
