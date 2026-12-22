@@ -1226,3 +1226,85 @@ func TestIndependentAgentNeverConfiguredCleanupReleasesCleanedPredecessor(t *tes
 		t.Fatal("predecessor not released")
 	}
 }
+
+type recoveredStartBackend struct {
+	*agentBackend
+	recovered func(Owner, Lease) (ExitProof, error)
+}
+
+func (b recoveredStartBackend) CleanupAfterStart(_ context.Context, o Owner, l Lease) (ExitProof, error) {
+	return b.recovered(o, l)
+}
+
+func TestIndependentAgentRecoversOnlyCommittedStart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		start      bool
+		startError error
+		cleanError error
+		wantProof  bool
+	}{
+		{name: "running", start: true, wantProof: true},
+		{name: "configured only"},
+		{name: "unsettled start", start: true, startError: ErrQuarantined},
+		{name: "failed recovery cleanup", start: true, cleanError: ErrQuarantined},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAgentFixture(t)
+			ctx := context.Background()
+			f.fence()
+			f.configure()
+			if tc.start {
+				f.backend.start = func(context.Context, Key) error { return tc.startError }
+				if err := f.agent.Start(ctx, f.lease.Key); err != tc.startError {
+					t.Fatalf("start: %v", err)
+				}
+			}
+			if err := f.agent.Close(); err != nil {
+				t.Fatal(err)
+			}
+			regular := &agentBackend{cleanup: func(_ context.Context, o Owner, l Lease) (ExitProof, error) {
+				return ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID}, nil
+			}}
+			recoveries := 0
+			backend := recoveredStartBackend{regular, func(o Owner, l Lease) (ExitProof, error) {
+				recoveries++
+				st := f.snapshot()
+				if st.Records[l.Key.RequestID].Status != "cleaning" {
+					t.Fatal("recovery cleanup occurred before the durable cleanup intent")
+				}
+				p := certificate(o, l)
+				p.RegistrationAbsent, p.NoFutureRegistration = false, false
+				return p, tc.cleanError
+			}}
+			reopened, err := OpenAgent(ctx, f.path, agentStoreID, agentPolicy(), backend, time.Now, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.agent = reopened
+			if _, err := f.agent.Fence(ctx, f.owner, &f.lease); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.agent.Start(ctx, f.lease.Key); err != ErrReplay || regular.starts.Load() != 0 {
+				t.Fatalf("start was replayed after reopen: %v", err)
+			}
+			for range 2 {
+				proof, err := f.agent.Cleanup(ctx, f.owner, f.lease)
+				if tc.wantProof {
+					if err != nil || !validLocalExit(proof, f.owner, f.lease.Key) {
+						t.Fatalf("cleanup: %+v %v", proof, err)
+					}
+				} else if err != ErrQuarantined {
+					t.Fatalf("cleanup: %+v %v", proof, err)
+				}
+			}
+			wantRecoveries := 0
+			if tc.start && tc.startError == nil {
+				wantRecoveries = 1
+			}
+			if recoveries != wantRecoveries {
+				t.Fatalf("used restart recovery %d times, want %d", recoveries, wantRecoveries)
+			}
+		})
+	}
+}

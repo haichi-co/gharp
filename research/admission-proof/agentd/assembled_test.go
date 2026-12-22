@@ -523,3 +523,72 @@ func TestAssembledFailedTokenRequestFreesSlotAfterBrokerRestart(t *testing.T) {
 	c.startBroker()
 	c.slotFreesThenSecondJob()
 }
+
+// TestAssembledRestartWhileRunningSettles exercises the #69 recovery path
+// through the broker, mTLS agent service, durable agent journal, Docker backend,
+// and fake daemon. It restarts both processes while the listener is still live,
+// then verifies automatic recovery and the normal GitHub grace settlement.
+func TestAssembledRestartWhileRunningSettles(t *testing.T) {
+	c := newChain(t)
+	c.queue(1)
+	c.requireOnlyJob(1)
+	c.github.Lock()
+	c.github.Runners = []fixture.Runner{{ID: assembledRunner, Name: assembledName(1)}}
+	c.github.Unlock()
+	c.failListing(true)
+
+	// A process restart must preserve the active listener and its committed
+	// running record. It cannot infer completion merely from losing memory.
+	c.stopBroker()
+	c.stopAgent()
+	c.requireOnlyJob(1)
+	effects := len(c.h.mutating())
+
+	c.startAgent()
+	if got := len(c.h.mutating()); got != effects {
+		t.Fatalf("Docker mutation during agent recovery: got %d, want %d", got-effects, 0)
+	}
+	c.startBroker()
+
+	// Recovery must use the durable running receipt to clean local runtime
+	// state. Keep GitHub unavailable until cleanup is visible so the test proves
+	// registration absence is still required before the grace settlement.
+	c.waitCleaned()
+	c.failListing(false)
+	c.waitRetired()
+	c.requireDaemonEmpty()
+	c.onlyRunnerDeleted()
+	c.requireTokens(1)
+
+	// A fresh delivery for the already retired job must not mint another
+	// token, create a runner, or occupy the released slot.
+	c.github.Lock()
+	c.github.Job = fixture.JobAnswer(1, 500, "queued", 0, "")
+	c.github.Runs, c.github.Jobs = map[string][]int64{}, map[int64][]any{}
+	c.github.Unlock()
+	c.mu.Lock()
+	beforeStarted := len(c.started)
+	c.mu.Unlock()
+	_ = c.send("queued-1-replay", assembledEvent("queued", map[string]any{"id": 1, "labels": assembledLabels}))
+	c.requireTokens(1)
+	if c.held() != nil {
+		t.Fatal("replayed job reacquired the retired slot", c.held())
+	}
+	c.mu.Lock()
+	replayedStarts := len(c.started)
+	c.mu.Unlock()
+	if replayedStarts != beforeStarted {
+		t.Fatal("replayed job launched again")
+	}
+
+	c.queue(2)
+	c.requireOnlyJob(2)
+	c.requireTokens(2)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, err := range c.started {
+		if err != nil {
+			t.Fatal("launch ", i, err)
+		}
+	}
+}
