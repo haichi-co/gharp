@@ -96,3 +96,38 @@ func (a Allowlist) Policy() protocol.RepoPolicy {
 	}
 	return p
 }
+
+// AllowsOwner reports whether an installation's account is admitted: an
+// organization entry with that name (its ID, if pinned, must equal id) or, if
+// no organization entry matches, a repository entry with that owner.
+// Repository ID pins are not checked here.
+func (a Allowlist) AllowsOwner(login string, id int64) bool {
+	for _, o := range a.Orgs {
+		if strings.EqualFold(o.Name, login) {
+			return o.ID == 0 || int64(o.ID) == id
+		}
+	}
+	for _, r := range a.Repos {
+		if owner, _, _ := strings.Cut(r.FullName, "/"); strings.EqualFold(owner, login) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsName reports whether a repository is named, or its owner is an
+// organization entry. Names only: ID pins are enforced by the broker.
+func (a Allowlist) AllowsName(fullName string) bool {
+	owner, _, ok := strings.Cut(fullName, "/")
+	for _, o := range a.Orgs {
+		if ok && strings.EqualFold(o.Name, owner) {
+			return true
+		}
+	}
+	for _, r := range a.Repos {
+		if strings.EqualFold(r.FullName, fullName) {
+			return true
+		}
+	}
+	return false
+}

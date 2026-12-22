@@ -22,13 +22,11 @@ import (
 
 const (
 	// The only host that ever receives the App JWT. It is deliberately not
-	// configurable: a changed policy file must not be able to redirect it.
+	// configurable: a changed allowlist file must not be able to redirect it.
 	apiBase = "https://api.github.com"
 	// DefaultKeyEnv is the environment variable read when no key file is given.
 	DefaultKeyEnv = "GHARP_APP_PRIVATE_KEY"
 	inputLimit    = 64 << 10
-	// GitHub caps repository_ids on one installation token at 500.
-	repositoryLimit = 500
 )
 
 var (
@@ -39,12 +37,6 @@ var (
 	errKey    = errors.New("invalid mediator key source")
 	errListen = errors.New("listener must be loopback TCP or an absolute Unix socket path")
 )
-
-// Policy is the reviewed, non-secret allowlist, keyed by numeric GitHub IDs.
-type Policy struct {
-	AppID         int64          `json:"appId"`
-	Installations []Installation `json:"installations"`
-}
 
 type Installation struct {
 	InstallationID int64        `json:"installationId"`
@@ -72,44 +64,6 @@ func DecodeStrict(r io.Reader, dst any) error {
 	}
 	if _, err = d.Token(); err != io.EOF {
 		return errPolicy
-	}
-	return nil
-}
-
-// ParsePolicy decodes strictly and rejects duplicate or malformed entries.
-func ParsePolicy(r io.Reader) (Policy, error) {
-	var p Policy
-	if err := DecodeStrict(r, &p); err != nil {
-		return Policy{}, err
-	}
-	if err := p.validate(); err != nil {
-		return Policy{}, err
-	}
-	return p, nil
-}
-
-func (p *Policy) validate() error {
-	if p.AppID <= 0 || len(p.Installations) == 0 {
-		return errPolicy
-	}
-	installations, owners, ids, names := map[int64]bool{}, map[string]bool{}, map[int64]bool{}, map[string]bool{}
-	ownerIDs := map[int64]bool{}
-	for _, in := range p.Installations {
-		owner := strings.ToLower(in.Owner)
-		if in.InstallationID <= 0 || in.OwnerID <= 0 || !ownerName.MatchString(in.Owner) ||
-			len(in.Repositories) == 0 || len(in.Repositories) > repositoryLimit ||
-			installations[in.InstallationID] || ownerIDs[in.OwnerID] || owners[owner] {
-			return errPolicy
-		}
-		installations[in.InstallationID], ownerIDs[in.OwnerID], owners[owner] = true, true, true
-		for _, repo := range in.Repositories {
-			full := strings.ToLower(repo.FullName)
-			o, name, ok := strings.Cut(repo.FullName, "/")
-			if repo.ID <= 0 || !ok || !strings.EqualFold(o, in.Owner) || !validRepo(name) || ids[repo.ID] || names[full] {
-				return errPolicy
-			}
-			ids[repo.ID], names[full] = true, true
-		}
 	}
 	return nil
 }

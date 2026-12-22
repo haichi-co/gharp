@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gharp.local/admissionproof/ghapi"
+	"gharp.local/admissionproof/ghrepo"
 )
 
 func main() {
@@ -29,24 +30,24 @@ func main() {
 func run(ctx context.Context, args []string, logs io.Writer) error {
 	flags := flag.NewFlagSet("gharp-ghapi", flag.ContinueOnError)
 	flags.SetOutput(logs)
-	policyFile := flags.String("policy", "", "non-secret JSON allowlist (required)")
+	allowlistFile := flags.String("allowlist", "", "the broker's allowlist.json (required)")
 	address := flags.String("listen", "", "127.0.0.1:port, [::1]:port or unix:/absolute/path (required)")
 	keyFile := flags.String("key-file", "", "App private key file")
 	keyEnv := flags.String("key-env", "", "App private key variable (default "+ghapi.DefaultKeyEnv+" without -key-file)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || *policyFile == "" || *address == "" {
-		return errors.New("-policy and -listen are required, with no positional arguments")
+	if flags.NArg() != 0 || *allowlistFile == "" || *address == "" {
+		return errors.New("-allowlist and -listen are required, with no positional arguments")
 	}
 	if *keyFile == "" && *keyEnv == "" {
 		*keyEnv = ghapi.DefaultKeyEnv
 	}
-	f, err := os.Open(*policyFile)
+	f, err := os.Open(*allowlistFile)
 	if err != nil {
 		return err
 	}
-	policy, err := ghapi.ParsePolicy(f)
+	allowlist, err := ghrepo.ParseAllowlist(f)
 	f.Close()
 	if err != nil {
 		return err
@@ -55,7 +56,7 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 	if err != nil {
 		return err
 	}
-	mediator, err := ghapi.New(ghapi.Config{Policy: policy, Key: key, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	mediator, err := ghapi.New(ghapi.Config{AppID: allowlist.AppID, Owner: allowlist.AllowsOwner, Repo: allowlist.AllowsName, Key: key, Logger: slog.New(slog.NewTextHandler(logs, nil))})
 	if err != nil {
 		return err
 	}

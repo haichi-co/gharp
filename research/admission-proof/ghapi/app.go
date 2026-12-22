@@ -129,6 +129,48 @@ type Token struct {
 	Repositories []Repository
 }
 
+// tokenAnswer decodes and checks the parts of a token response that every
+// kind of token shares: a plausible expiry and exactly the permissions asked
+// for (GitHub adds metadata by itself).
+func (a *App) tokenAnswer(raw []byte, permissions map[string]string) (tokenResponse, error) {
+	var out tokenResponse
+	if uniqueKeys(json.NewDecoder(bytes.NewReader(raw))) != nil || json.Unmarshal(raw, &out) != nil {
+		return out, ErrRefused
+	}
+	now := a.now()
+	if out.Token == "" || !out.ExpiresAt.After(now) || out.ExpiresAt.After(now.Add(tokenLifetimeLimit)) || len(out.Permissions) == 0 {
+		return out, ErrRefused
+	}
+	for name, level := range out.Permissions {
+		// Presence matters: an unknown name with "" or null must not match.
+		if asked, ok := permissions[name]; !ok || level != asked {
+			return out, ErrRefused
+		}
+	}
+	for name := range permissions {
+		if _, ok := out.Permissions[name]; !ok && name != "metadata" {
+			return out, ErrRefused
+		}
+	}
+	return out, nil
+}
+
+type tokenResponse struct {
+	Token               string            `json:"token"`
+	ExpiresAt           time.Time         `json:"expires_at"`
+	Permissions         map[string]string `json:"permissions"`
+	RepositorySelection string            `json:"repository_selection"`
+	Repositories        []struct {
+		ID       int64  `json:"id"`
+		FullName string `json:"full_name"`
+		Owner    struct {
+			ID int64 `json:"id"`
+		} `json:"owner"`
+	} `json:"repositories"`
+}
+
+func installationPath(id int64) string { return "/app/installations/" + strconv.FormatInt(id, 10) }
+
 // InstallationToken mints a token for exactly the given repositories of one
 // account at exactly the given permission levels. A response that is broader,
 // names a different repository or owner, or lacks a requested permission is
@@ -147,42 +189,13 @@ func (a *App) InstallationToken(ctx context.Context, in Installation, permission
 	if err != nil {
 		return Token{}, ErrRefused
 	}
-	raw, err := a.Call(ctx, http.MethodPost, "/app/installations/"+strconv.FormatInt(in.InstallationID, 10)+"/access_tokens", jwt, body, http.StatusCreated)
+	raw, err := a.Call(ctx, http.MethodPost, installationPath(in.InstallationID)+"/access_tokens", jwt, body, http.StatusCreated)
 	if err != nil {
 		return Token{}, err
 	}
-	var out struct {
-		Token               string            `json:"token"`
-		ExpiresAt           time.Time         `json:"expires_at"`
-		Permissions         map[string]string `json:"permissions"`
-		RepositorySelection string            `json:"repository_selection"`
-		Repositories        []struct {
-			ID       int64  `json:"id"`
-			FullName string `json:"full_name"`
-			Owner    struct {
-				ID int64 `json:"id"`
-			} `json:"owner"`
-		} `json:"repositories"`
-	}
-	if uniqueKeys(json.NewDecoder(bytes.NewReader(raw))) != nil || json.Unmarshal(raw, &out) != nil {
+	out, err := a.tokenAnswer(raw, permissions)
+	if err != nil || out.RepositorySelection != "selected" || len(out.Repositories) != len(in.Repositories) {
 		return Token{}, ErrRefused
-	}
-	now := a.now()
-	if out.Token == "" || !out.ExpiresAt.After(now) || out.ExpiresAt.After(now.Add(tokenLifetimeLimit)) ||
-		out.RepositorySelection != "selected" || len(out.Repositories) != len(in.Repositories) || len(out.Permissions) == 0 {
-		return Token{}, ErrRefused
-	}
-	for name, level := range out.Permissions {
-		// Presence matters: an unknown name with "" or null must not match.
-		if asked, ok := permissions[name]; !ok || level != asked {
-			return Token{}, ErrRefused
-		}
-	}
-	// GitHub adds metadata by itself; everything else asked for must be there.
-	for name := range permissions {
-		if _, ok := out.Permissions[name]; !ok && name != "metadata" {
-			return Token{}, ErrRefused
-		}
 	}
 	token := Token{Value: out.Token, ExpiresAt: out.ExpiresAt}
 	for _, repo := range out.Repositories {
@@ -194,4 +207,64 @@ func (a *App) InstallationToken(ctx context.Context, in Installation, permission
 		token.Repositories = append(token.Repositories, Repository{ID: repo.ID, FullName: repo.FullName})
 	}
 	return token, nil
+}
+
+// ReadToken mints a read-only token that covers every repository of the
+// installation: no repository list is sent and none is checked. Any level
+// other than read is refused before GitHub is called.
+func (a *App) ReadToken(ctx context.Context, installationID int64, permissions map[string]string) (Token, error) {
+	if len(permissions) == 0 {
+		return Token{}, ErrRefused
+	}
+	for _, level := range permissions {
+		if level != "read" {
+			return Token{}, ErrRefused
+		}
+	}
+	jwt, err := a.JWT()
+	if err != nil {
+		return Token{}, ErrRefused
+	}
+	body, err := json.Marshal(map[string]any{"permissions": permissions})
+	if err != nil {
+		return Token{}, ErrRefused
+	}
+	raw, err := a.Call(ctx, http.MethodPost, installationPath(installationID)+"/access_tokens", jwt, body, http.StatusCreated)
+	if err != nil {
+		return Token{}, err
+	}
+	out, err := a.tokenAnswer(raw, permissions)
+	if err != nil {
+		return Token{}, err
+	}
+	return Token{Value: out.Token, ExpiresAt: out.ExpiresAt}, nil
+}
+
+// InstallationInfo is what GitHub says about one installation of this App.
+type InstallationInfo struct {
+	ID          int64      `json:"id"`
+	AppID       int64      `json:"app_id"`
+	SuspendedAt *time.Time `json:"suspended_at"`
+	Account     struct {
+		Login string `json:"login"`
+		ID    int64  `json:"id"`
+	} `json:"account"`
+}
+
+// Installation reads one installation with the App JWT. An omitted fact is
+// refused rather than read as its zero value.
+func (a *App) Installation(ctx context.Context, id int64) (InstallationInfo, error) {
+	var info InstallationInfo
+	jwt, err := a.JWT()
+	if err != nil {
+		return info, ErrRefused
+	}
+	raw, err := a.Call(ctx, http.MethodGet, installationPath(id), jwt, nil, http.StatusOK)
+	if err != nil {
+		return info, err
+	}
+	if DecodeResponse(raw, &info, "id", "app_id", "suspended_at", "account") != nil || !ownerName.MatchString(info.Account.Login) || info.Account.ID <= 0 {
+		return InstallationInfo{}, ErrRefused
+	}
+	return info, nil
 }
