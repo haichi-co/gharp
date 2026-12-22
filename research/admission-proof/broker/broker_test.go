@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log"
 	mrand "math/rand/v2"
@@ -79,12 +80,29 @@ type env struct {
 	// overridden counts denying GitHub answers actually served.
 	overridden atomic.Int64
 	launches   []error
+	// grace is the settlement grace and poll the poll interval the broker starts
+	// with. The poll is short so no test waits for the production 10 seconds.
+	grace, poll time.Duration
+	flaky       *flakyAgent
+}
+
+// flakyAgent wraps the fixture backend so a test can make cleanup fail.
+type flakyAgent struct {
+	*fixture.ReconcileBackend
+	failCleanup atomic.Bool
+}
+
+func (a *flakyAgent) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	if a.failCleanup.Load() {
+		return protocol.ExitProof{}, errors.New("cleanup failed")
+	}
+	return a.ReconcileBackend.Cleanup(ctx, o, l)
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, dir: t.TempDir(), ca: fixture.NewCA(t), agent: &fixture.ReconcileBackend{}}
-	e.agent.AllowCleanup.Store(true)
+	e := &env{t: t, dir: t.TempDir(), ca: fixture.NewCA(t), agent: &fixture.ReconcileBackend{}, grace: 50 * time.Millisecond, poll: 200 * time.Millisecond}
+	e.flaky = &flakyAgent{ReconcileBackend: e.agent}
 	e.allowlist = ghrepo.Allowlist{AppID: 55,
 		Orgs: []ghrepo.Org{{Name: "wrong-org", ID: 98}},
 		Repos: []ghrepo.Repo{{FullName: mainRepo.FullName, ID: ghrepo.ID(mainRepo.ID)}, {FullName: control.FullName},
@@ -92,7 +110,7 @@ func newEnv(t *testing.T) *env {
 	e.github = fixture.NewGitHub(t, time.Now)
 	e.github.Repos = []fixture.Repo{mainRepo, control, wrongID, renamed, unlisted, otherOrg, newInstal, badOrg}
 
-	agentServer, err := protocol.NewAgentServer(e.peer("agent.test", "supervisor.test"), e.agent)
+	agentServer, err := protocol.NewAgentServer(e.peer("agent.test", "supervisor.test"), e.flaky)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +198,7 @@ func (e *env) tryStart() error {
 	if err != nil {
 		return err
 	}
-	b, err := broker.Start(context.Background(), c, broker.Options{GitHub: e.github})
+	b, err := broker.Start(context.Background(), c, broker.Options{GitHub: e.github, SettleGrace: e.grace, PollInterval: e.poll})
 	if err == nil {
 		e.broker = b
 	}
@@ -353,7 +371,7 @@ func (e *env) restoreGitHub() {
 // bound reads the durable binding of a job to a runner.
 func (e *env) bound(job int64) (runner, launch int64) {
 	e.t.Helper()
-	db, err := sql.Open("sqlite", e.config.Store.Path)
+	db, err := sql.Open("sqlite", e.config.Store.Path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -383,6 +401,7 @@ func (e *env) finishJob() {
 	e.github.Runs["in_progress"], e.github.Jobs[500] = []int64{500}, []any{answer}
 	e.github.Unlock()
 	job := object{"id": 1, "labels": labels, "run_id": 500, "run_attempt": 1, "runner_id": 1234, "runner_name": name}
+	e.setRunners(fixture.Runner{ID: 777, Name: "bystander"}, fixture.Runner{ID: 1234, Name: name}, fixture.Runner{ID: 778, Name: name + "x"})
 	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", mainRepo, job))); code != http.StatusAccepted {
 		e.t.Fatal("in_progress", code)
 	}
@@ -397,13 +416,77 @@ func (e *env) finishJob() {
 	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", mainRepo, job))); code != http.StatusAccepted {
 		e.t.Fatal("completed", code)
 	}
-	for deadline := time.Now().Add(10 * time.Second); e.held() != nil; time.Sleep(20 * time.Millisecond) {
+	e.waitRetired()
+	if code := e.reconcile(inspect...); code != 1 {
+		e.t.Fatal("retired claim not gone", code)
+	}
+}
+
+func (e *env) setRunners(r ...fixture.Runner) {
+	e.github.Lock()
+	defer e.github.Unlock()
+	e.github.Runners = r
+}
+
+// waitRetired waits through the supervisor's own retries, which come every
+// poll interval (the test's short one).
+func (e *env) waitRetired() {
+	e.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); e.held() != nil; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			e.t.Fatal("lease not retired", e.held())
 		}
 	}
-	if code := e.reconcile(inspect...); code != 1 {
-		e.t.Fatal("retired claim not gone", code)
+}
+
+func (e *env) deleted() []int64 {
+	e.github.Lock()
+	defer e.github.Unlock()
+	return slices.Clone(e.github.Deleted)
+}
+
+// deletes lists every DELETE the fake GitHub saw.
+func (e *env) deletes() []string {
+	var out []string
+	for _, call := range e.github.Calls() {
+		if strings.HasPrefix(call, "DELETE ") {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+// finishFailing runs job 1 to completion while GitHub's runner list
+// fails, so the supervisor cannot settle it.
+func (e *env) finishFailing() {
+	e.t.Helper()
+	e.override("runners", http.StatusInternalServerError, object{})
+	name := jobName(1)
+	answer := fixture.JobAnswer(1, 500, "in_progress", 1234, name)
+	e.github.Lock()
+	e.github.Job = answer
+	e.github.Runs["in_progress"], e.github.Jobs[500] = []int64{500}, []any{answer}
+	e.github.Unlock()
+	e.setRunners(fixture.Runner{ID: 1234, Name: name})
+	job := object{"id": 1, "labels": labels, "run_id": 500, "run_attempt": 1, "runner_id": 1234, "runner_name": name}
+	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("in_progress", code)
+	}
+	job["conclusion"] = "success"
+	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("completed", code)
+	}
+	for deadline := time.Now().Add(10 * time.Second); e.github.Count("/actions/runners") == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			e.t.Fatal("no settlement attempt")
+		}
+	}
+}
+
+func (e *env) assertHeld() {
+	e.t.Helper()
+	if l := e.held(); l == nil || l.Phase != protocol.Quarantined {
+		e.t.Fatalf("lease %+v", l)
 	}
 }
 
@@ -422,6 +505,203 @@ func TestAllowAdmitsLaunchesOnceAndBinds(t *testing.T) {
 	if tokens := e.github.Count("/registration-token"); tokens != 1 {
 		t.Fatal("tokens", tokens)
 	}
+}
+
+// A finished job's runner is deleted, confirmed gone and, once it has stayed
+// gone for the grace, the lease retires and the next job runs. Nothing but the
+// lease's own runner is deleted.
+func TestFinishedJobSettlesAndNextJobRuns(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code, e.github.Calls())
+	}
+	e.assertLaunched(mainRepo, 1, body)
+	e.finishJob()
+	if got := e.deleted(); !slices.Equal(got, []int64{1234}) {
+		t.Fatal("deleted", got)
+	}
+	if got := e.deletes(); !slices.Equal(got, []string{"DELETE /repos/haichi-co/repo/actions/runners/1234"}) {
+		t.Fatal("deletes", got)
+	}
+	// The runner was deleted, then confirmed absent by ID.
+	calls := e.github.Calls()
+	del := slices.Index(calls, "DELETE /repos/haichi-co/repo/actions/runners/1234")
+	if del < 0 || !slices.Contains(calls[del:], "GET /repos/haichi-co/repo/actions/runners/1234") {
+		t.Fatal("not confirmed after delete", calls)
+	}
+	// The next job is admitted and launched.
+	e.github.Lock()
+	e.github.Job = fixture.JobAnswer(1, 500, "queued", 0, "")
+	e.github.Runs, e.github.Jobs = map[string][]int64{}, map[int64][]any{}
+	e.github.Unlock()
+	if code := e.send("workflow_job", "d2", webhookSecret, queued(mainRepo, 2)); code != http.StatusAccepted {
+		t.Fatal("second job", code, e.github.Calls())
+	}
+	if l := e.held(); l == nil || l.Phase != protocol.Running || l.Receipt.JobID != 2 {
+		t.Fatalf("lease %+v", l)
+	}
+	if tokens, configures := e.github.Count("/registration-token"), e.agent.Configures.Load(); tokens != 2 || configures != 2 {
+		t.Fatal("tokens", tokens, "configures", configures)
+	}
+	if got := e.deletes(); len(got) != 1 {
+		t.Fatal("deletes", got)
+	}
+}
+
+// A GitHub error keeps the lease; no mint is retried; it settles once GitHub
+// answers.
+func TestSettlementErrorKeepsLease(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	if code := e.send("workflow_job", "d1", webhookSecret, queued(mainRepo, 1)); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.finishFailing()
+	e.assertHeld()
+	if got := e.deletes(); len(got) != 0 {
+		t.Fatal("deleted on error", got)
+	}
+	e.restoreGitHub()
+	e.waitRetired()
+	if tokens := e.github.Count("/registration-token"); tokens != 1 {
+		t.Fatal("tokens", tokens)
+	}
+	if got := e.deleted(); !slices.Equal(got, []int64{1234}) {
+		t.Fatal("deleted", got)
+	}
+}
+
+// runJob launches job 1 and reports it finished while GitHub lists its runner,
+// without waiting for the lease to retire.
+func (e *env) runJob() (name string) {
+	e.t.Helper()
+	if code := e.send("workflow_job", "d1", webhookSecret, queued(mainRepo, 1)); code != http.StatusAccepted {
+		e.t.Fatal(code)
+	}
+	name = jobName(1)
+	answer := fixture.JobAnswer(1, 500, "in_progress", 1234, name)
+	e.github.Lock()
+	e.github.Job = answer
+	e.github.Runs["in_progress"], e.github.Jobs[500] = []int64{500}, []any{answer}
+	e.github.Runners = []fixture.Runner{{ID: 1234, Name: name}}
+	e.github.Unlock()
+	job := object{"id": 1, "labels": labels, "run_id": 500, "run_attempt": 1, "runner_id": 1234, "runner_name": name}
+	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("in_progress", code)
+	}
+	job["conclusion"] = "success"
+	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", mainRepo, job))); code != http.StatusAccepted {
+		e.t.Fatal("completed", code)
+	}
+	return name
+}
+
+func (e *env) waitDeleted(n int) {
+	e.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); len(e.deleted()) < n; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			e.t.Fatal("deletes", e.deleted())
+		}
+	}
+}
+
+// A runner that is listed again after it was confirmed absent is deleted again
+// and the lease stays held. The grace is an hour, so only the restart of the
+// grace, never the clock, can keep it.
+func TestReappearingRunnerKeepsLease(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.grace = time.Hour
+	e.start()
+	name := e.runJob()
+	e.waitDeleted(1)
+	e.setRunners(fixture.Runner{ID: 1234, Name: name})
+	e.waitDeleted(2) // The next attempt finds it again.
+	e.assertHeld()
+}
+
+// A restart during the grace restarts it: the lease retires only a full grace
+// after the new process first sees the runner absent.
+func TestRestartRestartsGrace(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.grace = time.Hour
+	e.start()
+	e.runJob()
+	e.waitDeleted(1)
+	// Absence is confirmed once a list follows the GET of the deleted ID.
+	const get, list = "GET /repos/haichi-co/repo/actions/runners/1234", "GET /repos/haichi-co/repo/actions/runners"
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		calls := e.github.Calls()
+		if i := slices.Index(calls, get); i >= 0 && slices.Contains(calls[i:], list) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("absence not confirmed", e.github.Calls())
+		}
+	}
+	time.Sleep(2 * time.Second)
+	e.assertHeld()
+	e.stop()
+	e.grace = 2 * time.Second
+	began := time.Now()
+	e.start()
+	e.waitRetired()
+	if elapsed := time.Since(began); elapsed < 2*time.Second {
+		t.Fatal("lease retired before a full grace after the restart", elapsed)
+	}
+}
+
+// A cleanup the agent cannot finish at startup is not a settlement in progress:
+// the broker does not start.
+func TestStartFailsWhenCleanupFails(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.assertLaunched(mainRepo, 1, body)
+	e.stop()
+	e.flaky.failCleanup.Store(true)
+	if err := e.tryStart(); err == nil || !strings.HasSuffix(err.Error(), "recovery") {
+		t.Fatal("started or failed elsewhere", err)
+	}
+	if l := e.held(); l == nil {
+		t.Fatal("lease dropped")
+	}
+}
+
+// A GitHub error at startup, with every local fact proven, only delays the
+// settlement: the broker serves, the lease stays quarantined, and it retires
+// once GitHub answers.
+func TestStartToleratesGitHubErrorWhileSettling(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.start()
+	body := queued(mainRepo, 1)
+	if code := e.send("workflow_job", "d1", webhookSecret, body); code != http.StatusAccepted {
+		t.Fatal(code)
+	}
+	e.assertLaunched(mainRepo, 1, body)
+	e.stop()
+	e.override("runners", http.StatusInternalServerError, object{})
+	e.start()
+	e.assertHeld()
+	seen := e.github.Count("/actions/runners")
+	for deadline := time.Now().Add(20 * time.Second); e.github.Count("/actions/runners") < seen+2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no further settlement attempts")
+		}
+	}
+	e.assertHeld()
+	e.restoreGitHub()
+	e.waitRetired()
 }
 
 // restart applies the current allowlist, which is read only at start.

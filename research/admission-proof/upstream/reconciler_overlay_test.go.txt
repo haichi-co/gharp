@@ -73,7 +73,7 @@ func TestProofConstrainedDockerCLI(t *testing.T) {
 	if err = h.Store.Quarantine(ctx, h.Owner, held.Key); err != nil {
 		t.Fatal(err)
 	}
-	h.Backend.AllowCleanup.Store(false)
+	h.Backend.ClaimRegistration.Store(false)
 	if err = docker.ForceRemove(ctx, h.Name); err == nil {
 		t.Fatal("uncertain settlement reported success")
 	}
@@ -81,7 +81,7 @@ func TestProofConstrainedDockerCLI(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatal("uncertain claim became gone")
 	}
-	h.Backend.AllowCleanup.Store(true)
+	h.Backend.ClaimRegistration.Store(true)
 	if err = docker.ForceRemove(ctx, h.Name); err != nil {
 		t.Fatal(err)
 	}

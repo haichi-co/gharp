@@ -101,10 +101,16 @@ func (denyAdmission) Check(context.Context, Receipt) error { return ErrQuarantin
 // Recover performs only fence/cleanup operations with admission denied; attach
 // the restored policy and expose the launch-capable supervisor only afterward.
 func RecoverGateway(ctx context.Context, s *Store, c proof.Config, a RepoAuthority, timing Timing, issuer Issuer, agent Agent, now func() time.Time, timeout time.Duration) (*DurableGateway, *Supervisor, Owner, error) {
+	return RecoverGatewayWith(ctx, s, c, a, timing, issuer, agent, now, timeout, Settlement{})
+}
+
+// RecoverGatewayWith is RecoverGateway with a Settlement for both supervisors.
+func RecoverGatewayWith(ctx context.Context, s *Store, c proof.Config, a RepoAuthority, timing Timing, issuer Issuer, agent Agent, now func() time.Time, timeout time.Duration, settle Settlement) (*DurableGateway, *Supervisor, Owner, error) {
 	recovery, err := NewSupervisor(s, denyAdmission{}, issuer, agent, now, timeout)
 	if err != nil {
 		return nil, nil, Owner{}, err
 	}
+	recovery.settle = settle
 	owner, err := recovery.Recover(ctx)
 	if err != nil {
 		return nil, nil, owner, err
@@ -116,6 +122,10 @@ func RecoverGateway(ctx context.Context, s *Store, c proof.Config, a RepoAuthori
 	supervisor, err := NewSupervisor(s, gate, issuer, agent, now, timeout)
 	if err != nil {
 		return nil, nil, owner, err
+	}
+	supervisor.settle = settle
+	if held, err := s.Current(ctx); err == nil && held != nil && held.Phase == Quarantined && settle.Settler != nil {
+		go supervisor.redrain(owner, held.Key, timing.PollInterval)
 	}
 	return gate, supervisor, owner, nil
 }

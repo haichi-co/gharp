@@ -254,7 +254,11 @@ func fakeDocker(dir string, args []string) int {
 		return 2
 	}
 	b, _ := json.Marshal(st)
-	_ = os.WriteFile(stateFile, b, 0o600)
+	// Replace it whole: a test may read the state while this process writes it.
+	tmp := fmt.Sprintf("%s.%d", stateFile, os.Getpid())
+	if os.WriteFile(tmp, b, 0o600) != nil || os.Rename(tmp, stateFile) != nil {
+		return 4
+	}
 	return code
 }
 

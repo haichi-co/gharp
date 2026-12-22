@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -373,5 +374,168 @@ func TestGatewayAdmitsMintsAndBindsThroughAdapter(t *testing.T) {
 	}
 	if mints != 1 || !slices.Contains(g.Calls(), "GET /repos/haichi-co/repo/actions/runs/500/jobs") {
 		t.Fatal("expected one mint and a discovery scan", g.Calls())
+	}
+}
+
+func lease(runnerID int64, name string) protocol.Lease {
+	return protocol.Lease{Receipt: receipt(), RunnerID: runnerID,
+		Manifest: &protocol.LaunchManifest{Request: proof.LaunchRequest{RunnerName: name}}}
+}
+
+func TestRemoveDeletesOnlyTheLeasesRunner(t *testing.T) {
+	// A matching name alone does not prove ownership: refused, nothing deleted.
+	g := newGitHub(t)
+	g.Runners = []fixture.Runner{{ID: 1, Name: "pool-1x"}, {ID: 2, Name: "pool-1"}, {ID: 3, Name: "other"}}
+	if _, err := adapter(t, g, now).Remove(context.Background(), lease(0, "pool-1")); err == nil || len(g.Deleted) != 0 || len(g.Runners) != 3 {
+		t.Fatal(err, g.Deleted, g.Runners)
+	}
+	// The lease's own ID is deleted and confirmed; the other runners stay.
+	listed, err := adapter(t, g, now).Remove(context.Background(), lease(2, "pool-1"))
+	if err != nil || !listed || !slices.Equal(g.Deleted, []int64{2}) || len(g.Runners) != 2 {
+		t.Fatal(listed, err, g.Deleted, g.Runners)
+	}
+	// Already gone: nothing is deleted, and the answer is still confirmed.
+	listed, err = adapter(t, g, now).Remove(context.Background(), lease(2, "pool-1"))
+	if err != nil || listed || len(g.Deleted) != 1 {
+		t.Fatal(listed, err, g.Deleted)
+	}
+	// No runner ID and no such name: absent from two complete scans.
+	g = newGitHub(t)
+	g.Runners = []fixture.Runner{{ID: 1, Name: "pool-1x"}}
+	if listed, err = adapter(t, g, now).Remove(context.Background(), lease(0, "pool-9")); err != nil || listed || len(g.Deleted) != 0 || g.Count("/actions/runners") != 2 {
+		t.Fatal(listed, err, g.Deleted, g.Calls())
+	}
+}
+
+// runnersN lists n runners with IDs 1..n, all named "pool-<id>".
+func runnersN(n int) []fixture.Runner {
+	var out []fixture.Runner
+	for i := range n {
+		out = append(out, fixture.Runner{ID: int64(i + 1), Name: "pool-" + strconv.Itoa(i+1)})
+	}
+	return out
+}
+
+// appearsOnSecondList adds a runner to the listing the second time it is read.
+func appearsOnSecondList(g *fixture.GitHub, add fixture.Runner) func(string, obj) (int, obj) {
+	lists := 0
+	return func(route string, out obj) (int, obj) {
+		if route == "runners" {
+			lists++
+			if lists == 2 {
+				g.Runners = append(g.Runners, add)
+				out["runners"] = append(out["runners"].([]any), obj{"id": add.ID, "name": add.Name})
+				out["total_count"] = len(g.Runners)
+			}
+		}
+		return 0, nil
+	}
+}
+
+func TestRemoveConfirmsRunnerOnSecondPage(t *testing.T) {
+	g := newGitHub(t)
+	g.Runners = runnersN(101)
+	listed, err := adapter(t, g, now).Remove(context.Background(), lease(101, "pool-101"))
+	if err != nil || !listed || !slices.Equal(g.Deleted, []int64{101}) || len(g.Runners) != 100 {
+		t.Fatal(listed, err, g.Deleted, len(g.Runners))
+	}
+}
+
+func TestRemoveRefusesRepeatedIDAcrossPages(t *testing.T) {
+	g := newGitHub(t)
+	g.Runners = runnersN(100)
+	lists := 0
+	g.Override = func(route string, out obj) (int, obj) {
+		if route == "runners" {
+			lists++
+			out["total_count"] = 101
+			if lists == 2 {
+				out["runners"] = []any{obj{"id": 1, "name": "pool-1"}}
+			}
+		}
+		return 0, nil
+	}
+	if _, err := adapter(t, g, now).Remove(context.Background(), lease(101, "pool-101")); err == nil || len(g.Deleted) != 0 {
+		t.Fatal(err, g.Deleted)
+	}
+}
+
+func TestRemoveRefusesAmbiguityAndIncompleteAnswers(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]struct {
+		runners []fixture.Runner
+		lease   protocol.Lease
+		fail    func(string, obj) (int, obj)
+	}{
+		"two with the name":     {runners: []fixture.Runner{{ID: 1, Name: "n"}, {ID: 2, Name: "n"}}, lease: lease(0, "n")},
+		"id and name disagree":  {runners: []fixture.Runner{{ID: 7, Name: "n"}}, lease: lease(8, "n")},
+		"id under another name": {runners: []fixture.Runner{{ID: 7, Name: "m"}}, lease: lease(7, "n")},
+		"list error":            {runners: []fixture.Runner{{ID: 7, Name: "n"}}, lease: lease(7, "n"), fail: fail("runners", 500)},
+		"delete refused":        {runners: []fixture.Runner{{ID: 7, Name: "n"}}, lease: lease(7, "n"), fail: fail("runner-delete", 422)},
+		"no manifest":           {lease: protocol.Lease{Receipt: receipt(), RunnerID: 7}},
+		"unbound with the name": {runners: []fixture.Runner{{ID: 7, Name: "n"}}, lease: lease(0, "n")},
+		"zero runner ID":        {runners: []fixture.Runner{{ID: 0, Name: "n"}}, lease: lease(0, "n")},
+		"empty runner name":     {runners: []fixture.Runner{{ID: 7, Name: ""}}, lease: lease(7, "n")},
+		"over-limit page": {lease: lease(7, "n"), fail: func(route string, out obj) (int, obj) {
+			if route == "runners" {
+				var list []any
+				for i := range 101 {
+					list = append(list, obj{"id": i + 1, "name": "x"})
+				}
+				out["runners"], out["total_count"] = list, 101
+			}
+			return 0, nil
+		}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := newGitHub(t)
+			g.Runners, g.Override = c.runners, c.fail
+			if _, err := adapter(t, g, now).Remove(ctx, c.lease); err == nil {
+				t.Fatal("settled")
+			}
+			if name != "delete refused" && len(g.Deleted) != 0 {
+				t.Fatal("deleted", g.Deleted)
+			}
+		})
+	}
+	// A listing cut short is unknown, not empty.
+	g := newGitHub(t)
+	g.Override = func(route string, out obj) (int, obj) {
+		if route == "runners" {
+			out["total_count"] = 5
+		}
+		return 0, nil
+	}
+	if _, err := adapter(t, g, now).Remove(ctx, lease(0, "n")); err == nil {
+		t.Fatal("short list settled")
+	}
+	// A runner that comes back after its deletion is not confirmed.
+	g = newGitHub(t)
+	g.Runners = []fixture.Runner{{ID: 7, Name: "n"}}
+	g.AfterDelete = func(id int64) { g.Runners = append(g.Runners, fixture.Runner{ID: id, Name: "n"}) }
+	if _, err := adapter(t, g, now).Remove(ctx, lease(7, "n")); err == nil {
+		t.Fatal("reappeared runner settled")
+	}
+	// Absent by ID (404) and then reappearing under the same name with another ID.
+	g = newGitHub(t)
+	g.Override = appearsOnSecondList(g, fixture.Runner{ID: 8, Name: "n"})
+	if _, err := adapter(t, g, now).Remove(ctx, lease(7, "n")); err == nil || len(g.Deleted) != 0 {
+		t.Fatal("different-ID reappearance settled", err, g.Deleted)
+	}
+	// The same ID reappearing before the second list is not confirmed either.
+	g = newGitHub(t)
+	g.Override = appearsOnSecondList(g, fixture.Runner{ID: 7, Name: "n"})
+	if _, err := adapter(t, g, now).Remove(ctx, lease(7, "n")); err == nil || len(g.Deleted) != 0 {
+		t.Fatal("same-ID reappearance settled", err, g.Deleted)
+	}
+}
+
+func TestRemoveRefusesUnlistedRepository(t *testing.T) {
+	g := newGitHub(t)
+	other := lease(7, "n")
+	other.Receipt.Identity.FullName, other.Receipt.Identity.RepoID = "haichi-co/other", 99
+	if _, err := adapter(t, g, now).Remove(context.Background(), other); err == nil || len(g.Calls()) != 0 {
+		t.Fatal(err, g.Calls())
 	}
 }

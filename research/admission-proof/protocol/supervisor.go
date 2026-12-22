@@ -29,6 +29,24 @@ type Agent interface {
 	Cleanup(context.Context, Owner, Lease) (ExitProof, error)
 }
 
+// Settler removes the lease's own runner registration from GitHub and confirms
+// it is gone. It returns an error unless the runner is confirmed absent now;
+// listed reports whether it had to delete the runner. It never touches another
+// runner and never mints a registration token.
+type Settler interface {
+	Remove(ctx context.Context, l Lease) (listed bool, err error)
+}
+
+// Settlement lets the broker, which holds the GitHub credential, prove the two
+// registration facts the agent cannot. The zero value keeps the lease
+// quarantined until an agent proves them. Grace is how long the runner must
+// stay continuously absent before a registration still in flight when the
+// container was killed is ruled out.
+type Settlement struct {
+	Settler Settler
+	Grace   time.Duration
+}
+
 type Supervisor struct {
 	Store     *Store
 	Authority Authority
@@ -37,13 +55,67 @@ type Supervisor struct {
 	Now       func() time.Time
 	Timeout   time.Duration
 	cleanup   *sync.Mutex
+	settle    Settlement
+	// absent is when each lease's runner was first confirmed absent. It lives
+	// in memory only, so a restart restarts the grace. Guarded by cleanup.
+	absent map[Key]time.Time
 }
 
 func NewSupervisor(store *Store, authority Authority, issuer Issuer, agent Agent, now func() time.Time, timeout time.Duration) (*Supervisor, error) {
 	if store == nil || authority == nil || issuer == nil || agent == nil || now == nil || timeout <= 0 {
 		return nil, ErrStore
 	}
-	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex)}, nil
+	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex), absent: map[Key]time.Time{}}, nil
+}
+
+// settled completes an exit proof whose only missing facts are the two
+// registration ones. The proof must name this owner and lease and assert the
+// three local facts; otherwise the settler is not asked and the grace is
+// forgotten. A GitHub error and a runner that was listed again (it is deleted
+// and the grace starts over) leave the proof as it is. pending reports that
+// GitHub may yet confirm the facts, so the lease is only waiting, not broken.
+func (s *Supervisor) settled(ctx context.Context, owner Owner, l Lease, p ExitProof) (out ExitProof, pending bool) {
+	local := p.Owner == owner && p.LeaseID == l.Key.LeaseID && p.RequestID == l.Key.RequestID && p.StartsSettled && p.RuntimeExited && p.BootstrapExited
+	if !local {
+		delete(s.absent, l.Key)
+		return p, false
+	}
+	if s.settle.Settler == nil || p.RegistrationAbsent && p.NoFutureRegistration {
+		return p, false
+	}
+	listed, err := s.settle.Settler.Remove(ctx, l)
+	if err != nil {
+		delete(s.absent, l.Key)
+		return p, true
+	}
+	now := s.Now()
+	first, seen := s.absent[l.Key]
+	if listed || !seen || now.Before(first) {
+		s.absent[l.Key] = now
+		return p, true
+	}
+	if now.Sub(first) >= s.settle.Grace {
+		p.RegistrationAbsent, p.NoFutureRegistration = true, true
+		return p, false
+	}
+	return p, true
+}
+
+// redrain keeps draining a lease left quarantined by an earlier process, which
+// no watcher owns, until it retires or is replaced.
+func (s *Supervisor) redrain(owner Owner, key Key, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.Store.done:
+			return
+		case <-ticker.C:
+		}
+		if err := s.DrainKey(context.Background(), owner, key); err != ErrQuarantined && err != ErrStore {
+			return
+		}
+	}
 }
 
 func (s *Supervisor) Recover(ctx context.Context) (Owner, error) {
@@ -65,7 +137,11 @@ func (s *Supervisor) Recover(ctx context.Context) (Owner, error) {
 		return owner, err
 	}
 	if l != nil {
-		if err = s.Drain(ctx, owner); err != nil {
+		// A lease only waiting for GitHub to confirm the registration facts may
+		// need several attempts across the grace; the caller starts them (see
+		// RecoverGatewayWith). Any other failure, such as a cleanup error or an
+		// incomplete local proof, fails startup.
+		if pending, err := s.attempt(ctx, owner, nil, false); err != nil && !(pending && err == ErrQuarantined) {
 			return owner, err
 		}
 	}
@@ -324,15 +400,23 @@ func (s *Supervisor) DrainKey(ctx context.Context, owner Owner, key Key) error {
 	return s.drain(ctx, owner, &key, false)
 }
 func (s *Supervisor) drain(ctx context.Context, owner Owner, expected *Key, requireIntent bool) error {
-	// Do not queue another physical attempt behind an unresolved cleanup.
+	_, err := s.attempt(ctx, owner, expected, requireIntent)
+	return err
+}
+
+// attempt is one drain. pending is true when the only thing missing is GitHub's
+// confirmation (see settled).
+func (s *Supervisor) attempt(ctx context.Context, owner Owner, expected *Key, requireIntent bool) (pending bool, err error) {
+	// Do not queue another physical attempt behind an unresolved cleanup. A busy
+	// lock is not an observation, so the grace is left alone.
 	if !s.cleanup.TryLock() {
-		return ErrQuarantined
+		return false, ErrQuarantined
 	}
 	defer s.cleanup.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	var l *Lease
-	err := s.Store.change(ctx, &owner, func(st *state) error {
+	err = s.Store.change(ctx, &owner, func(st *state) error {
 		l = st.Held
 		if l == nil || expected != nil && l.Key != *expected {
 			if expected != nil {
@@ -347,11 +431,18 @@ func (s *Supervisor) drain(ctx context.Context, owner Owner, expected *Key, requ
 		return nil
 	})
 	if err != nil || l == nil {
-		return err
+		return false, err
 	}
 	p, err := s.Agent.Cleanup(ctx, owner, *l)
 	if err != nil {
-		return ErrQuarantined
+		// A failed cleanup breaks the continuous absence the grace needs.
+		delete(s.absent, l.Key)
+		return false, ErrQuarantined
 	}
-	return s.Store.Retire(ctx, owner, p)
+	p, pending = s.settled(ctx, owner, *l, p)
+	err = s.Store.Retire(ctx, owner, p)
+	if err == nil {
+		delete(s.absent, l.Key)
+	}
+	return pending, err
 }

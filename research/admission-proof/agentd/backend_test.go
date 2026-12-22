@@ -299,7 +299,7 @@ func TestCleanupReportsOnlyLocalFacts(t *testing.T) {
 		if err != nil || p.RegistrationAbsent || p.NoFutureRegistration {
 			t.Fatalf("%+v %v", p, err)
 		}
-		if p.StartsSettled != (i == 0) {
+		if !p.StartsSettled {
 			t.Fatalf("round %d: StartsSettled %v", i, p.StartsSettled)
 		}
 		if st := h.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
@@ -328,6 +328,9 @@ func TestUncertainEffectsAreNeverReportedSettled(t *testing.T) {
 			if err != nil || p.StartsSettled || p.RuntimeExited || p.BootstrapExited || p.RegistrationAbsent || p.NoFutureRegistration {
 				t.Fatalf("%+v %v", p, err)
 			}
+			if p, err = h.b.Cleanup(context.Background(), h.owner, h.lease); err != nil || p.StartsSettled {
+				t.Fatalf("repeat after uncertain effect: %+v %v", p, err)
+			}
 			if st := h.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
 				t.Fatalf("leftovers %+v", st)
 			}
@@ -344,6 +347,9 @@ func TestUncertainEffectsAreNeverReportedSettled(t *testing.T) {
 		p, err := h.b.Cleanup(context.Background(), h.owner, h.lease)
 		if err != nil || p.StartsSettled || p.RegistrationAbsent || p.NoFutureRegistration {
 			t.Fatalf("%+v %v", p, err)
+		}
+		if p, err = h.b.Cleanup(context.Background(), h.owner, h.lease); err != nil || p.StartsSettled {
+			t.Fatalf("repeat after restart: %+v %v", p, err)
 		}
 	})
 }
@@ -703,12 +709,12 @@ func TestTokenBufferIsWiped(t *testing.T) {
 
 func TestRunnerIDParsing(t *testing.T) {
 	for in, ok := range map[string]bool{
-		"GHARP_RUNNER_ID=7\n":                    true,
-		"noise\nGHARP_RUNNER_ID=7\nmore\n":       true,
-		"":                                       false,
-		"GHARP_RUNNER_ID=0\n":                    false,
-		"GHARP_RUNNER_ID=7\nGHARP_RUNNER_ID=8\n": false,
-		"GHARP_RUNNER_ID=-1\n":                   false,
+		"GHARP_RUNNER_ID=7\n":                       true,
+		"noise\nGHARP_RUNNER_ID=7\nmore\n":          true,
+		"":                                          false,
+		"GHARP_RUNNER_ID=0\n":                       false,
+		"GHARP_RUNNER_ID=7\nGHARP_RUNNER_ID=8\n":    false,
+		"GHARP_RUNNER_ID=-1\n":                      false,
 		"GHARP_RUNNER_ID=99999999999999999999999\n": false,
 		"x GHARP_RUNNER_ID=7\n":                     false,
 	} {

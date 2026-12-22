@@ -347,3 +347,110 @@ func (a *Adapter) Mint(ctx context.Context, r protocol.Receipt) (protocol.Secret
 	}
 	return protocol.Secret{Value: []byte(out.Token), ExpiresAt: out.ExpiresAt}, nil
 }
+
+var _ protocol.Settler = (*Adapter)(nil)
+
+type runner struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// runners lists the repository's runners. A listing that was cut short, moved
+// under the scan or exceeds the budget is an error, never an empty answer.
+func (a *Adapter) runners(ctx context.Context, repo, token string) ([]runner, error) {
+	var all []runner
+	seen := map[int64]bool{}
+	total := -1
+	for page := 1; page <= scanPages; page++ {
+		var out struct {
+			Total   *int     `json:"total_count"`
+			Runners []runner `json:"runners"`
+		}
+		query := "?per_page=" + strconv.Itoa(pageSize) + "&page=" + strconv.Itoa(page)
+		if a.get(ctx, "/repos/"+repo+"/actions/runners"+query, token, &out, "total_count") != nil || out.Runners == nil || out.Total == nil {
+			return nil, errUnavailable
+		}
+		if total >= 0 && *out.Total != total || len(out.Runners) > pageSize {
+			return nil, errUnavailable
+		}
+		total = *out.Total
+		for _, r := range out.Runners {
+			if r.ID <= 0 || r.Name == "" || seen[r.ID] {
+				return nil, errUnavailable
+			}
+			seen[r.ID] = true
+		}
+		all = append(all, out.Runners...)
+		if len(all) == total {
+			return all, nil
+		}
+		if len(out.Runners) < pageSize || len(all) > total {
+			return nil, errUnavailable
+		}
+	}
+	return nil, errUnavailable
+}
+
+// Remove deletes only the runner whose ID the lease holds. A lease without a
+// runner ID never deletes: a matching name alone does not prove ownership.
+// Absence is confirmed by a 404 for the ID and by two complete runner lists
+// with no match. listed reports whether a DELETE was needed. Any error,
+// ambiguity or incomplete answer is an error, never absence.
+func (a *Adapter) Remove(ctx context.Context, l protocol.Lease) (listed bool, err error) {
+	if l.Manifest == nil || l.Manifest.Request.RunnerName == "" {
+		return false, errUnavailable
+	}
+	id, name, repo := l.Receipt.Identity, l.Manifest.Request.RunnerName, l.Receipt.Identity.FullName
+	token, err := a.token(ctx, id, writeAdmin)
+	if err != nil {
+		return false, err
+	}
+	// find returns the lease's runner ID, 0 if it is not listed.
+	find := func() (int64, error) {
+		list, err := a.runners(ctx, repo, token)
+		if err != nil {
+			return 0, err
+		}
+		var found int64
+		for _, r := range list {
+			if r.ID <= 0 {
+				return 0, errUnavailable
+			}
+			if r.ID == l.RunnerID && r.Name != name || r.Name == name && l.RunnerID > 0 && r.ID != l.RunnerID {
+				return 0, errUnavailable // The ID and name disagree.
+			}
+			if r.ID == l.RunnerID || r.Name == name {
+				if found != 0 {
+					return 0, errUnavailable
+				}
+				found = r.ID
+			}
+		}
+		return found, nil
+	}
+	found, err := find()
+	if err != nil {
+		return false, err
+	}
+	if found != 0 && l.RunnerID <= 0 {
+		return false, errUnavailable
+	}
+	if found != 0 {
+		if _, err = a.app.Call(ctx, http.MethodDelete, runnerPath(repo, found), token, nil, http.StatusNoContent); err != nil {
+			return true, errUnavailable
+		}
+	}
+	if l.RunnerID > 0 {
+		if _, err = a.app.Call(ctx, http.MethodGet, runnerPath(repo, l.RunnerID), token, nil, http.StatusNotFound); err != nil {
+			return found != 0, errUnavailable
+		}
+	}
+	if again, err := find(); err != nil || again != 0 {
+		return found != 0, errUnavailable
+	}
+	return found != 0, nil
+}
+
+func runnerPath(repo string, id int64) string {
+	return "/repos/" + repo + "/actions/runners/" + strconv.FormatInt(id, 10)
+}

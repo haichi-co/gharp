@@ -31,9 +31,11 @@ type Backend struct {
 	docker dockerRunner
 	log    *slog.Logger
 
-	mu      sync.Mutex
-	epoch   uint64
-	active  *run
+	mu     sync.Mutex
+	epoch  uint64
+	active *run
+	// retired maps each cleaned request to whether this process saw its effects
+	// settle, so that a repeated Cleanup gives the same verdict.
 	retired map[string]bool
 }
 
@@ -385,7 +387,7 @@ func (b *Backend) Configure(ctx context.Context, l protocol.Lease, input io.Read
 	if err = b.fenced(l.Key); err != nil {
 		return protocol.BootstrapProof{}, err
 	}
-	if b.retired[l.Key.RequestID] {
+	if _, done := b.retired[l.Key.RequestID]; done {
 		return protocol.BootstrapProof{}, protocol.ErrReplay
 	}
 	if b.active != nil {
@@ -504,7 +506,8 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 // inventory: a stranger, a leftover anonymous volume or another lease's object
 // is never deleted and keeps the lease. It reports local facts only; the
 // registration fields stay false (see Backend), and StartsSettled is true only
-// if this process saw every effect of the lease succeed.
+// if this process saw every effect of the lease succeed (a repeat keeps the
+// first verdict).
 func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -543,8 +546,11 @@ func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Leas
 	if len(inv.all()) != 0 {
 		return protocol.ExitProof{}, protocol.ErrQuarantined
 	}
-	settled := b.active != nil && !b.active.uncertain
-	b.retired[p.key.RequestID] = true
+	settled := b.retired[p.key.RequestID]
+	if b.active != nil {
+		settled = !b.active.uncertain
+	}
+	b.retired[p.key.RequestID] = settled
 	b.active = nil
 	b.log.Info("cleaned", "request", p.key.RequestID, "settled", settled)
 	return protocol.ExitProof{Owner: o, LeaseID: p.key.LeaseID, RequestID: p.key.RequestID, StartsSettled: settled, RuntimeExited: settled, BootstrapExited: settled}, nil
