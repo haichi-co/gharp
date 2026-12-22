@@ -274,23 +274,21 @@ Then, as the pilot account against the pilot socket only, remove and recreate th
 
 ## Recovery: a lease stuck after a restart during a job
 
-Applies to #69. **Recognize it:** the agent or the whole host restarted while a job was running, and afterwards no new job starts although the slot should be free: jobs with the test label stay queued, the broker keeps failing at start with a `recovery` stage (or runs but never admits a job), and `systemctl` shows it restarting until the start limit. The repository does not document the log text, and none of this has been seen on a host. First rule out the ordinary delays: wait out the 2-minute settlement grace after the last container was removed, and check that GitHub is reachable and the repository is still allowlisted (a removed repository's lease cannot be settled). Only then do the manual recovery, and only with the owner's approval.
+When the agent reopens a lease with a committed `running` record, it has evidence that Docker completed the launch calls and that the agent inspected the listener before recording success. On startup the broker fences and drains the old lease. The agent removes only containers and volumes bearing that lease's ownership labels, then requires a fresh, complete inventory of the dedicated pilot daemon to be empty.
 
-1. **Stop the stack**, ingress first so no webhook arrives: disable this App's webhook (or stop only its dedicated ingress), then `sudo systemctl stop gharp-manager gharp-broker gharp-agent`. Never stop a shared ingress service.
-2. **Confirm on the pilot socket that no container or volume exists**, as the pilot account against `unix:///run/user/995/docker.sock` only: `docker ps -a -q` and `docker volume ls -q` must both print nothing. If anything is listed, stop here: read its `gharp.lease` label, remove it by hand only when it is the job's own, and ask the owner if unsure.
-3. **Confirm on GitHub that the runner is gone**, for every repository that ran a job: `gh api --paginate repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | select(.name | startswith("gharp-pilot-")) | {id, name, status}'` prints nothing and exits successfully. A leftover can be removed in the repository's Settings, Actions, Runners, or with `gh api -X DELETE repos/<OWNER>/<REPO>/actions/runners/<ID>`.
-4. **Move both journals aside, never delete them:**
+The broker releases the slot after GitHub confirms the lease's runner is absent for the usual 2-minute grace period. A GitHub error extends the wait. Check that the repository is still allowlisted, because the broker cannot settle a lease for a removed repository.
 
-   ```sh
-   A=/var/lib/gharp-aside-$(date +%Y%m%dT%H%M%S); sudo install -d -m 0700 "$A"
-   sudo mv /var/lib/gharp-broker/broker.db "$A/"
-   sudo mv /var/lib/gharp-agent/agent.db "$A/"
-   ```
+The systemd units couple the services. The broker unit stops when the agent goes inactive, and the agent unit brings the broker back when active. Inspect the services and the dedicated daemon if recovery stalls:
 
-   Leave `agent.db.daemon` and `agent.db.network` in place: the daemon and network are unchanged (if you also recreated the network, follow the previous section).
-5. **Provision again** with the two `-provision` commands of step 6, then start in the usual order.
+```sh
+systemctl status gharp-agent gharp-broker --no-pager
+sudo -u "$PILOT" docker --host unix:///run/user/995/docker.sock ps -a --format '{{.Names}} {{.Labels}}'
+sudo -u "$PILOT" docker --host unix:///run/user/995/docker.sock volume ls
+```
 
-**Cost: the spent-job history is lost.** Both journals remember which webhook deliveries and request IDs were already used, and that memory is what refuses a replay. With fresh journals, **old failed webhook deliveries must not be redelivered** from GitHub's App settings (Advanced, Recent deliveries): a redelivered `workflow_job` for a job that has already run could be admitted as a new job. Keep the moved-aside files at least until every such delivery is old enough for GitHub no longer to offer it.
+If the lease reopened from `configuring`, `configured`, `starting`, `cleaning`, or `unknown`, the Docker backend cannot prove that the old effects have settled. The lease stays quarantined and the broker cannot complete startup. The same applies if recovery cleanup fails before recording a local proof. An empty inventory or an absent GitHub runner alone cannot rule out a late Docker effect.
+
+If recovery stays blocked, stop the pilot stack and its dedicated ingress as described in Rollback. Preserve both journals and any remaining daemon objects for the owner to investigate. The journals retain the lease, delivery, and request history that prevents replays.
 
 ## Coexistence with the existing OCI runners
 
@@ -317,7 +315,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 - Resource limits on the four services, the tmpfs sizes (`/tmp` 256m, `_work` 1g; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
 - The mediator does not authenticate the manager; only loopback reachability protects it. Job containers must not reach it (job network rules, #5).
 - Ghost registrations are no longer cleaned up by the manager; cleanup rests on the broker's settlement (#59).
-- A lease stuck across an agent or host restart during a job is recovered by hand, with a cost: see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+- Recovery after an agent or host restart can drain a lease with a committed `running` record. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
 
 ## Open questions
 
@@ -334,6 +332,6 @@ No host, Doppler, GitHub App or network was touched, so none of the following ra
 
 **The `BindsTo=`/`Upholds=` coupling of broker and agent (#67) is untested on a running host.** Whether systemd really restarts the broker when it restarts the agent after a crash, whether the broker's start limit (5 in 300 s) is hit by an agent that keeps crashing, and what the broker does when its agent restarts during a drain, are all unobserved.
 
-**The recovery procedure and the network recreation steps were never executed**: they were derived from the code and `PROTOCOL.md`, not run against a real stuck lease. The log text that identifies a stuck lease is not documented.
+The assembled tests reopen both services with a held lease and verify recovery using fake Docker and GitHub. Restart recovery and network recreation have yet to be verified on a live host.
 
 Checked offline, on the Linux sandbox: `systemd-analyze verify` on the four units reports only that the binaries under `/opt/gharp/bin` do not exist there; with stand-in executables in a scratch root it prints nothing and exits 0 (a syntax and dependency check, not a sandbox-behavior check). `deploytest` loads each `deploy/etc/*.json.example` through the real `broker.LoadConfig`, `agentd.LoadConfig` and `ghrepo.ParseAllowlist` after replacing placeholders with dummy values, shows the unedited allowlist refused, and checks the cross-file values listed above and in the unit files. The scripts pass `bash -n` or `sh -n` matching their shebangs, and `seed-manager.py` passes Python syntax checks; their executable modes are checked by `deploytest`; `shellcheck` is not available here. `gen-tls.sh` was run end to end earlier with OpenSSL 3.5.6 and passed its own role-separation checks (Ubuntu ships OpenSSL 3.0, not run). The smoke script's dry run prints its plan with the options used in this runbook. Flag, field and variable names come from the code, `PROTOCOL.md` and upstream v1.3.3's `internal/config/config.go`.
