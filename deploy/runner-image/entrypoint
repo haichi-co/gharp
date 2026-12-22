@@ -1,0 +1,119 @@
+#!/bin/sh
+# The image contract of PROTOCOL.md "Runtime agent". The configure output is
+# parsed by the agent and its input is a secret: never trace, never echo.
+set -eu
+LC_ALL=C
+
+RUNNER_ROOT=/actions-runner
+STATE_DIR=/runner-state
+# The runner writes its registration into its own directory, which is
+# read-only here, so configure copies it into the volume and both modes run it
+# from there. The bounded tmpfs mounts and the large externals stay linked.
+RUN_DIR="$STATE_DIR/runner"
+LINKED='_diag _work externals'
+
+fail() {
+	printf 'gharp entrypoint: %s\n' "$1" >&2
+	exit 1
+}
+
+usage() {
+	printf '%s\n' 'usage: entrypoint configure --state-dir D --url URL --name NAME --labels L' \
+		'       entrypoint listen --state-dir D' >&2
+	exit 2
+}
+
+copy() {
+	mkdir -m 0700 "$RUN_DIR" || return 1
+	for entry in "$RUNNER_ROOT"/* "$RUNNER_ROOT"/.[!.]* "$RUNNER_ROOT"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		base="${entry##*/}"
+		case " $LINKED " in
+		*" $base "*) ln -s "$entry" "$RUN_DIR/$base" || return 1 ;;
+		*) cp -RP "$entry" "$RUN_DIR/$base" || return 1 ;;
+		esac
+	done
+}
+
+configure() {
+	[ "$#" -eq 8 ] && [ "$1" = --state-dir ] && [ "$3" = --url ] && [ "$5" = --name ] && [ "$7" = --labels ] || usage
+	state="$2" url="$4" name="$6" labels="$8"
+	[ "$state" = "$STATE_DIR" ] || fail 'wrong state directory'
+
+	case "$url" in
+	https://github.com/*/*) ;;
+	*) fail 'invalid URL' ;;
+	esac
+	path="${url#https://github.com/}"
+	for part in "${path%%/*}" "${path#*/}"; do
+		case "$part" in
+		'' | . | .. | *[!A-Za-z0-9_.-]*) fail 'invalid URL' ;;
+		esac
+	done
+	case "$name" in
+	'' | [!a-z0-9]* | *[!a-z0-9_.-]*) fail 'invalid name' ;;
+	esac
+	[ "${#name}" -le 101 ] || fail 'invalid name'
+	case ",$labels," in
+	*,,*) fail 'invalid labels' ;;
+	esac
+	rest="$labels,"
+	while [ -n "$rest" ]; do
+		label="${rest%%,*}"
+		rest="${rest#*,}"
+		case "$label" in
+		[!a-z0-9]* | *[!a-z0-9_-]*) fail 'invalid labels' ;;
+		esac
+		[ "${#label}" -le 128 ] || fail 'invalid labels'
+	done
+	[ ! -e "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ] || fail 'already configured'
+
+	IFS= read -r token || fail 'no token line'
+	[ -n "$token" ] && [ "${#token}" -le 4096 ] || fail 'invalid token'
+	case "$token" in
+	*"$(printf '\r')"*) fail 'invalid token' ;;
+	esac
+
+	copy || fail 'cannot copy the runner'
+
+	# The token goes in the environment of this one command, never in argv. The
+	# runner output is discarded so it cannot persist in listener state.
+	status=0
+	ACTIONS_RUNNER_INPUT_TOKEN="$token" HOME=/tmp "$RUN_DIR/config.sh" \
+		--unattended --ephemeral --disableupdate --no-default-labels \
+		--url "$url" --name "$name" --labels "$labels" --work "$RUNNER_ROOT/_work" \
+		</dev/null >/dev/null 2>&1 || status="$?"
+	unset token
+	[ "$status" -eq 0 ] || fail 'runner configuration failed'
+
+	[ -f "$RUN_DIR/.runner" ] || fail 'no runner state'
+	# Splitting at JSON punctuation also drops a leading byte order mark.
+	id="$(tr '{},' '\n\n\n' <"$RUN_DIR/.runner" |
+		sed -n 's/^.*"agentId"[[:space:]]*:[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p')"
+	# Two matches leave a newline, which is refused like any other non-digit.
+	case "$id" in
+	'' | 0* | *[!0-9]*) fail 'no runner id' ;;
+	esac
+	[ "${#id}" -le 18 ] || fail 'no runner id'
+	printf 'GHARP_RUNNER_ID=%s\n' "$id"
+}
+
+listen() {
+	[ "$#" -eq 2 ] && [ "$1" = --state-dir ] || usage
+	[ "$2" = "$STATE_DIR" ] || fail 'wrong state directory'
+	for f in .runner .credentials; do
+		[ -f "$RUN_DIR/$f" ] && [ -s "$RUN_DIR/$f" ] || fail 'not configured'
+	done
+	export HOME=/tmp
+	# Not run.sh: it rewrites a helper script beside itself on every start.
+	exec "$RUN_DIR/bin/Runner.Listener" run
+}
+
+[ "$#" -gt 0 ] || usage
+mode="$1"
+shift
+case "$mode" in
+configure) configure "$@" ;;
+listen) listen "$@" ;;
+*) usage ;;
+esac
