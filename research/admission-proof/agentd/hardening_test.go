@@ -305,6 +305,27 @@ func TestSmokeScriptHardening(t *testing.T) {
 			t.Fatalf("%d %q %q", code, out, calls)
 		}
 	})
+	t.Run("holds the agent lock until exit even when initially absent", func(t *testing.T) {
+		flock, err := exec.LookPath("flock")
+		if err != nil {
+			t.Skip("no flock")
+		}
+		store := filepath.Join(t.TempDir(), "agent.db")
+		bin := t.TempDir()
+		// The root check is after acquisition and before any Docker call.
+		// A second independent open must fail while the script is alive.
+		stub := "#!/bin/sh\nif flock -n '" + store + ".lock' true; then echo LOCK_NOT_HELD >&2; else echo LOCK_HELD >&2; fi\necho 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "id"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, code, calls := smoke(t, bin+string(os.PathListSeparator)+path, "--agent-store", store, "--execute")
+		if code != 2 || calls != "" || !strings.Contains(out, "LOCK_HELD") || strings.Contains(out, "LOCK_NOT_HELD") {
+			t.Fatalf("%d %q %q", code, out, calls)
+		}
+		if err := exec.Command(flock, "-n", store+".lock", "true").Run(); err != nil {
+			t.Fatal("lock was not released on exit", err)
+		}
+	})
 	t.Run("refuses when flock is missing", func(t *testing.T) {
 		bin := t.TempDir()
 		if err := os.WriteFile(store+".lock", nil, 0o600); err != nil {
