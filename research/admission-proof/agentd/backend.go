@@ -507,7 +507,8 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 // is never deleted and keeps the lease. It reports local facts only; the
 // registration fields stay false (see Backend), and StartsSettled is true only
 // if this process saw every effect of the lease succeed (a repeat keeps the
-// first verdict).
+// first verdict). A nil error always means a complete inventory showed the
+// daemon empty, also for a lease this backend never saw.
 func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

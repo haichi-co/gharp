@@ -22,6 +22,8 @@ type Authority interface {
 // reference implementations; external runtime/bootstrap effects need a backend.
 // Implementations must reject old epochs and permanently fence
 // a cleaned key, join pending starts and settle remote registration before proof.
+// Cleanup returns a nil error only when a complete inventory showed the daemon
+// empty of the lease's objects; any doubt is an error.
 type Agent interface {
 	Fence(context.Context, Owner, *Lease) (FenceProof, error)
 	Configure(context.Context, Lease, io.Reader) (BootstrapProof, error)
