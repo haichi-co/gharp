@@ -1,0 +1,79 @@
+name: Runner image
+
+on:
+  pull_request:
+    paths:
+      - deploy/runner-image/**
+      - .github/workflows/runner-image.yml
+  push:
+    branches: [main]
+    paths:
+      - deploy/runner-image/**
+      - .github/workflows/runner-image.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the ARM64 image (never pushed)
+        run: docker buildx build --platform linux/arm64 --load -t gharp-runner:ci deploy/runner-image
+      - name: Check the image under the agent's hardening
+        run: |
+          hardened() {
+            docker run --rm --platform linux/arm64 --read-only --user 1001:1001 --cap-drop ALL \
+              --security-opt no-new-privileges=true --network none \
+              --tmpfs /actions-runner/_diag:rw,nosuid,nodev,noexec,size=32m,uid=1001,gid=1001,mode=0700 \
+              --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700 \
+              --tmpfs /actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700 \
+              "$@"
+          }
+          hardened --entrypoint /bin/sh gharp-runner:ci -euc '
+            [ "$(stat -c %u:%a /runner-state)" = 1001:700 ]
+            for f in .runner .credentials .credentials_rsaparams .env .path; do
+              [ -L "/actions-runner/$f" ]
+              [ "$(readlink "/actions-runner/$f")" = "/runner-state/$f" ]
+            done
+            [ "$(stat -c %u:%a /gharp)" = 0:755 ]
+            [ "$(stat -c %u:%a /gharp/entrypoint)" = 0:755 ]
+            [ ! -w /gharp/entrypoint ]
+          '
+          status=0
+          hardened --entrypoint /gharp/entrypoint gharp-runner:ci || status=$?
+          [ "$status" -eq 2 ]
+      - name: Check that config.sh reads the token from the environment
+        # The amd64 variant of the same release, so that .NET runs natively.
+        run: |
+          probe() {
+            docker run --rm --platform linux/amd64 --user 1001:1001 "$@" --entrypoint /bin/sh \
+              docker.io/myoung34/github-runner@sha256:0ca11a2a3ac73b479efbc1240ec6baf9d386d765154bf93312190db83238e37e \
+              -c 'cd /actions-runner && ./config.sh --unattended --url https://github.com/haichi-co/gharp-ci-probe-does-not-exist --name ci-probe --labels ci-probe'
+          }
+          cd "$RUNNER_TEMP"
+          without=0
+          probe >without.log 2>&1 || without=$?
+          with=0
+          probe -e ACTIONS_RUNNER_INPUT_TOKEN=bogus >with.log 2>&1 || with=$?
+          echo "--- without a token (exit $without)"; cat without.log
+          echo "--- with a bogus token (exit $with)"; cat with.log
+          [ "$without" -ne 0 ]
+          [ "$with" -ne 0 ]
+          grep -i token without.log >missing.txt
+          if grep -qiFf missing.txt with.log; then
+            echo 'ACTIONS_RUNNER_INPUT_TOKEN was not read' >&2
+            exit 1
+          fi

@@ -34,7 +34,7 @@ The 1.25 CPU / 4 GiB / 768-task slice from #5/#11 belongs to the pilot account's
 
 - Merged `main` containing #54, #55, #59, #60, #62 and #71; Go 1.26.1 or newer on a build machine.
 - Host: Ubuntu 24.04 ARM64, the #11 prerequisites in place (pilot account, Docker 29.10.1 rootless runtime, 15 GiB storage image, cgroup slice), systemd 255, `openssl` 3, `python3`, `doppler` CLI, `jq` optional.
-- The pinned runner image digest, built with the `/gharp/entrypoint` wrapper (open question 1).
+- The runner image reference `name@sha256:<64 hex>`, built from `deploy/runner-image` and published to a registry ([Runner image](#runner-image), open question 1).
 - Owner: GitHub org admin on each organization, Doppler access to `infra-auth` / `prd`, a hostname for the webhook.
 - Protected, never touched by this kit: the two existing OCI runner services and the separate edge-wsl2 runner.
 
@@ -78,6 +78,16 @@ done
 ```
 
 Copy `dist/` and `deploy/` to the host. `dist/` is not committed.
+
+#### Runner image
+
+`deploy/runner-image` is the upstream `myoung34/github-runner` ARM64 image, pinned by digest (runner 2.338.2), plus the `/gharp/entrypoint` wrapper of the [image contract](../research/admission-proof/protocol/PROTOCOL.md#image-contract). CI (`runner-image.yml`) builds and checks it on every change and pushes nothing. To build it by hand (an amd64 machine needs QEMU for arm64):
+
+```sh
+docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/runner-image
+```
+
+A pilot needs the image **published to a registry**. The agent pins `name@sha256:<64 hex>` and never pulls, and a `docker load`ed image has no repository digest, so loading it on the host is not enough. After publishing, pull that exact reference as the pilot account on the pilot daemon. Where to publish is open question 1.
 
 ### 2. Owner-only: create the GitHub App and its secrets
 
@@ -319,7 +329,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 
 ## Open questions
 
-1. **Runner image (blocks a live run).** The digest is not in this repository, and the agent requires an `/gharp/entrypoint` wrapper in the image (`configure` and `listen` modes) that the stock runner image lacks. Which image, and who builds the wrapper?
+1. **Where to publish the runner image (blocks a live run).** `deploy/runner-image` builds it, but no registry holds it, so there is no `name@sha256:` reference to configure. Publishing is an owner decision.
 2. **Pilot runtime details (blocks a live run).** Missing: the pilot account's name, the Docker CLI's absolute path, how the runtime (user manager, rootless daemon, mount of `/srv/gharp-pilot`) is started and stopped, and the job network's egress controls. The units assume uid 995 and socket `/run/user/995/docker.sock` (from #11).
 3. **Doppler secret names** above are proposals; nothing exists in `infra-auth` / `prd` yet.
 4. **Label case.** README says `Linux`, `trusted`; the agent accepts lowercase labels only.

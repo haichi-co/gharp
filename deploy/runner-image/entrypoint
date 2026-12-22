@@ -1,0 +1,101 @@
+#!/bin/sh
+# The image contract of PROTOCOL.md "Runtime agent". The configure output is
+# parsed by the agent and its input is a secret: never trace, never echo.
+set -eu
+LC_ALL=C
+
+RUNNER_ROOT=/actions-runner
+STATE_DIR=/runner-state
+# Linked by the Dockerfile from RUNNER_ROOT into STATE_DIR.
+STATE_FILES='.runner .credentials .credentials_rsaparams .env .path'
+
+fail() {
+	printf 'gharp entrypoint: %s\n' "$1" >&2
+	exit 1
+}
+
+usage() {
+	printf '%s\n' 'usage: entrypoint configure --state-dir D --url URL --name NAME --labels L' \
+		'       entrypoint listen --state-dir D' >&2
+	exit 2
+}
+
+configure() {
+	[ "$#" -eq 8 ] && [ "$1" = --state-dir ] && [ "$3" = --url ] && [ "$5" = --name ] && [ "$7" = --labels ] || usage
+	state="$2" url="$4" name="$6" labels="$8"
+	[ "$state" = "$STATE_DIR" ] || fail 'wrong state directory'
+
+	case "$url" in
+	https://github.com/*/*) ;;
+	*) fail 'invalid URL' ;;
+	esac
+	path="${url#https://github.com/}"
+	for part in "${path%%/*}" "${path#*/}"; do
+		case "$part" in
+		'' | . | .. | *[!A-Za-z0-9_.-]*) fail 'invalid URL' ;;
+		esac
+	done
+	case "$name" in
+	'' | [!a-z0-9]* | *[!a-z0-9_.-]*) fail 'invalid name' ;;
+	esac
+	[ "${#name}" -le 101 ] || fail 'invalid name'
+	case ",$labels," in
+	*,,*) fail 'invalid labels' ;;
+	esac
+	rest="$labels,"
+	while [ -n "$rest" ]; do
+		label="${rest%%,*}"
+		rest="${rest#*,}"
+		case "$label" in
+		[!a-z0-9]* | *[!a-z0-9_-]*) fail 'invalid labels' ;;
+		esac
+		[ "${#label}" -le 128 ] || fail 'invalid labels'
+	done
+	[ ! -e "$STATE_DIR/.runner" ] && [ ! -L "$STATE_DIR/.runner" ] || fail 'already configured'
+
+	IFS= read -r token || fail 'no token line'
+	[ -n "$token" ] && [ "${#token}" -le 4096 ] || fail 'invalid token'
+	case "$token" in
+	*"$(printf '\r')"*) fail 'invalid token' ;;
+	esac
+
+	# The token goes in the environment of this one command, never in argv.
+	status=0
+	ACTIONS_RUNNER_INPUT_TOKEN="$token" HOME=/tmp "$RUNNER_ROOT/config.sh" \
+		--unattended --ephemeral --disableupdate --no-default-labels \
+		--url "$url" --name "$name" --labels "$labels" --work "$RUNNER_ROOT/_work" \
+		</dev/null >/dev/null 2>&1 || status="$?"
+	unset token
+	[ "$status" -eq 0 ] || fail 'runner configuration failed'
+
+	[ -f "$STATE_DIR/.runner" ] || fail 'no runner state'
+	# Splitting at JSON punctuation also drops a leading byte order mark.
+	id="$(tr '{},' '\n\n\n' <"$STATE_DIR/.runner" |
+		sed -n 's/^.*"agentId"[[:space:]]*:[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p')"
+	# Two matches leave a newline, which is refused like any other non-digit.
+	case "$id" in
+	'' | 0* | *[!0-9]*) fail 'no runner id' ;;
+	esac
+	[ "${#id}" -le 18 ] || fail 'no runner id'
+	printf 'GHARP_RUNNER_ID=%s\n' "$id"
+}
+
+listen() {
+	[ "$#" -eq 2 ] && [ "$1" = --state-dir ] || usage
+	[ "$2" = "$STATE_DIR" ] || fail 'wrong state directory'
+	for f in .runner .credentials; do
+		[ -f "$STATE_DIR/$f" ] && [ -s "$STATE_DIR/$f" ] || fail 'not configured'
+	done
+	export HOME=/tmp
+	# Not run.sh: it copies a file into the read-only root.
+	exec "$RUNNER_ROOT/bin/Runner.Listener" run
+}
+
+[ "$#" -gt 0 ] || usage
+mode="$1"
+shift
+case "$mode" in
+configure) configure "$@" ;;
+listen) listen "$@" ;;
+*) usage ;;
+esac
