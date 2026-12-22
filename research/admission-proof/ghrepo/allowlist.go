@@ -98,12 +98,13 @@ func (a Allowlist) Policy() protocol.RepoPolicy {
 }
 
 // AllowsOwner reports whether an installation's account is admitted: an
-// organization entry with that name (its ID, if pinned, must equal id) or a
-// repository entry with that owner. Repository ID pins are not checked here.
+// organization entry with that name (its ID, if pinned, must equal id) or, if
+// no organization entry matches, a repository entry with that owner.
+// Repository ID pins are not checked here.
 func (a Allowlist) AllowsOwner(login string, id int64) bool {
 	for _, o := range a.Orgs {
-		if strings.EqualFold(o.Name, login) && (o.ID == 0 || int64(o.ID) == id) {
-			return true
+		if strings.EqualFold(o.Name, login) {
+			return o.ID == 0 || int64(o.ID) == id
 		}
 	}
 	for _, r := range a.Repos {

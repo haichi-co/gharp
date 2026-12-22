@@ -361,6 +361,9 @@ func TestIncompleteInstallationAnswerIsBadGateway(t *testing.T) {
 		"no app_id":       func(o map[string]any) { delete(o, "app_id") },
 		"no account":      func(o map[string]any) { delete(o, "account") },
 		"no login":        func(o map[string]any) { o["account"] = map[string]any{"id": 101} },
+		"no account ID":   func(o map[string]any) { o["account"] = map[string]any{"login": "acme"} },
+		"zero account ID": func(o map[string]any) { o["account"] = map[string]any{"login": "acme", "id": 0} },
+		"bad login":       func(o map[string]any) { o["account"] = map[string]any{"login": "acme/other", "id": 101} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, u, _ := setup(t)

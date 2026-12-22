@@ -263,7 +263,7 @@ func (a *App) Installation(ctx context.Context, id int64) (InstallationInfo, err
 	if err != nil {
 		return info, err
 	}
-	if DecodeResponse(raw, &info, "id", "app_id", "suspended_at", "account") != nil || info.Account.Login == "" {
+	if DecodeResponse(raw, &info, "id", "app_id", "suspended_at", "account") != nil || !ownerName.MatchString(info.Account.Login) || info.Account.ID <= 0 {
 		return InstallationInfo{}, ErrRefused
 	}
 	return info, nil
