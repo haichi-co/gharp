@@ -519,3 +519,31 @@ func TestCompetingProcessesCommitExactlyOneLease(t *testing.T) {
 		t.Fatal("winner missing", err)
 	}
 }
+
+// Close waits for a transaction already running and refuses new ones, so no
+// write reaches the files after Close returns (a background drain can still be
+// mid-transaction when the broker shuts down).
+func TestCloseWaitsForRunningWrite(t *testing.T) {
+	s, _, _ := provision(t)
+	started, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = s.change(context.Background(), nil, func(*state) error {
+			close(started)
+			time.Sleep(200 * time.Millisecond)
+			return nil
+		})
+		close(finished)
+	}()
+	<-started
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Close returned while a write was running")
+	}
+	if err := s.change(context.Background(), nil, func(*state) error { return nil }); err != ErrStore {
+		t.Fatal("write after Close", err)
+	}
+}

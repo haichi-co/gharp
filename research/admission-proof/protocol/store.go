@@ -217,6 +217,11 @@ type Store struct {
 	schema    int
 	done      chan struct{}
 	closeOnce sync.Once
+	// mu and writes let Close wait for transactions already running, so no
+	// write touches the files after Close returns.
+	mu     sync.Mutex
+	closed bool
+	writes sync.WaitGroup
 }
 
 func connect(path, id string, schema int) (*Store, error) {
@@ -296,7 +301,13 @@ func openStore(ctx context.Context, path, expectedID string, schema int) (*Store
 	return s, nil
 }
 func (s *Store) Close() error {
-	s.closeOnce.Do(func() { close(s.done) })
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		close(s.done)
+	})
+	s.writes.Wait()
 	return s.db.Close()
 }
 
@@ -341,6 +352,14 @@ func (s *Store) check(ctx context.Context) error {
 }
 
 func (s *Store) change(ctx context.Context, owner *Owner, fn func(*state) error) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrStore
+	}
+	s.writes.Add(1)
+	s.mu.Unlock()
+	defer s.writes.Done()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return ErrStore
