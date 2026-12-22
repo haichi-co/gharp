@@ -221,3 +221,32 @@ func TestServiceRefusesAnUnverifiedDaemon(t *testing.T) {
 		t.Fatal("started against a rootful daemon")
 	}
 }
+
+// A lease the agent never configured is cleaned over the wire with the real
+// Backend, which has never seen it, and then cannot be configured late.
+func TestServedAgentCleansANeverConfiguredLease(t *testing.T) {
+	r := startRemote(t)
+	ctx := context.Background()
+	if _, err := r.agent.Fence(ctx, r.owner, nil); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.agent.Cleanup(ctx, r.owner, r.lease)
+	if err != nil || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || p.RegistrationAbsent || p.NoFutureRegistration {
+		t.Fatalf("local proof: %+v %v", p, err)
+	}
+	if st := r.docker.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
+		t.Fatalf("leftovers %+v", st)
+	}
+	// The wire reports every refusal but a fence as quarantine.
+	if _, err = r.agent.Configure(ctx, r.lease, strings.NewReader(canary)); err == nil {
+		t.Fatal("late configure accepted")
+	}
+	if st := r.docker.state(); len(st.Containers) != 0 || len(st.Volumes) != 0 {
+		t.Fatalf("late configure reached docker %+v", st)
+	}
+	n := testLease(6, namespace+"6-1234abcd", 1, "request-3")
+	n.TokenExpiresUnix = r.lease.TokenExpiresUnix
+	if _, err = r.agent.Configure(ctx, n, strings.NewReader(canary)); err != nil {
+		t.Fatalf("configure after cleanup: %v", err)
+	}
+}
