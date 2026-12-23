@@ -262,3 +262,14 @@ func TestDeploymentScriptsExecutable(t *testing.T) {
 		}
 	}
 }
+
+// The published pilot image (run 51290603636) is pinned in all three templates.
+func TestTemplatesPinThePublishedRunnerImage(t *testing.T) {
+	const published = "ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3"
+	if b, a := loadBroker(t), loadAgent(t); b.Image != published || a.Image != published {
+		t.Errorf("broker %q, agent %q", b.Image, a.Image)
+	}
+	if !strings.Contains(read(t, "etc/manager.env.example"), "\nRUNNER_IMAGE="+published+"\n") {
+		t.Error("manager.env does not pin the published image")
+	}
+}

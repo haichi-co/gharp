@@ -89,6 +89,13 @@ docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/r
 
 A pilot needs the image **published to a registry**. The agent pins `name@sha256:<64 hex>` and never pulls, and a `docker load`ed image has no repository digest, so loading it on the host is not enough. After publishing, pull that exact reference as the pilot account on the pilot daemon. Publish with the **Publish pilot runner image** workflow on `main`. Verify the `haichi-co/gharp-runner` package is private and copy the digest-pinned reference from the run summary. Use this same reference for promotion after pilot verification.
 
+**Published** (run 51290603636 from `main` `67a02ae`, 2026-12-23): `ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3`. The templates carry it. An anonymous pull is refused. The digest names a manifest list with the ARM64 image and its build-provenance attestation; the ARM64 daemon picks its platform. On the host, as the pilot account against the pilot socket only, sign in with the token the host already holds and pull that exact reference:
+
+```sh
+DOCKER_HOST=unix:///run/user/995/docker.sock docker login ghcr.io -u <GITHUB_USER> --password-stdin <<<"$GHCR_TOKEN"
+DOCKER_HOST=unix:///run/user/995/docker.sock docker pull ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3
+```
+
 ### 2. Owner-only: create the GitHub App and its secrets
 
 Do this before the configuration files, because the App ID goes into them.
@@ -153,7 +160,7 @@ Start the pilot runtime exactly as recorded in the #11 manifest (`/var/lib/gharp
 
 ```sh
 ls -l /run/user/995/docker.sock       # must exist
-research/admission-proof/agentd/smoke.sh --image <RUNNER_IMAGE_REF>@sha256:<64_HEX> --uid 995 \
+research/admission-proof/agentd/smoke.sh --image ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3 --uid 995 \
   --data-root <PILOT_DOCKER_DATA_ROOT> --agent-store /var/lib/gharp-agent/agent.db \
   --docker <DOCKER_CLI_ABSOLUTE_PATH>      # dry run: prints the plan, changes nothing
 ```
@@ -329,7 +336,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 
 ## Open questions
 
-1. **Initial private image publication (blocks a live run).** Run the manual workflow to publish to `ghcr.io/haichi-co/gharp-runner`, verify private visibility, and pin the resulting digest. Configure host-side pull access separately.
+1. **Host pull access for the runner image.** The image is published and pinned (see [Runner image](#runner-image)); the pilot account still has to sign in to `ghcr.io` and pull it on the pilot daemon.
 2. **Pilot runtime details (blocks a live run).** Missing: the pilot account's name, the Docker CLI's absolute path, how the runtime (user manager, rootless daemon, mount of `/srv/gharp-pilot`) is started and stopped, and the job network's egress controls. The units assume uid 995 and socket `/run/user/995/docker.sock` (from #11).
 3. **Doppler secret names** above are proposals; nothing exists in `infra-auth` / `prd` yet.
 4. **Label case.** README says `Linux`, `trusted`; the agent accepts lowercase labels only.
