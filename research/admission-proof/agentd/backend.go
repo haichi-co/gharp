@@ -151,7 +151,7 @@ func (b *Backend) create(p plan, name, mode string, cfgPhase bool) []string {
 		// stdin carries the token; keep nothing the process prints.
 		a = append(a, "--interactive", "--log-driver", "none")
 	} else {
-		a = append(a, "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=1")
+		a = append(a, "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=1", "--log-opt", "compress=false")
 	}
 	a = append(a, "--entrypoint", b.cfg.Runner.Entrypoint, b.cfg.Image, mode, "--state-dir", b.cfg.Runner.StateDir)
 	if cfgPhase {

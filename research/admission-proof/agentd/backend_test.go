@@ -228,7 +228,7 @@ func TestLifecycleExactArgvAndTokenIsolation(t *testing.T) {
 	}
 	wantCfg := append(common(cfg), "--interactive", "--log-driver", "none", "--entrypoint", "/gharp/entrypoint", testImage, "configure", "--state-dir", "/runner-state",
 		"--url", "https://github.com/acme/widgets", "--name", name, "--labels", "pilot,linux,self-hosted")
-	wantRun := append(common(name), "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=1", "--entrypoint", "/gharp/entrypoint", testImage, "listen", "--state-dir", "/runner-state")
+	wantRun := append(common(name), "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=1", "--log-opt", "compress=false", "--entrypoint", "/gharp/entrypoint", testImage, "listen", "--state-dir", "/runner-state")
 	wantMut := [][]string{
 		{"volume", "create", "--driver", "local", "--label", "gharp.lease=lease-request-1", "--label", "gharp.owner=gharp-agent", name},
 		wantCfg,
