@@ -152,7 +152,7 @@ sudoedit /etc/gharp/allowlist.json /etc/gharp/broker.json /etc/gharp/agent.json 
 grep -n '<[A-Z_0-9]*>' /etc/gharp/*.json /etc/gharp/manager.env   # must print nothing
 ```
 
-Fill in: the runner image digest (all three places), `<PUBLIC_HOST>`, `<DOCKER_CLI_ABSOLUTE_PATH>`, `<PILOT_DOCKER_DATA_ROOT>` (the pilot daemon's data root from the #11 host manifest; the agent refuses a daemon that reports another one), the App ID, and the first org or repository as described in [Add](#add-an-organization-or-repository). The templates ship with `0` IDs and an `example-org`, so an unedited allowlist is refused by both programs and admits nothing. Every other path, port and certificate name already matches the output of `gen-tls.sh`.
+Fill in: the runner image digest (all three places), `<PUBLIC_HOST>`, `/opt/gharp-pilot/29.10.1/bin/docker`, `/srv/gharp-pilot/data` (the pilot daemon's data root from the #11 host manifest; the agent refuses a daemon that reports another one), the App ID, and the first org or repository as described in [Add](#add-an-organization-or-repository). The templates ship with `0` IDs and an `example-org`, so an unedited allowlist is refused by both programs and admits nothing. Every other path, port and certificate name already matches the output of `gen-tls.sh`.
 
 ### 6. Pilot runtime, job network, journals
 
@@ -161,8 +161,8 @@ Start the pilot runtime exactly as recorded in the #11 manifest (`/var/lib/gharp
 ```sh
 ls -l /run/user/995/docker.sock       # must exist
 research/admission-proof/agentd/smoke.sh --image ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3 --uid 995 \
-  --data-root <PILOT_DOCKER_DATA_ROOT> --agent-store /var/lib/gharp-agent/agent.db \
-  --docker <DOCKER_CLI_ABSOLUTE_PATH>      # dry run: prints the plan, changes nothing
+  --data-root /srv/gharp-pilot/data --agent-store /var/lib/gharp-agent/agent.db \
+  --docker /opt/gharp-pilot/29.10.1/bin/docker      # dry run: prints the plan, changes nothing
 ```
 
 Create the dedicated job network named in `agent.json` as the pilot account against that socket only (`docker network create gharp-jobs`). It must not be `host`, `bridge`, `none` or `default`. Its egress controls are the #5 gate and are not part of this kit; do not run a real job before they exist (open question 2).
@@ -174,7 +174,7 @@ The job network can only be recreated safely in one situation, because the agent
 Extract the manager from its pinned digest (as the pilot account, before the agent has run):
 
 ```sh
-sudo -u "$PILOT" deploy/bin/extract-manager.sh --docker <DOCKER_CLI_ABSOLUTE_PATH> --out /tmp/gharp-manager
+sudo -u "$PILOT" deploy/bin/extract-manager.sh --docker /opt/gharp-pilot/29.10.1/bin/docker --out /tmp/gharp-manager
 sudo install -m 0755 -o root -g root /tmp/gharp-manager /opt/gharp/bin/gharp-manager && rm /tmp/gharp-manager
 ```
 
@@ -337,7 +337,9 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 ## Open questions
 
 1. **Host pull access for the runner image.** The image is published and pinned (see [Runner image](#runner-image)); the pilot account still has to sign in to `ghcr.io` and pull it on the pilot daemon.
-2. **Pilot runtime details (blocks a live run).** Missing: the pilot account's name, the Docker CLI's absolute path, how the runtime (user manager, rootless daemon, mount of `/srv/gharp-pilot`) is started and stopped, and the job network's egress controls. The units assume uid 995 and socket `/run/user/995/docker.sock` (from #11).
+2. **Job network egress (blocks a live run, Decision #ISSUE).** The pilot daemon was started with `--bridge=none --iptables=false` (#11, offline smoke). The agent needs a pre-created bridge network, and without iptables in the rootless namespace a container on it has no route out, so the runner cannot reach GitHub. The daemon flags and a host-side egress policy need a decision first.
+
+   Read from the host on 2026-12-24 (read-only): pilot account `gharp-pilot` (uid and gid 995, shell `nologin`, home `/srv/gharp-pilot/home`); Docker 29.10.1 static binaries in `/opt/gharp-pilot/29.10.1/bin` (CLI `docker`, `dockerd-rootless.sh`, `rootlesskit`); data root `/srv/gharp-pilot/data`; socket `/run/user/995/docker.sock`. `/srv/gharp-pilot` is the mount point of the 15 GiB image `/var/lib/gharp-pilot/storage.ext4`, currently unmounted, so the home and its user unit `gharp-pilot-docker.service` and `daemon.json` are only visible once it is mounted. No lingering, no autostart. Slice `user-995.slice`: 1.25 CPU, 4 GiB, no swap, 768 tasks. The host's `gh` is signed in as agent-hachi with a token that includes `write:packages`, enough to pull the private runner image. `cloudflared` is not installed; `tailscale`, `nft`, `doppler`, `jq`, `flock` and `python3` are. Mounting the image, starting the runtime and the exact start and stop commands are part of the pilot run and not yet written down.
 3. **Doppler secret names** above are proposals; nothing exists in `infra-auth` / `prd` yet.
 4. **Label case.** README says `Linux`, `trusted`; the agent accepts lowercase labels only.
 

@@ -38,7 +38,7 @@ func fill(t *testing.T, s string) string {
 	t.Helper()
 	s = strings.NewReplacer(
 		"<RUNNER_IMAGE_REF>@sha256:<64_HEX>", "registry.example/runner@"+digest,
-		"<DOCKER_CLI_ABSOLUTE_PATH>", "/usr/bin/docker",
+		"<DOCKER_CLI_ABSOLUTE_PATH>", "/usr/bin/docker", // no longer in the templates
 		"<PILOT_DOCKER_DATA_ROOT>", "/srv/gharp-pilot/docker",
 		"<PUBLIC_HOST>", "gharp.example.com",
 	).Replace(s)
@@ -117,7 +117,7 @@ func TestAllowlistTemplateIsRefusedUntilEdited(t *testing.T) {
 func TestBrokerAndAgentTemplatesLoad(t *testing.T) {
 	loadBroker(t)
 	a := loadAgent(t)
-	if a.Docker.UID != 995 || a.DataRoot != "/srv/gharp-pilot/docker" {
+	if a.Docker.UID != 995 || a.DataRoot != "/srv/gharp-pilot/data" || a.Docker.Path != "/opt/gharp-pilot/29.10.1/bin/docker" {
 		t.Fatalf("agent uid/dataRoot = %d, %q", a.Docker.UID, a.DataRoot)
 	}
 }
