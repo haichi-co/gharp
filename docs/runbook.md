@@ -156,7 +156,7 @@ Fill in: the runner image digest (all three places), `<PUBLIC_HOST>`, `/opt/ghar
 
 ### 6. Pilot runtime, job network, journals
 
-Start the pilot runtime exactly as recorded in the #11 manifest (`/var/lib/gharp-pilot/setup-manifest.json`; open question 2), then:
+Install and start the job runtime as in [Job runtime](#job-runtime-decision-83), then:
 
 ```sh
 ls -l /run/user/995/docker.sock       # must exist
@@ -165,7 +165,7 @@ research/admission-proof/agentd/smoke.sh --image ghcr.io/haichi-co/gharp-runner@
   --docker /opt/gharp-pilot/29.10.1/bin/docker      # dry run: prints the plan, changes nothing
 ```
 
-Create the dedicated job network named in `agent.json` as the pilot account against that socket only (`docker network create gharp-jobs`). It must not be `host`, `bridge`, `none` or `default`. Its egress controls are the #5 gate and are not part of this kit; do not run a real job before they exist (open question 2).
+The dedicated job network named in `agent.json` is created once, as the pilot account against that socket only ([Job runtime](#job-runtime-decision-83)). It must not be `host`, `bridge`, `none` or `default`. Do not run a real job before the egress check there passes.
 
 The hardening smoke is a separate owner-approved step: the same command with `--execute`, as the pilot account (not root), with the agent stopped (it refuses while the agent holds `/var/lib/gharp-agent/agent.db.lock`), the image already present on the pilot daemon (it never pulls) and the daemon empty. It must end with `SMOKE PASSED`. Do it before the first real job: it refuses a daemon that already holds any container or volume.
 
@@ -211,7 +211,7 @@ sudo systemd-run --unit=gharp-seed-manager --wait --collect --pipe \
 
 The transient service runs as `gharp-manager` and receives only the two specified credentials; the root-only source files and directory retain their modes. Do not copy the real App key to the manager or relax secret permissions. The installation ID is the number in the URL after installing the App (`https://github.com/organizations/<ORG>/settings/installations/<ID>`); the account ID is `gh api orgs/<ORG> -q .id`. `--base-url` must equal `BASE_URL` exactly. The script (python3 standard library only) writes `app_config` and `installations`, nothing else, is safe to re-run, never prints a secret, and refuses to run while `gharp-manager` is active unless `--force`. The manager fills `installation_repos` itself from queued webhooks; the `installations` row must exist before the first job. The manager's webhook secret must be the real one (it re-verifies the forwarded signature; an empty secret never verifies); the PEM is the unregistered one.
 
-Do not `systemctl enable` yet: the pilot runtime is not autostarted, so the agent cannot start at boot. Once the agent is started, it upholds the broker (`Upholds=`), even before enabling either unit.
+Do not `systemctl enable` these four services yet; [Job runtime](#job-runtime-decision-83) autostarts the runtime only. Once the agent is started, it upholds the broker (`Upholds=`), even before enabling either unit.
 
 ## Start order, health checks, how to tell it works
 
@@ -277,7 +277,89 @@ cloudflared tunnel route dns gharp-pilot <PUBLIC_HOST>
 sudo cloudflared tunnel --config /etc/gharp/cloudflared.yml run gharp-pilot
 ```
 
-The example runs only the dedicated pilot tunnel in the foreground. Configure its persistent service separately if needed; do not install, stop, or overwrite a shared Cloudflare service or route. Tailscale Funnel to `127.0.0.1:8080` is the alternative. `cloudflared` is not part of this kit's units and was not checked on the host. Set `BASE_URL` in `manager.env` to `https://<PUBLIC_HOST>` (upstream requires it and treats it as sticky). Outbound needs: `api.github.com` (broker, mediator), `ghcr.io` (image pulls by the pilot daemon). Job egress is the #5 gate.
+The example runs only the dedicated pilot tunnel in the foreground. Configure its persistent service separately if needed; do not install, stop, or overwrite a shared Cloudflare service or route. Tailscale Funnel to `127.0.0.1:8080` is the alternative. `cloudflared` is not part of this kit's units and was not checked on the host. Set `BASE_URL` in `manager.env` to `https://<PUBLIC_HOST>` (upstream requires it and treats it as sticky). Outbound needs: `api.github.com` (broker, mediator), `ghcr.io` (image pulls by the pilot daemon). Job egress: [Job runtime](#job-runtime-decision-83).
+
+## Job runtime (Decision #83)
+
+**Not yet run on the host.** Applying it needs the owner's go-ahead. The runtime is the #11 rootless daemon with a bridge network, and a host firewall table that limits everything uid 995 sends (jobs and image pulls) to DNS at `127.0.0.53` and public TCP 80 and 443. The host's own addresses, private ranges, Tailscale and cloud metadata are dropped.
+
+### Install
+
+```sh
+sudo nft -c -f deploy/runtime/gharp-egress.nft      # syntax check, loads nothing
+sudo install -D -m 0644 deploy/runtime/gharp-egress.nft /etc/gharp/runtime/gharp-egress.nft
+sudo install -m 0644 deploy/runtime/gharp-egress.service 'deploy/runtime/srv-gharp\x2dpilot.mount' /etc/systemd/system/
+sudo install -D -m 0644 deploy/runtime/user-995.conf /etc/systemd/system/user@995.service.d/user-995.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now gharp-egress.service 'srv-gharp\x2dpilot.mount'
+
+# The user unit lives inside the mounted image. Keep the #11 one for rollback.
+U=/srv/gharp-pilot/home/.config/systemd/user
+sudo -u gharp-pilot cp -n $U/gharp-pilot-docker.service $U/gharp-pilot-docker.service.orig
+sudo -u gharp-pilot tee $U/gharp-pilot-docker.service < deploy/runtime/gharp-pilot-docker.service >/dev/null
+sudo loginctl enable-linger gharp-pilot             # starts user@995, now and at boot
+sudo -u gharp-pilot XDG_RUNTIME_DIR=/run/user/995 systemctl --user daemon-reload
+sudo -u gharp-pilot XDG_RUNTIME_DIR=/run/user/995 systemctl --user enable --now gharp-pilot-docker.service
+```
+
+### Start and stop
+
+At boot this happens by itself. By hand, the order is egress rules, mount, `user@995`, user unit:
+
+```sh
+sudo systemctl start gharp-egress.service 'srv-gharp\x2dpilot.mount' user@995.service
+sudo -u gharp-pilot XDG_RUNTIME_DIR=/run/user/995 systemctl --user start gharp-pilot-docker.service
+```
+
+To stop, stop the agent first (it also runs as uid 995), then go in reverse:
+
+```sh
+sudo systemctl stop gharp-agent
+sudo -u gharp-pilot XDG_RUNTIME_DIR=/run/user/995 systemctl --user stop gharp-pilot-docker.service
+sudo systemctl stop user@995.service
+sudo systemctl stop 'srv-gharp\x2dpilot.mount'
+sudo systemctl stop gharp-egress.service
+```
+
+`gharp-egress.service` stays `active` even if something else removes its table, for example a `flush ruleset` from reloading another firewall service. After any firewall change run `sudo nft list table inet gharp_egress`; if it is gone, `sudo systemctl restart gharp-egress.service` (this also stops `user@995`, so stop the agent first and start the runtime again after).
+
+### Create the job network (once)
+
+```sh
+sudo -u gharp-pilot /opt/gharp-pilot/29.10.1/bin/docker --host unix:///run/user/995/docker.sock \
+  network create --driver bridge gharp-jobs         # no IPv6
+```
+
+The agent pins this network's ID on first use; see [Recreating the job network](#recreating-the-job-network) before removing it.
+
+### Check
+
+The probe image must already be on the pilot daemon and contain `curl`; the runner image does. Pass every address of the host as `--host-ip`:
+
+```sh
+HOST_IPS=$(ip -o addr show scope global | awk '{split($4,a,"/"); printf "--host-ip %s ", a[1]}')
+deploy/bin/check-egress.sh --image <RUNNER_IMAGE_REF>@sha256:<64_HEX> $HOST_IPS              # dry run
+deploy/bin/check-egress.sh --image <RUNNER_IMAGE_REF>@sha256:<64_HEX> $HOST_IPS --execute
+```
+
+Every line must be `PASS`. A blocked address with nothing listening on it passes with or without the rules, so the check shows reachability, not that each rule is the reason.
+
+### Rollback
+
+Stop the agent, then:
+
+```sh
+sudo -u gharp-pilot XDG_RUNTIME_DIR=/run/user/995 systemctl --user disable --now gharp-pilot-docker.service
+U=/srv/gharp-pilot/home/.config/systemd/user
+sudo -u gharp-pilot cp $U/gharp-pilot-docker.service.orig $U/gharp-pilot-docker.service
+sudo loginctl disable-linger gharp-pilot
+sudo systemctl stop user@995.service
+sudo systemctl disable --now 'srv-gharp\x2dpilot.mount'   # unmounts
+sudo systemctl disable --now gharp-egress.service         # deletes the table
+sudo rm /etc/systemd/system/user@995.service.d/user-995.conf
+sudo systemctl daemon-reload
+sudo nft list table inet gharp_egress                     # must fail: no such table
+```
 
 ## Recreating the job network
 
@@ -337,9 +419,9 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 ## Open questions
 
 1. **Host pull access for the runner image.** The image is published and pinned (see [Runner image](#runner-image)); the pilot account still has to sign in to `ghcr.io` and pull it on the pilot daemon.
-2. **Job network egress (blocks a live run, Decision #83).** The pilot daemon was started with `--bridge=none --iptables=false` (#11, offline smoke). The agent needs a pre-created bridge network, and without iptables in the rootless namespace a container on it has no route out, so the runner cannot reach GitHub. The daemon flags and a host-side egress policy need a decision first.
+2. **Job network egress.** Decided (Decision #83, option A): see [Job runtime](#job-runtime-decision-83). It is not yet applied or run on the host, so it still blocks a live run.
 
-   Read from the host on 2026-12-24 (read-only): pilot account `gharp-pilot` (uid and gid 995, shell `nologin`, home `/srv/gharp-pilot/home`); Docker 29.10.1 static binaries in `/opt/gharp-pilot/29.10.1/bin` (CLI `docker`, `dockerd-rootless.sh`, `rootlesskit`); data root `/srv/gharp-pilot/data`; socket `/run/user/995/docker.sock`. `/srv/gharp-pilot` is the mount point of the 15 GiB image `/var/lib/gharp-pilot/storage.ext4`, currently unmounted, so the home and its user unit `gharp-pilot-docker.service` and `daemon.json` are only visible once it is mounted. No lingering, no autostart. Slice `user-995.slice`: 1.25 CPU, 4 GiB, no swap, 768 tasks. The host's `gh` is signed in as agent-hachi with a token that includes `write:packages`, enough to pull the private runner image. `cloudflared` is not installed; `tailscale`, `nft`, `doppler`, `jq`, `flock` and `python3` are. Mounting the image, starting the runtime and the exact start and stop commands are part of the pilot run and not yet written down.
+   Read from the host on 2026-12-24 (read-only): pilot account `gharp-pilot` (uid and gid 995, shell `nologin`, home `/srv/gharp-pilot/home`); Docker 29.10.1 static binaries in `/opt/gharp-pilot/29.10.1/bin` (CLI `docker`, `dockerd-rootless.sh`, `rootlesskit`); data root `/srv/gharp-pilot/data`; socket `/run/user/995/docker.sock`. `/srv/gharp-pilot` is the mount point of the 15 GiB image `/var/lib/gharp-pilot/storage.ext4`, currently unmounted, so the home and its user unit `gharp-pilot-docker.service` and `daemon.json` are only visible once it is mounted. No lingering, no autostart. Slice `user-995.slice`: 1.25 CPU, 4 GiB, no swap, 768 tasks. The host's `gh` is signed in as agent-hachi with a token that includes `write:packages`, enough to pull the private runner image. `cloudflared` is not installed; `tailscale`, `nft`, `doppler`, `jq`, `flock` and `python3` are. The commands to mount the image and start and stop the runtime are in [Job runtime](#job-runtime-decision-83).
 3. **Doppler secret names** above are proposals; nothing exists in `infra-auth` / `prd` yet.
 4. **Label case.** README says `Linux`, `trusted`; the agent accepts lowercase labels only.
 

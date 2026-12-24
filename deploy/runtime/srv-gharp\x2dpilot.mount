@@ -1,0 +1,13 @@
+# The pilot's 15 GiB storage image (#11): Docker data, home, logs and tmp. The
+# file name is the systemd-escaped mount point and must stay that way.
+[Unit]
+Description=gharp job runtime storage
+
+[Mount]
+What=/var/lib/gharp-pilot/storage.ext4
+Where=/srv/gharp-pilot
+Type=ext4
+Options=loop,nodev,nosuid
+
+[Install]
+WantedBy=multi-user.target

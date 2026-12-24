@@ -1,0 +1,26 @@
+[Unit]
+Description=gharp rootless job runtime
+ConditionPathIsMountPoint=/srv/gharp-pilot
+[Service]
+Type=notify
+NotifyAccess=all
+Environment=HOME=/srv/gharp-pilot/home
+Environment=XDG_RUNTIME_DIR=/run/user/995
+Environment=TMPDIR=/srv/gharp-pilot/tmp
+Environment=PATH=/opt/gharp-pilot/29.10.1/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false
+ExecStartPre=/usr/bin/mountpoint -q /srv/gharp-pilot
+ExecStart=/opt/gharp-pilot/29.10.1/bin/dockerd-rootless.sh --host=unix:///run/user/995/docker.sock --data-root=/srv/gharp-pilot/data --exec-root=/run/user/995/gharp-exec --pidfile=/run/user/995/gharp-docker.pid --storage-driver=overlay2 --exec-opt=native.cgroupdriver=systemd --bridge=none --ip6tables=false --userland-proxy=false --log-driver=json-file --log-opt=max-size=10m --log-opt=max-file=3 --config-file=/srv/gharp-pilot/home/.config/docker/daemon.json
+UMask=0077
+Delegate=yes
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=90
+TimeoutStopSec=45
+KillMode=mixed
+StandardOutput=append:/srv/gharp-pilot/logs/daemon.log
+StandardError=append:/srv/gharp-pilot/logs/daemon.log
+[Install]
+WantedBy=default.target
