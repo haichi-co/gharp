@@ -2,9 +2,9 @@
   "store": { "path": "/var/lib/gharp-agent/agent.db", "id": "agent-1" },
   "brokerStoreId": "broker-1",
   "namespace": "gharp-pilot-",
-  "image": "<RUNNER_IMAGE_REF>@sha256:<64_HEX>",
+  "image": "ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3",
   "labels": ["self-hosted", "linux", "gharp-pilot-test"],
-  "dataRoot": "<PILOT_DOCKER_DATA_ROOT>",
+  "dataRoot": "/srv/gharp-pilot/data",
   "listen": "127.0.0.1:8445",
   "tls": {
     "cert": "/etc/gharp/tls/agent-server.crt",
@@ -13,7 +13,7 @@
     "peerName": "supervisor.gharp.internal"
   },
   "docker": {
-    "path": "<DOCKER_CLI_ABSOLUTE_PATH>",
+    "path": "/opt/gharp-pilot/29.10.1/bin/docker",
     "uid": 995,
     "host": "unix:///run/user/995/docker.sock",
     "network": "gharp-jobs",

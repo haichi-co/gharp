@@ -38,7 +38,7 @@ func fill(t *testing.T, s string) string {
 	t.Helper()
 	s = strings.NewReplacer(
 		"<RUNNER_IMAGE_REF>@sha256:<64_HEX>", "registry.example/runner@"+digest,
-		"<DOCKER_CLI_ABSOLUTE_PATH>", "/usr/bin/docker",
+		"<DOCKER_CLI_ABSOLUTE_PATH>", "/usr/bin/docker", // no longer in the templates
 		"<PILOT_DOCKER_DATA_ROOT>", "/srv/gharp-pilot/docker",
 		"<PUBLIC_HOST>", "gharp.example.com",
 	).Replace(s)
@@ -117,7 +117,7 @@ func TestAllowlistTemplateIsRefusedUntilEdited(t *testing.T) {
 func TestBrokerAndAgentTemplatesLoad(t *testing.T) {
 	loadBroker(t)
 	a := loadAgent(t)
-	if a.Docker.UID != 995 || a.DataRoot != "/srv/gharp-pilot/docker" {
+	if a.Docker.UID != 995 || a.DataRoot != "/srv/gharp-pilot/data" || a.Docker.Path != "/opt/gharp-pilot/29.10.1/bin/docker" {
 		t.Fatalf("agent uid/dataRoot = %d, %q", a.Docker.UID, a.DataRoot)
 	}
 }
@@ -260,5 +260,16 @@ func TestDeploymentScriptsExecutable(t *testing.T) {
 		if info.Mode().Perm()&0o111 != 0o111 {
 			t.Errorf("%s must be executable, got %v", name, info.Mode())
 		}
+	}
+}
+
+// The published pilot image (run 51290603636) is pinned in all three templates.
+func TestTemplatesPinThePublishedRunnerImage(t *testing.T) {
+	const published = "ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3"
+	if b, a := loadBroker(t), loadAgent(t); b.Image != published || a.Image != published {
+		t.Errorf("broker %q, agent %q", b.Image, a.Image)
+	}
+	if !strings.Contains(read(t, "etc/manager.env.example"), "\nRUNNER_IMAGE="+published+"\n") {
+		t.Error("manager.env does not pin the published image")
 	}
 }
