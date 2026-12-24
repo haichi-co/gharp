@@ -110,7 +110,13 @@ Do this before the configuration files, because the App ID goes into them.
 | Client ID | `Iv23liffYpam5E3gCS1z` (not used by gharp; the App authenticates by App ID and private key) |
 | Settings | https://github.com/organizations/haichi-co/settings/apps/gharp-haichi |
 
-GitHub refuses to create an App with an active webhook and no URL. Because ingress was not set up yet, the App was created with the webhook **inactive**. Once `<PUBLIC_HOST>` exists, do step 2 and step 4 in the App's settings: activate the webhook, set the URL and secret, and subscribe to **Workflow job**. Until then, GitHub sends no jobs to gharp. The installation IDs (step 7) are recorded in [Add](#add-an-organization-or-repository) as each organization is installed.
+GitHub refuses to create an App with an active webhook and no URL. Because ingress was not set up yet, the App was created with the webhook **inactive**. Once `<PUBLIC_HOST>` exists, do step 2 and step 4 in the App's settings: activate the webhook, set the URL and secret, and subscribe to **Workflow job**. Until then, GitHub sends no jobs to gharp. Installations (step 7; IDs are not secret):
+
+| Account | Installation ID | Repositories | Installed |
+| --- | --- | --- | --- |
+| `haichi-co` | `196972994` | all | 2026-12-24 |
+
+Add a row for each organization installed later (see [Add](#add-an-organization-or-repository)). Installing on another account first needs the App made public (App settings, Advanced); the allowlist still decides which repositories get runners.
 
 1. In the haichi-co organization: Settings, Developer settings, GitHub Apps, New GitHub App.
 2. Webhook: active, URL `https://<PUBLIC_HOST>/github/webhook` (see [ingress](#webhook-ingress)), secret from `openssl rand -hex 32`. The value appears once, in your own terminal; paste it into the App form and into Doppler (`GHARP_WEBHOOK_SECRET`) and nowhere else.
