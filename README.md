@@ -1,6 +1,6 @@
 # gharp
 
-Deployment repository for shared, on-demand GitHub Actions runner infrastructure, built around [upstream muhac/actions-runner-pool](https://github.com/muhac/actions-runner-pool) ([`muhac/actions-runner-pool`](https://github.com/muhac/actions-runner-pool)).
+Deployment repository for shared, on-demand GitHub Actions runner infrastructure, built around [upstream muhac/actions-runner-pool](https://github.com/muhac/actions-runner-pool).
 
 This is an independent project, not affiliated with upstream gharp. It uses upstream's published, unmodified manager image (Apache-2.0) as a dependency and contains no upstream source code.
 
