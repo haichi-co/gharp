@@ -1,0 +1,15 @@
+# Loads the egress rules of the job runtime before its user manager starts.
+[Unit]
+Description=gharp job runtime egress rules
+Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
+Before=user@995.service
+After=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/gharp/runtime/gharp-egress.nft
+ExecStop=/usr/sbin/nft delete table inet gharp_egress
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,34 @@
+# Host egress policy of the job runtime (Decision #83). Everything that leaves
+# the rootless namespace, image pulls included, is a uid 995 process here.
+# Declare, delete, define: one atomic, repeatable load that leaves other tables
+# alone. A drop here is final; an accept only continues to the other tables.
+table inet gharp_egress
+delete table inet gharp_egress
+
+table inet gharp_egress {
+	chain output {
+		type filter hook output priority 0; policy accept;
+		# Only the job runtime account is restricted.
+		meta skuid 995 jump uid995
+	}
+
+	chain uid995 {
+		# Replies, including the agent answering the broker on loopback.
+		ct state established,related accept
+		# DNS through systemd-resolved, the only loopback service left open.
+		ip daddr 127.0.0.53 udp dport 53 accept
+		ip daddr 127.0.0.53 tcp dport 53 accept
+		# Services on any of the host's own addresses (databases, mediator,
+		# broker, manager), whatever range the address is in.
+		fib daddr type local drop
+		# Private networks, Tailscale (100.64/10), cloud metadata (169.254/16),
+		# loopback, multicast and broadcast.
+		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+		# The same over IPv6: loopback, unique local, link local, multicast.
+		ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } drop
+		# Public web: GitHub, registries, package mirrors.
+		tcp dport { 80, 443 } accept
+		# No other protocol or port leaves the runtime.
+		drop
+	}
+}

@@ -48,3 +48,15 @@ jobs:
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "$RUNNER_TEMP/gharp-agent-linux-arm64" ./cmd/gharp-agent
       - name: Pinned upstream integration and race checks
         run: python3 research/admission-proof/upstream/run.py --race
+      - name: Check the job runtime's egress rules and units
+        run: |
+          command -v nft >/dev/null || sudo apt-get install -y nftables
+          sudo nft -c -f deploy/runtime/gharp-egress.nft
+          # The runner lacks some of the host's paths. Only that complaint is
+          # accepted about our units; other units' warnings are not ours.
+          rc=0
+          out=$(systemd-analyze verify 'deploy/runtime/srv-gharp\x2dpilot.mount' deploy/runtime/gharp-egress.service 2>&1) || rc=$?
+          printf '%s\n' "$out"
+          missing='No such file or directory'
+          if printf '%s\n' "$out" | grep gharp | grep -v "$missing"; then exit 1; fi
+          [ "$rc" = 0 ] || printf '%s\n' "$out" | grep gharp | grep -q "$missing"
