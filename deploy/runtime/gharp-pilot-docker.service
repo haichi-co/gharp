@@ -11,6 +11,9 @@ Environment=PATH=/opt/gharp-pilot/29.10.1/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns
 Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true
 Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false
+# No br_netfilter in the rootless namespace; only inter-container filtering
+# depends on it, and the agent runs one job container at a time.
+Environment=DOCKER_IGNORE_BR_NETFILTER_ERROR=1
 ExecStartPre=/usr/bin/mountpoint -q /srv/gharp-pilot
 ExecStart=/opt/gharp-pilot/29.10.1/bin/dockerd-rootless.sh --host=unix:///run/user/995/docker.sock --data-root=/srv/gharp-pilot/data --exec-root=/run/user/995/gharp-exec --pidfile=/run/user/995/gharp-docker.pid --storage-driver=overlay2 --exec-opt=native.cgroupdriver=systemd --bridge=none --ip6tables=false --userland-proxy=false --log-driver=json-file --log-opt=max-size=10m --log-opt=max-file=3 --config-file=/srv/gharp-pilot/home/.config/docker/daemon.json
 UMask=0077

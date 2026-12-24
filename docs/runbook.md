@@ -281,7 +281,7 @@ The example runs only the dedicated pilot tunnel in the foreground. Configure it
 
 ## Job runtime (Decision #83)
 
-**Not yet run on the host.** Applying it needs the owner's go-ahead. The runtime is the #11 rootless daemon with a bridge network, and a host firewall table that limits everything uid 995 sends (jobs and image pulls) to DNS at `127.0.0.53` and public TCP 80 and 443. The host's own addresses, private ranges, Tailscale and cloud metadata are dropped.
+**Applied on the host on 2026-12-24** with the owner's go-ahead, following the steps below. `check-egress.sh --execute` passed all 14 probes: GitHub, npm and GHCR connect; metadata, 10.0.0.1, 100.100.100.100, 192.168.1.1, port 22 and ports 5432 and 5984 on all three host addresses time out or are refused. Only `user@995.service` was added to the running services; both protected runner services kept their start times; the host's own iptables rules were unchanged and the only new nft table is `gharp_egress`. The private runner image was pulled under its pinned reference and the registry login removed afterwards. `docker network create` first refused with `bridge-nf-call-iptables: no such file or directory`: there is no `br_netfilter` in the rootless namespace, so the user unit sets `DOCKER_IGNORE_BR_NETFILTER_ERROR=1` (inter-container filtering only; one job container at a time). The runtime is the #11 rootless daemon with a bridge network, and a host firewall table that limits everything uid 995 sends (jobs and image pulls) to DNS at `127.0.0.53` and public TCP 80 and 443. The host's own addresses, private ranges, Tailscale and cloud metadata are dropped.
 
 ### Install
 
@@ -323,6 +323,16 @@ sudo systemctl stop gharp-egress.service
 
 `gharp-egress.service` stays `active` even if something else removes its table, for example a `flush ruleset` from reloading another firewall service. After any firewall change run `sudo nft list table inet gharp_egress`; if it is gone, `sudo systemctl restart gharp-egress.service` (this also stops `user@995`, so stop the agent first and start the runtime again after).
 
+### Pull the runner image
+
+As the operator, with the host's GitHub token, signing out again afterwards so no credential stays in the pilot account:
+
+```sh
+D="sudo -u gharp-pilot /opt/gharp-pilot/29.10.1/bin/docker --host unix:///run/user/995/docker.sock"
+gh auth token | $D login ghcr.io -u <GITHUB_USER> --password-stdin
+$D pull ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3; $D logout ghcr.io
+```
+
 ### Create the job network (once)
 
 ```sh
@@ -338,8 +348,8 @@ The probe image must already be on the pilot daemon and contain `curl`; the runn
 
 ```sh
 HOST_IPS=$(ip -o addr show scope global | awk '{split($4,a,"/"); printf "--host-ip %s ", a[1]}')
-deploy/bin/check-egress.sh --image <RUNNER_IMAGE_REF>@sha256:<64_HEX> $HOST_IPS              # dry run
-deploy/bin/check-egress.sh --image <RUNNER_IMAGE_REF>@sha256:<64_HEX> $HOST_IPS --execute
+deploy/bin/check-egress.sh --image ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3 $HOST_IPS              # dry run
+deploy/bin/check-egress.sh --image ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3 $HOST_IPS --execute
 ```
 
 Every line must be `PASS`. A blocked address with nothing listening on it passes with or without the rules, so the check shows reachability, not that each rule is the reason.

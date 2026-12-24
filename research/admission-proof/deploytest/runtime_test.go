@@ -64,6 +64,8 @@ func TestUserUnitIsTheHostUnitWithTheDecidedChanges(t *testing.T) {
 		"Description=Gharp prerequisite-only rootless Docker smoke runtime", "Description=gharp rootless job runtime",
 		" --iptables=false", "",
 		"Restart=no", "Restart=on-failure\nRestartSec=10s",
+		// Found on the host (#85): no br_netfilter in the rootless namespace.
+		"Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false", "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false\nEnvironment=DOCKER_IGNORE_BR_NETFILTER_ERROR=1",
 	).Replace(hostUserUnit) + "[Install]\nWantedBy=default.target\n"
 	w, got := lines(want), lines(read(t, "runtime/gharp-pilot-docker.service"))
 	slices.Sort(w)
