@@ -1,6 +1,8 @@
 # gharp
 
-Private deployment repository for shared, on-demand GitHub Actions runner infrastructure, based on [upstream gharp](https://github.com/muhac/actions-runner-pool).
+Deployment repository for shared, on-demand GitHub Actions runner infrastructure, built around [upstream muhac/actions-runner-pool](https://github.com/muhac/actions-runner-pool).
+
+This is an independent project, not affiliated with upstream gharp. It uses upstream's published, unmodified manager image (Apache-2.0) as a dependency and contains no upstream source code.
 
 ## Target
 
@@ -10,7 +12,7 @@ Private deployment repository for shared, on-demand GitHub Actions runner infras
 - One ephemeral job runner at a time globally; zero idle job runners.
 - Preserve the existing workflow labels: `self-hosted`, `Linux`, `trusted`.
 - Keep credentials out of Git; use Doppler.
-- Prefer pinned upstream images and deployment configuration over maintaining a fork.
+- Prefer pinned [upstream](https://github.com/muhac/actions-runner-pool) images and deployment configuration over maintaining a fork.
 
 ## Deployment gates
 
@@ -29,3 +31,7 @@ The [admission and dispatch research model](research/admission-proof/README.md) 
 The [supervisor and registration protocol reference](research/admission-proof/protocol/PROTOCOL.md) adds SQLite transaction/process-crash and private-token-pipe tests. Authenticated integration with the gateway, runtime and real runner registration remains a deployment prerequisite.
 
 The stack is deployable from files: [`deploy/`](deploy/) holds the systemd units, users, directories and configuration templates, and the [deployment runbook](docs/runbook.md) covers installation, adding or removing an organization or repository (one allowlist edit and a restart of the broker and the mediator), recovery of a stuck lease and rollback. It was checked offline only; no host, GitHub App or secret was touched, and the runner image and pilot runtime details remain open questions there.
+
+## License
+
+[MIT](LICENSE), copyright Dominik Bošnjak. [Upstream gharp](https://github.com/muhac/actions-runner-pool) is licensed separately under Apache-2.0.

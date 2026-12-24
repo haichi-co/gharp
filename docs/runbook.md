@@ -446,8 +446,8 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 
 ## Open questions
 
-1. **Host pull access for the runner image.** The image is published and pinned (see [Runner image](#runner-image)); the pilot account still has to sign in to `ghcr.io` and pull it on the pilot daemon.
-2. **Job network egress.** Decided (Decision #83, option A): see [Job runtime](#job-runtime-decision-83). It is not yet applied or run on the host, so it still blocks a live run.
+1. **Host pull access for the runner image.** Resolved 2026-12-24: pulled on the pilot daemon under its pinned reference, registry login removed afterwards (see [Job runtime](#job-runtime-decision-83)).
+2. **Job network egress.** Decided (Decision #83, option A): see [Job runtime](#job-runtime-decision-83). Applied on the host on 2026-12-24; all 14 egress probes passed.
 
    Read from the host on 2026-12-24 (read-only): pilot account `gharp-pilot` (uid and gid 995, shell `nologin`, home `/srv/gharp-pilot/home`); Docker 29.10.1 static binaries in `/opt/gharp-pilot/29.10.1/bin` (CLI `docker`, `dockerd-rootless.sh`, `rootlesskit`); data root `/srv/gharp-pilot/data`; socket `/run/user/995/docker.sock`. `/srv/gharp-pilot` is the mount point of the 15 GiB image `/var/lib/gharp-pilot/storage.ext4`, currently unmounted, so the home and its user unit `gharp-pilot-docker.service` and `daemon.json` are only visible once it is mounted. No lingering, no autostart. Slice `user-995.slice`: 1.25 CPU, 4 GiB, no swap, 768 tasks. The host's `gh` is signed in as agent-hachi with a token that includes `write:packages`, enough to pull the private runner image. `cloudflared` is not installed; `tailscale`, `nft`, `doppler`, `jq`, `flock` and `python3` are. The commands to mount the image and start and stop the runtime are in [Job runtime](#job-runtime-decision-83).
 3. **Doppler secret names**: resolved 2026-12-24. `GHARP_APP_PRIVATE_KEY`, `GHARP_WEBHOOK_SECRET` and `GHARP_MANAGER_ADMIN_TOKEN` exist in `haichi-co` / `prd` and `dev`, plus `GHARP_APP` (non-secret metadata).
