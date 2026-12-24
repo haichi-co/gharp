@@ -482,8 +482,16 @@ func TestKeyFailsClosed(t *testing.T) {
 		{fs.ModeDir | 0o700, "linux", false}, {fs.ModeDevice | 0o600, "linux", false},
 		{0o666, "windows", true},
 	} {
-		if keyFileAllowed(c.mode, c.goos) != c.ok {
+		if keyFileAllowed(c.mode, c.goos, false) != c.ok {
 			t.Error("mode", c.mode, c.goos)
+		}
+	}
+}
+
+func TestKeyFileAllowedSystemdCredential(t *testing.T) {
+	for mode, ok := range map[fs.FileMode]bool{0o400: true, 0o440: true, 0o640: false, 0o444: false, 0o460: false, fs.ModeSymlink | 0o440: false} {
+		if keyFileAllowed(mode, "linux", true) != ok {
+			t.Error("mode", mode)
 		}
 	}
 }

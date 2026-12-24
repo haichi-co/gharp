@@ -114,8 +114,8 @@ func LoadKey(file, env string) (*rsa.PrivateKey, error) {
 	return parseKey(raw)
 }
 
-// ReadSecret reads one bounded secret from a file that only its owner can read,
-// or from the named environment variable when file is empty. The variable is
+// ReadSecret reads one bounded secret from a file that only its owner can read
+// (or a root-owned systemd credential), or from the named environment variable when file is empty. The variable is
 // removed from this process's environment after it is read.
 func ReadSecret(file, env string) ([]byte, error) {
 	if (file == "") == (env == "") {
@@ -129,7 +129,7 @@ func ReadSecret(file, env string) ([]byte, error) {
 		}
 		defer f.Close()
 		info, err := f.Stat()
-		if err != nil || !keyFileAllowed(info.Mode(), runtime.GOOS) {
+		if err != nil || !keyFileAllowed(info.Mode(), runtime.GOOS, systemdCredential(file, info)) {
 			return nil, errKey
 		}
 		if raw, err = io.ReadAll(io.LimitReader(f, inputLimit+1)); err != nil {
@@ -151,11 +151,20 @@ func ReadSecret(file, env string) ([]byte, error) {
 // keyFileAllowed accepts a regular file or a named pipe (secret managers mount
 // both). Unix permission bits must grant nothing to group or others; Windows
 // mode bits do not describe access, so ACLs remain an operator responsibility.
-func keyFileAllowed(mode fs.FileMode, goos string) bool {
+// systemd credential files are the one exception: it grants the service user
+// access through an ACL, whose mask shows as group read (0440).
+func keyFileAllowed(mode fs.FileMode, goos string, credential bool) bool {
 	if mode&(fs.ModeType&^fs.ModeNamedPipe) != 0 {
 		return false
 	}
-	return goos == "windows" || mode.Perm()&0o077 == 0
+	return goos == "windows" || mode.Perm()&0o077 == 0 || (credential && mode.Perm() == 0o440)
+}
+
+// systemdCredential reports whether file is a root-owned entry directly inside
+// this unit's $CREDENTIALS_DIRECTORY.
+func systemdCredential(file string, info fs.FileInfo) bool {
+	dir := os.Getenv("CREDENTIALS_DIRECTORY")
+	return dir != "" && filepath.Dir(filepath.Clean(file)) == filepath.Clean(dir) && rootOwned(info)
 }
 
 func parseKey(raw []byte) (*rsa.PrivateKey, error) {
