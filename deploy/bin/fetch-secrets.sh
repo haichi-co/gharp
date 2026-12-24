@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Write the three secrets from Doppler (project infra-auth, config prd) to
+# Write the three secrets from Doppler (project haichi-co, config prd) to
 # root-only files under /etc/gharp/secrets. Values are redirected into files and
 # never printed. Needs the Doppler CLI and DOPPLER_TOKEN in the environment.
 #
@@ -11,7 +11,7 @@
 set -euo pipefail
 umask 077
 DIR=${GHARP_SECRETS_DIR:-/etc/gharp/secrets}
-PROJECT=infra-auth
+PROJECT=haichi-co
 CONFIG=prd
 [ -n "${DOPPLER_TOKEN:-}" ] || { echo "DOPPLER_TOKEN is not set" >&2; exit 2; }
 command -v doppler >/dev/null || { echo "doppler CLI not found" >&2; exit 2; }

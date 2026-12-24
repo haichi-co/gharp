@@ -35,12 +35,12 @@ The 1.25 CPU / 4 GiB / 768-task slice from #5/#11 belongs to the pilot account's
 - Merged `main` containing #54, #55, #59, #60, #62 and #71; Go 1.26.1 or newer on a build machine.
 - Host: Ubuntu 24.04 ARM64, the #11 prerequisites in place (pilot account, Docker 29.10.1 rootless runtime, 15 GiB storage image, cgroup slice), systemd 255, `openssl` 3, `python3`, `doppler` CLI, `jq` optional.
 - The runner image reference `name@sha256:<64 hex>`, built from `deploy/runner-image` and published to a registry ([Runner image](#runner-image), open question 1).
-- Owner: GitHub org admin on each organization, Doppler access to `infra-auth` / `prd`, a hostname for the webhook.
+- Owner: GitHub org admin on each organization, Doppler access to `haichi-co` / `prd`, a hostname for the webhook.
 - Protected, never touched by this kit: the two existing OCI runner services and the separate edge-wsl2 runner.
 
 ## Configuration map
 
-Doppler project `infra-auth`, config `prd`. Secret names are proposed (open question 3). Never print a value; scripts redirect into files.
+Doppler project `haichi-co`, config `prd`. The three secrets exist in `prd` (and `dev`) since 2026-12-24, with notes; `GHARP_APP` holds the App's non-secret metadata and private-key fingerprints. Never print a value; scripts redirect into files.
 
 | Item | Secret | Doppler name | Where it lives on the host | Used by |
 | --- | --- | --- | --- | --- |
@@ -151,7 +151,7 @@ sudo deploy/bin/gen-unregistered-pem.sh
 sudo ls -l /etc/gharp/secrets /etc/gharp/tls/keys   # modes only; expect root, 0600/0700
 ```
 
-The Doppler token is a service token for `infra-auth` / `prd`; use a read-only one and revoke it afterwards. `gen-tls.sh` refuses a non-empty directory and checks before finishing that each leaf verifies only under its own role's CA and that the agent-role client certificate does not name the manager, which is the rule the broker enforces at start. Move `/etc/gharp/tls/ca-keys` off the host afterwards; nothing reads it.
+The Doppler token is a service token for `haichi-co` / `prd`; use a read-only one and revoke it afterwards. `gen-tls.sh` refuses a non-empty directory and checks before finishing that each leaf verifies only under its own role's CA and that the agent-role client certificate does not name the manager, which is the rule the broker enforces at start. Move `/etc/gharp/tls/ca-keys` off the host afterwards; nothing reads it.
 
 ### 5. Configuration
 
@@ -262,7 +262,7 @@ sudo systemctl restart gharp-broker gharp-ghapi
 systemctl is-active gharp-broker gharp-ghapi
 ```
 
-Keep the Doppler copy current (non-secret): `doppler secrets set GHARP_ALLOWLIST "$(cat /etc/gharp/allowlist.json)" --project infra-auth --config prd`.
+Keep the Doppler copy current (non-secret): `doppler secrets set GHARP_ALLOWLIST "$(cat /etc/gharp/allowlist.json)" --project haichi-co --config prd`.
 
 Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start to drain, so the first start afterwards may take longer); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones; the script is idempotent), start it. Then run a test job with the pilot label. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
 
@@ -444,7 +444,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 2. **Job network egress.** Decided (Decision #83, option A): see [Job runtime](#job-runtime-decision-83). It is not yet applied or run on the host, so it still blocks a live run.
 
    Read from the host on 2026-12-24 (read-only): pilot account `gharp-pilot` (uid and gid 995, shell `nologin`, home `/srv/gharp-pilot/home`); Docker 29.10.1 static binaries in `/opt/gharp-pilot/29.10.1/bin` (CLI `docker`, `dockerd-rootless.sh`, `rootlesskit`); data root `/srv/gharp-pilot/data`; socket `/run/user/995/docker.sock`. `/srv/gharp-pilot` is the mount point of the 15 GiB image `/var/lib/gharp-pilot/storage.ext4`, currently unmounted, so the home and its user unit `gharp-pilot-docker.service` and `daemon.json` are only visible once it is mounted. No lingering, no autostart. Slice `user-995.slice`: 1.25 CPU, 4 GiB, no swap, 768 tasks. The host's `gh` is signed in as agent-hachi with a token that includes `write:packages`, enough to pull the private runner image. `cloudflared` is not installed; `tailscale`, `nft`, `doppler`, `jq`, `flock` and `python3` are. The commands to mount the image and start and stop the runtime are in [Job runtime](#job-runtime-decision-83).
-3. **Doppler secret names** above are proposals; nothing exists in `infra-auth` / `prd` yet.
+3. **Doppler secret names**: resolved 2026-12-24. `GHARP_APP_PRIVATE_KEY`, `GHARP_WEBHOOK_SECRET` and `GHARP_MANAGER_ADMIN_TOKEN` exist in `haichi-co` / `prd` and `dev`, plus `GHARP_APP` (non-secret metadata).
 4. **Label case.** README says `Linux`, `trusted`; the agent accepts lowercase labels only.
 
 Settled since the first draft: the token placeholder (hidden in a template comment), seeding the manager (`seed-manager.py`), environment inheritance, all-repositories installs (admitted), the mediator reading the allowlist (#60), registration settlement (#59), and the freed slot after a failed registration-token request (#71).
