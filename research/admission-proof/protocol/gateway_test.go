@@ -463,9 +463,9 @@ func TestDurableGatewayPolicyChangeDuringObservation(t *testing.T) {
 // stops that admission; a fresh later delivery is admitted again.
 func TestDurableGatewayRemovalDuringObservationStopsAdmission(t *testing.T) {
 	for _, event := range []struct{ kind, body string }{
-		{"installation_repositories", `{"action":"removed","installation":{"id":30},"repositories_removed":[{"id":20}]}`},
-		{"installation", `{"action":"suspend","installation":{"id":30}}`},
-		{"installation", `{"action":"deleted","installation":{"id":30}}`},
+		{"installation_repositories", `{"action":"removed","installation":{"id":30,"account":{"login":"haichi-co","id":10}},"repositories_removed":[{"id":20}]}`},
+		{"installation", `{"action":"suspend","installation":{"id":30,"account":{"login":"haichi-co","id":10}}}`},
+		{"installation", `{"action":"deleted","installation":{"id":30,"account":{"login":"haichi-co","id":10}}}`},
 	} {
 		t.Run(event.kind+event.body[:20], func(t *testing.T) {
 			f := newGatewayFixture(t)
