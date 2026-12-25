@@ -306,6 +306,9 @@ journalctl -u gharp-ghapi | grep -E 'fallback|dry run|overdue'
 
 - A run is cancelled only when every unfinished job in it is gharp's and queued. A running job, an approval gate, a concurrency wait, or a queued job for another runner postpones it.
 - If no job had succeeded, the whole run is re-run. Otherwise only the jobs that did not succeed are, so a finished deploy does not happen twice; a job that comes back cancelled then is reported as `incomplete`.
+- A job with `if: always()` still runs after a cancel. On your own runner it holds the run open until the runner takes it or GitHub ends it (up to a day), and only then is the run re-run; give such jobs the `runs-on` line too.
+- After an hour without progress a move is logged as an error, shown by `fallback status` as `PROBLEM stalled`, retried hourly, and given up after about three days.
+- With a `concurrency` group, re-running an older run after a newer one has started can cancel the newer one (`cancel-in-progress`) or deploy the old commit after the new one. Use `keep` for such workflows.
 - A re-run by the App is never touched again. A workflow without the line above ends as `returned_to_self_hosted`.
 - Turning `dry_run` on stops new cancels; a move already cancelled is still finished.
 - The wait counts from when GitHub created the job, or from when gharp first saw it queued if it saw it held by an approval or a concurrency group before. A hold that began and ended while gharp was not running is counted.

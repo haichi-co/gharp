@@ -3,6 +3,7 @@ package ghapi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -13,6 +14,10 @@ import (
 // or re-run it. The token covers one repository, never leaves this file and is
 // not reachable through the mediator's HTTP routes.
 var writeActions = map[string]string{"metadata": "read", "actions": "write"}
+
+// ErrNotSent means a write failed before the request left: no token was
+// obtained. Any other error from a write leaves its effect unknown.
+var ErrNotSent = errors.New("request not sent")
 
 // Response is GitHub's answer to one request, whatever its status.
 type Response struct {
@@ -27,35 +32,34 @@ func (a *App) Read(ctx context.Context, pathAndQuery, bearer, etag string) (Resp
 	return a.exchange(ctx, http.MethodGet, pathAndQuery, bearer, etag)
 }
 
-// CancelRun asks GitHub to cancel one workflow run and returns the status.
-func (a *App) CancelRun(ctx context.Context, in Installation, runID int64) (int, error) {
+// CancelRun asks GitHub to cancel one workflow run and returns its answer.
+func (a *App) CancelRun(ctx context.Context, in Installation, runID int64) (Response, error) {
 	return a.actOnRun(ctx, in, runID, "cancel")
 }
 
 // RerunRun re-runs one completed workflow run, whole or only its jobs that did
 // not succeed.
-func (a *App) RerunRun(ctx context.Context, in Installation, runID int64, failedOnly bool) (int, error) {
+func (a *App) RerunRun(ctx context.Context, in Installation, runID int64, failedOnly bool) (Response, error) {
 	if failedOnly {
 		return a.actOnRun(ctx, in, runID, "rerun-failed-jobs")
 	}
 	return a.actOnRun(ctx, in, runID, "rerun")
 }
 
-func (a *App) actOnRun(ctx context.Context, in Installation, runID int64, verb string) (int, error) {
+func (a *App) actOnRun(ctx context.Context, in Installation, runID int64, verb string) (Response, error) {
 	if len(in.Repositories) != 1 || runID <= 0 {
-		return 0, ErrRefused
+		return Response{}, ErrNotSent
 	}
 	owner, name, _ := strings.Cut(in.Repositories[0].FullName, "/")
 	if !ownerName.MatchString(owner) || !validRepo(name) {
-		return 0, ErrRefused
+		return Response{}, ErrNotSent
 	}
 	token, err := a.InstallationToken(ctx, in, writeActions)
 	if err != nil {
-		return 0, err
+		return Response{}, ErrNotSent
 	}
 	path := "/repos/" + owner + "/" + name + "/actions/runs/" + strconv.FormatInt(runID, 10) + "/" + verb
-	resp, err := a.exchange(ctx, http.MethodPost, path, token.Value, "")
-	return resp.Status, err
+	return a.exchange(ctx, http.MethodPost, path, token.Value, "")
 }
 
 func (a *App) exchange(ctx context.Context, method, pathAndQuery, bearer, etag string) (Response, error) {

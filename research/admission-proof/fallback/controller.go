@@ -22,10 +22,17 @@ import (
 const (
 	// Interval is the pause between two looks at GitHub.
 	Interval = 2 * time.Minute
-	// A step that makes no progress in this many cycles is given up: an hour at
-	// Interval. Cycles are counted, not time, so that time in which gharp was
-	// not running does not count.
+	// A step with no progress for this many cycles is reported, and retried only
+	// every maxTries cycles from then on: an hour at Interval. Cycles are
+	// counted, not time, so that time in which gharp was not running does not
+	// count.
 	maxTries = 30
+	// After about three days of that, the move is given up. GitHub itself ends a
+	// queued job after one.
+	giveUpTries = 73 * maxTries
+	// A cancel that shows no effect on any job after this many cycles, on a run
+	// that may no longer be cancelled, is taken never to have arrived.
+	unsentTries = 3
 	// A run is moved at most this often.
 	maxMoves = 3
 	// How long a repository is left alone after GitHub refused a write.
@@ -292,17 +299,6 @@ func (c *Controller) scan(ctx context.Context, repo repository, bot string) erro
 				continue
 			}
 			seen[r.ID] = true
-			// A young run has no overdue job; a held one is read anyway so that
-			// its wait is not counted later.
-			if !held(r.Status) && c.now().Sub(r.CreatedAt) < rule.Wait {
-				was, err := c.store.heldRun(r.ID)
-				if err != nil {
-					return err
-				}
-				if !was {
-					continue
-				}
-			}
 			if err = c.consider(ctx, repo, rule, r, bot); errors.Is(err, errLimited) {
 				return err
 			} else if err != nil {
@@ -322,7 +318,7 @@ func (c *Controller) consider(ctx context.Context, repo repository, rule Rule, r
 	now := c.now()
 	for _, j := range jobs {
 		if held(j.Status) {
-			if err = c.store.hold(r.ID, j.ID, now); err != nil {
+			if err = c.store.hold(j.ID, now); err != nil {
 				return err
 			}
 		}
@@ -432,39 +428,63 @@ func (c *Controller) finish(record Record, state State, note string) error {
 	return c.move(record, state, note)
 }
 
-// wait counts a cycle without progress and gives up after maxTries.
-func (c *Controller) wait(record Record, note string) error {
+// stall counts a cycle without progress on an unfinished move.
+func (c *Controller) stall(record Record, note string) error {
 	record.Tries++
-	if record.Tries >= maxTries {
-		return c.finish(record, StateAbandoned, strings.TrimPrefix(record.Note+"; "+note+" for too long", "; "))
+	full := strings.TrimPrefix(record.Note+"; "+note, "; ")
+	switch {
+	case record.Tries >= giveUpTries:
+		return c.finish(record, StateAbandoned, full+" for days")
+	case record.Tries == maxTries:
+		c.log.Error("fallback: an unfinished move needs a look: "+note, "repo", record.Repo, "run", record.RunID, "state", record.State)
 	}
 	return c.store.put(record)
 }
 
+// backingOff says whether a stalled move skips its write this cycle.
+func backingOff(record Record) bool { return record.Tries >= maxTries && record.Tries%maxTries != 0 }
+
 // cancel sends the request announced by a cancelling record. first is true when
-// no earlier request can have been sent.
+// no earlier request can have been sent: then anything but an acceptance or a
+// lost answer means nothing was cancelled, and the record must not survive to
+// claim a later cancellation by someone else.
 func (c *Controller) cancel(ctx context.Context, repo repository, record Record, first bool) error {
-	status, err := c.gh.app.CancelRun(ctx, c.gh.installation(repo), record.RunID)
+	if !first && backingOff(record) {
+		return c.stall(record, "the cancel is not accepted")
+	}
+	resp, err := c.gh.app.CancelRun(ctx, c.gh.installation(repo), record.RunID)
 	switch {
+	case errors.Is(err, ghapi.ErrNotSent) && first:
+		return errors.Join(errGitHub, c.store.delete(record))
 	case err != nil:
-		return c.wait(record, "the cancel could not be sent")
-	case status == http.StatusAccepted:
+		// The answer was lost: the run may be cancelling.
+		return c.stall(record, "the cancel got no answer")
+	case resp.Status == http.StatusAccepted:
 		delete(c.refused, record.Repo)
 		if err = c.store.clearNotice(record.Repo, ""); err != nil {
 			return err
 		}
 		c.log.Info("fallback cancelled an overdue run", "repo", record.Repo, "run", record.RunID, "attempt", record.Attempt, "action", record.Action)
 		return c.move(record, StateCancelSent, "")
-	case status == http.StatusForbidden || status == http.StatusNotFound:
+	case limited(resp):
+		if first {
+			return errors.Join(errLimited, c.store.delete(record))
+		}
+		return errLimited
+	case resp.Status == http.StatusForbidden || resp.Status == http.StatusNotFound:
 		c.refused[record.Repo] = c.now().Add(refusedPause)
-		if err = c.store.delete(record); err != nil {
-			return err
+		if first {
+			if err = c.store.delete(record); err != nil {
+				return err
+			}
 		}
 		return c.denied(record.Repo, "GitHub refused to cancel a run (check the App's Actions: write permission)")
-	case status == http.StatusConflict && first:
+	case resp.Status == http.StatusConflict && first:
 		return c.finish(record, StateAbandoned, "the run finished or was cancelled by someone else first")
+	case first:
+		return errors.Join(fmt.Errorf("the cancel was answered with %d", resp.Status), c.store.delete(record))
 	default:
-		return c.wait(record, fmt.Sprintf("the cancel was answered with %d", status))
+		return c.stall(record, fmt.Sprintf("the cancel was answered with %d", resp.Status))
 	}
 }
 
@@ -475,7 +495,7 @@ func (c *Controller) advance(ctx context.Context, repo repository, record Record
 		return err
 	}
 	if err != nil {
-		return errors.Join(err, c.wait(record, "the run could not be read"))
+		return errors.Join(err, c.stall(record, "the run could not be read"))
 	}
 	if r.Attempt > record.Attempt {
 		// A new attempt is ours only if a re-run was announced and GitHub names
@@ -491,14 +511,14 @@ func (c *Controller) advance(ctx context.Context, repo repository, record Record
 		return c.verify(ctx, repo, record, r)
 	}
 	if record.State == StateVerifying {
-		return c.wait(record, "no new attempt appeared")
+		return c.stall(record, "no new attempt appeared")
 	}
 	jobs, err := c.gh.jobs(ctx, repo, record.RunID, record.Attempt)
 	if errors.Is(err, errLimited) {
 		return err
 	}
 	if err != nil {
-		return errors.Join(err, c.wait(record, "the jobs could not be read"))
+		return errors.Join(err, c.stall(record, "the jobs could not be read"))
 	}
 	done := r.Status == "completed" && !slices.ContainsFunc(jobs, func(j job) bool { return j.Status != "completed" })
 	cancelled := r.Conclusion == "cancelled" || slices.ContainsFunc(jobs, func(j job) bool { return j.Conclusion == "cancelled" })
@@ -513,18 +533,23 @@ func (c *Controller) advance(ctx context.Context, repo repository, record Record
 		if c.config == nil || c.config.DryRun {
 			return nil
 		}
-		if _, why := eligible(jobs); why == "" {
+		if _, why := eligible(jobs); why == "" && c.config.For(record.Repo).Action != ActionKeep {
 			return c.cancel(ctx, repo, record, false)
 		}
-		// A queued job left means the cancel never took hold: forget it and
-		// look at the run again in later cycles.
-		if slices.ContainsFunc(jobs, func(j job) bool { return j.Status == "queued" }) {
+		if cancelled {
+			return c.stall(record, "the run did not finish cancelling")
+		}
+		// No job shows a cancel: it never arrived. Forget it and look at the
+		// run again in later cycles.
+		if record.Tries++; record.Tries >= unsentTries {
 			return c.store.delete(record)
 		}
-		return c.wait(record, "the run did not finish cancelling")
+		return c.store.put(record)
 	case StateCancelSent:
+		// A job with if: always() can hold a cancelled run open until a runner
+		// takes it or GitHub ends it.
 		if !done {
-			return c.wait(record, "the run did not finish cancelling")
+			return c.stall(record, "cancelled, but a job of the run has not finished")
 		}
 		if !cancelled {
 			return c.finish(record, StateAbandoned, "the run finished on its own")
@@ -566,18 +591,23 @@ func (c *Controller) rerun(ctx context.Context, repo repository, record Record, 
 	if ready, err := c.writable(repo); err != nil {
 		return err
 	} else if !ready {
-		return c.wait(record, "the re-run is not permitted")
+		return c.stall(record, "cancelled, but the re-run is not permitted")
+	}
+	if backingOff(record) {
+		return c.stall(record, "cancelled, but the re-run is not accepted")
 	}
 	failedOnly := slices.ContainsFunc(jobs, func(j job) bool { return j.Conclusion == "success" })
-	status, err := c.gh.app.RerunRun(ctx, c.gh.installation(repo), record.RunID, failedOnly)
+	resp, err := c.gh.app.RerunRun(ctx, c.gh.installation(repo), record.RunID, failedOnly)
 	switch {
 	case err != nil:
-		return c.wait(record, "the re-run could not be sent")
-	case status == http.StatusCreated:
+		return c.stall(record, "cancelled, but the re-run could not be sent")
+	case resp.Status == http.StatusCreated:
 		record.Rerun = true
 		return c.move(record, StateVerifying, record.Note)
+	case limited(resp):
+		return errLimited
 	default:
-		return c.wait(record, fmt.Sprintf("the re-run was answered with %d", status))
+		return c.stall(record, fmt.Sprintf("cancelled, but the re-run was answered with %d", resp.Status))
 	}
 }
 
@@ -595,18 +625,32 @@ func (c *Controller) verify(ctx context.Context, repo repository, record Record,
 		return err
 	}
 	if err != nil {
-		return errors.Join(err, c.wait(record, "the new jobs could not be read"))
+		return errors.Join(err, c.stall(record, "the new jobs could not be read"))
 	}
 	var missing []string
 	for _, name := range record.Jobs {
-		i := slices.IndexFunc(jobs, func(j job) bool { return j.Name == name })
-		switch {
-		case i < 0 || held(jobs[i].Status):
+		var named []job
+		for _, j := range jobs {
+			if j.Name == name {
+				named = append(named, j)
+			}
+		}
+		// Of several jobs with one name, a success carried over from the last
+		// attempt says nothing about the one that was waiting.
+		if len(named) > 1 {
+			named = slices.DeleteFunc(named, func(j job) bool { return j.Conclusion == "success" })
+		}
+		if len(named) == 0 || slices.ContainsFunc(named, func(j job) bool { return held(j.Status) }) {
 			missing = append(missing, name)
-		case jobs[i].Conclusion == "cancelled" && jobs[i].RunnerID == 0:
-			return c.finish(record, StateIncomplete, strings.TrimPrefix(record.Note+"; came back cancelled: "+name, "; "))
-		case protocol.AcceptsJobLabels(jobs[i].Labels) && jobs[i].Conclusion != "skipped":
-			return c.finish(record, StateReturned, strings.TrimPrefix(record.Note+"; queued on self-hosted labels again, check runs-on: "+name, "; "))
+		}
+		for _, j := range named {
+			switch {
+			case held(j.Status):
+			case j.Conclusion == "cancelled" && j.RunnerID == 0:
+				return c.finish(record, StateIncomplete, strings.TrimPrefix(record.Note+"; came back cancelled: "+name, "; "))
+			case protocol.AcceptsJobLabels(j.Labels) && j.Conclusion != "skipped":
+				return c.finish(record, StateReturned, strings.TrimPrefix(record.Note+"; queued on self-hosted labels again, check runs-on: "+name, "; "))
+			}
 		}
 	}
 	attemptOver := r.Attempt > record.Attempt+1 || r.Status == "completed"
@@ -634,6 +678,9 @@ func Report(w io.Writer, s *Store) error {
 		return err
 	}
 	for _, r := range records {
+		if r.State.active() && r.Tries >= maxTries {
+			fmt.Fprint(w, "PROBLEM stalled: ")
+		}
 		fmt.Fprintf(w, "%s  %s run %d attempt %d  %s  %s\n", r.Updated.Format(time.RFC3339), r.Repo, r.RunID, r.Attempt, r.State, r.Note)
 	}
 	for _, n := range notices {

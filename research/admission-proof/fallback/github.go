@@ -78,6 +78,10 @@ type client struct {
 	discovered time.Time
 }
 
+func limited(resp ghapi.Response) bool {
+	return resp.Status == http.StatusTooManyRequests || resp.Status == http.StatusForbidden && strings.Contains(string(resp.Body), "rate limit")
+}
+
 // get fetches one document, reusing the last answer when GitHub says it has not
 // changed (which does not count against the rate limit).
 func (c *client) get(ctx context.Context, path, bearer string, dst any) error {
@@ -98,7 +102,7 @@ func (c *client) get(ctx context.Context, path, bearer string, dst any) error {
 		if resp.ETag != "" {
 			c.cache[path] = &cached{resp.ETag, resp.Body, true}
 		}
-	case resp.Status == http.StatusTooManyRequests || resp.Status == http.StatusForbidden && strings.Contains(string(resp.Body), "rate limit"):
+	case limited(resp):
 		return errLimited
 	default:
 		return errGitHub

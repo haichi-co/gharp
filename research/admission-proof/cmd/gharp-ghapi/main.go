@@ -74,19 +74,20 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 	if *fallbackConfig != "" {
 		timer, err := fallback.New(fallback.Options{Allowlist: allowlist, Key: key, ConfigPath: *fallbackConfig, StatePath: *fallbackState, Logger: logger})
 		if err != nil {
-			listener.Close()
-			return err
+			// The manager's reads must not depend on the timer.
+			logger.Error("fallback timer is off: it could not start", "error", err)
+		} else {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				timer.Run(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+				_ = timer.Close()
+			}()
 		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			timer.Run(ctx)
-		}()
-		defer func() {
-			cancel()
-			<-done
-			_ = timer.Close()
-		}()
 	}
 	server := mediator.Server()
 	stopped := make(chan struct{})

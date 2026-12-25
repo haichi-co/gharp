@@ -51,7 +51,7 @@ type Store struct{ db *sql.DB }
 const schema = `
 CREATE TABLE IF NOT EXISTS runs (repo_id INTEGER, run_id INTEGER, attempt INTEGER, repo TEXT, state TEXT, action TEXT,
   jobs TEXT, rerun INTEGER, tries INTEGER, note TEXT, updated INTEGER, PRIMARY KEY (repo_id, run_id, attempt));
-CREATE TABLE IF NOT EXISTS held (job_id INTEGER PRIMARY KEY, run_id INTEGER, queued_at INTEGER, seen INTEGER);
+CREATE TABLE IF NOT EXISTS held (job_id INTEGER PRIMARY KEY, queued_at INTEGER, seen INTEGER);
 CREATE TABLE IF NOT EXISTS notices (repo TEXT PRIMARY KEY, message TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS config (one INTEGER PRIMARY KEY CHECK (one = 1), content BLOB);`
 
@@ -118,16 +118,9 @@ func (s *Store) history(repoID, runID, attempt int64) (seen bool, moves int, err
 }
 
 // hold notes a job that is waiting on an approval or a concurrency group.
-func (s *Store) hold(runID, jobID int64, now time.Time) error {
-	_, err := s.db.Exec(`INSERT INTO held VALUES (?,?,0,?) ON CONFLICT(job_id) DO UPDATE SET queued_at=0, seen=excluded.seen`, jobID, runID, now.Unix())
+func (s *Store) hold(jobID int64, now time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO held VALUES (?,0,?) ON CONFLICT(job_id) DO UPDATE SET queued_at=0, seen=excluded.seen`, jobID, now.Unix())
 	return err
-}
-
-// heldRun says whether any job of the run was ever seen held back.
-func (s *Store) heldRun(runID int64) (bool, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM held WHERE run_id=?`, runID).Scan(&n)
-	return n > 0, err
 }
 
 // queuedSince is GitHub's creation time of the job, unless the job was seen

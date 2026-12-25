@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -34,15 +35,17 @@ var selfHosted = []string{"self-hosted", "linux"}
 
 // fake is GitHub with one installation of one organization and its repositories.
 type fake struct {
-	t       *testing.T
-	now     time.Time
-	write   string // the installation's Actions level
-	repos   []fakeRepo
-	runs    map[int64]*fakeRun
-	posts   []string
-	fail    map[string]int  // verb to the status it is answered with, once applied
-	lose    map[string]bool // verb that takes effect but loses its answer
-	onFetch func(path string)
+	t         *testing.T
+	now       time.Time
+	write     string // the installation's Actions level
+	repos     []fakeRepo
+	runs      map[int64]*fakeRun
+	posts     []string
+	fail      map[string]int  // verb to the status it is answered with, once applied
+	lose      map[string]bool // verb that takes effect but loses its answer
+	onFetch   func(path string)
+	unchanged int
+	body      string // sent with a failed write
 }
 
 type fakeRepo struct {
@@ -125,6 +128,21 @@ func (f *fake) RoundTrip(req *http.Request) (*http.Response, error) {
 		f.t.Fatalf("request to %s", req.URL.Host)
 	}
 	f.serve(w, req)
+	if req.Method == http.MethodGet && w.Code == 200 {
+		tag := fmt.Sprintf("%q", fmt.Sprintf("%x", sha256.Sum256(w.Body.Bytes())))
+		if req.Header.Get("If-None-Match") == tag {
+			f.unchanged++
+			w = httptest.NewRecorder()
+			w.Header().Set("ETag", tag)
+			w.WriteHeader(304)
+		} else {
+			fresh := httptest.NewRecorder()
+			fresh.Header().Set("ETag", tag)
+			fresh.WriteHeader(200)
+			_, _ = fresh.Write(w.Body.Bytes())
+			w = fresh
+		}
+	}
 	if req.Method == http.MethodPost && w.Code == 0 {
 		return nil, fmt.Errorf("lost")
 	}
@@ -216,7 +234,7 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 			f.t.Fatalf("%s without the write token", verb)
 		}
 		if status := f.fail[verb]; status != 0 {
-			send(status, nil)
+			send(status, map[string]string{"message": f.body})
 			return
 		}
 		a := r.latest()
@@ -473,6 +491,7 @@ func TestRestarts(t *testing.T) {
 		h.add(1, &job{Name: "build", Status: "in_progress"}, &job{Name: "other"})
 		h.put(StateCancelling)
 		h.cycle(time.Hour)
+		h.settle()
 		h.expect("", "")
 	})
 	t.Run("cancel sent, answer lost", func(t *testing.T) {
@@ -525,21 +544,114 @@ func TestRestarts(t *testing.T) {
 		h.settle()
 		h.expect("cancel 1", "1/1 abandoned")
 	})
-	t.Run("a refused re-run is dropped after an hour", func(t *testing.T) {
+	t.Run("a refused re-run is kept, reported, and retried hourly", func(t *testing.T) {
 		h := newHarness(t, move)
 		h.add(1, &job{Name: "build"})
 		h.fail["rerun"] = 403
 		h.cycle(time.Hour)
+		for range 4 * maxTries {
+			h.cycle(Interval)
+		}
+		var out bytes.Buffer
+		if err := Report(&out, h.c.store); err != nil || !strings.Contains(out.String(), "PROBLEM stalled") {
+			t.Error(out.String(), err)
+		}
+		if n := len(h.posts); n > 1+maxTries+4 {
+			t.Error("writes:", n)
+		}
+		delete(h.fail, "rerun")
 		for range maxTries + 3 {
 			h.cycle(Interval)
 		}
-		if got := h.states(); got != "1/1 abandoned" {
+		if got := h.states(); got != "1/1 moved" {
 			t.Error(got)
 		}
-		if n := len(h.posts); n != 1+maxTries {
-			t.Error("writes:", n)
-		}
 	})
+	t.Run("lost answer, then a job slips in while another is queued", func(t *testing.T) {
+		h := newHarness(t, move)
+		r := h.add(1, &job{Name: "a"}, &job{Name: "b"})
+		r.slow = true
+		h.lose["cancel"] = true
+		h.cycle(time.Hour)
+		a := r.latest().jobs[0]
+		a.Status, a.RunnerID, r.latest().status = "in_progress", 7, "in_progress"
+		h.cycle(Interval)
+		h.expect("cancel 1", "1/1 cancelling")
+		complete(r.latest())
+		h.settle()
+		h.expect("cancel 1, rerun 1", "1/1 moved")
+	})
+}
+
+func TestAFailedCancelNeverClaimsSomeoneElsesCancellation(t *testing.T) {
+	for name, break_ := range map[string]func(*harness){
+		"server error": func(h *harness) { h.fail["cancel"] = 500 },
+		"rate limit":   func(h *harness) { h.fail["cancel"], h.body = 403, "secondary rate limit" },
+		"no token":     func(h *harness) { h.fake.write = "read" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, move)
+			r := h.add(1, &job{Name: "build"})
+			// The installation list still says write when the token is refused.
+			h.cycle(time.Minute)
+			break_(h)
+			h.cycle(time.Hour)
+			if got := h.states(); got != "" {
+				t.Fatal(got)
+			}
+			if strings.Contains(h.logs.String(), "refused to cancel") {
+				t.Error("taken for a missing permission")
+			}
+			complete(r.latest())
+			h.posts = nil
+			h.settle()
+			h.expect("", "")
+		})
+	}
+}
+
+func TestAlwaysJobHoldingACancelledRunIsWaitedFor(t *testing.T) {
+	h := newHarness(t, move)
+	r := h.add(1, &job{Name: "build"})
+	r.slow = true
+	h.cycle(time.Hour)
+	a := r.latest()
+	a.jobs[0].Status, a.jobs[0].Conclusion = "completed", "cancelled"
+	a.jobs = append(a.jobs, &job{ID: 999, Name: "notify", Status: "queued", Labels: selfHosted})
+	for range 5 * maxTries {
+		h.cycle(Interval)
+	}
+	h.expect("cancel 1", "1/1 cancel_sent")
+	complete(a)
+	h.settle()
+	h.expect("cancel 1, rerun 1", "1/1 moved")
+}
+
+func TestAHoldInAYoungRunningRunIsNotCounted(t *testing.T) {
+	h := newHarness(t, move)
+	r := h.add(1, &job{Name: "build", Status: "in_progress"}, &job{Name: "deploy", Status: "pending"})
+	h.cycle(0)
+	h.cycle(54 * time.Minute)
+	a := r.latest()
+	a.jobs[0].Status, a.jobs[0].Conclusion = "completed", "success"
+	a.jobs[1].Status, a.status = "queued", "queued"
+	h.cycle(Interval)
+	h.cycle(6 * time.Minute)
+	h.expect("", "")
+	h.cycle(time.Hour)
+	h.settle()
+	h.expect("cancel 1, rerun-failed-jobs 1", "1/1 moved")
+	if h.unchanged == 0 {
+		t.Error("no conditional request was answered 304")
+	}
+}
+
+func TestJobsSharingAName(t *testing.T) {
+	h := newHarness(t, move)
+	h.add(1, &job{Name: "x", Status: "completed", Conclusion: "success"}, &job{Name: "x"})
+	h.cycle(time.Hour)
+	h.settle()
+	h.expect("cancel 1, rerun-failed-jobs 1", "1/1 moved")
 }
 
 // put writes the row a crash would have left behind for run 1.
