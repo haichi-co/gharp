@@ -10,6 +10,8 @@ dry_run = true
 wait = "60m"
 # "github" = cancel and re-run on GitHub's runners (needs the runs-on line
 # from the runbook), "cancel" = cancel only, "keep" = keep waiting.
+# A workflow without that line is cancelled, queued on your runner again and
+# then left alone: use "keep" for a repository until its workflows have it.
 action = "github"
 
 # Overrides. The most specific setting wins, field by field:

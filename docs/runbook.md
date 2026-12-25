@@ -267,7 +267,7 @@ The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the 
 
 ### Paste this into the workflow
 
-Without it the re-run queues on your runner again. Use it as the `runs-on` of every job that may move:
+**A workflow without this line is cancelled, re-run, queued on your runner again, and then left alone.** It gains nothing and loses its place in the queue. Set `action = "keep"` for every repository until all its workflows have the line. Use it as the `runs-on` of every job that may move:
 
 ```yaml
 runs-on: ${{ github.run_attempt != 1 && github.triggering_actor == 'gharp-haichi[bot]' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}

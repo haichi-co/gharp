@@ -494,6 +494,18 @@ func TestRestarts(t *testing.T) {
 		h.settle()
 		h.expect("", "")
 	})
+	t.Run("intent stored, then the repository is set to keep", func(t *testing.T) {
+		h := newHarness(t, move)
+		h.add(1, &job{Name: "build"})
+		h.now = h.now.Add(time.Hour)
+		h.put(StateCancelling)
+		h.save("[repos.\"acme/app\"]\naction = \"keep\"\n")
+		h.restart()
+		for range unsentTries + 2 {
+			h.cycle(Interval)
+		}
+		h.expect("", "")
+	})
 	t.Run("cancel sent, answer lost", func(t *testing.T) {
 		h := newHarness(t, move)
 		h.add(1, &job{Name: "build"})
