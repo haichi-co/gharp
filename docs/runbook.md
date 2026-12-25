@@ -497,13 +497,13 @@ The agent records the dedicated network's ID in `/var/lib/gharp-agent/agent.db.n
 
 1. The agent is stopped (the broker follows it, `BindsTo=`): `sudo systemctl stop gharp-agent`.
 2. The daemon is empty: on the pilot socket, `docker ps -a -q` and `docker volume ls -q` print nothing.
-3. No lease is held. If the broker or agent journal may still hold one, use [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job) instead.
+3. No lease is held, or the only held lease is one the agent logged as [`configure failed; no docker change was made`](#a-refused-start): nothing of it was ever created. If the broker or agent journal may hold any other, use [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job) instead.
 
 Then, as the pilot account against the pilot socket only, remove and recreate the network, move the pin aside (do not delete it: `sudo mv /var/lib/gharp-agent/agent.db.network /var/lib/gharp-agent/agent.db.network.old`), and start the agent; it records the new network's ID on its first call. Leave `agent.db.daemon` alone: the daemon did not change, and that check should keep holding.
 
 ## Recovery: a lease stuck after a restart during a job
 
-A lease whose launch was [refused](#a-refused-start) is recovered the same way: the agent keeps its proof across restarts and failed cleanups. An agent that dies before it records the refusal leaves the lease uncertain.
+A lease whose launch was [refused, or failed before any Docker change](#a-refused-start), is recovered the same way: the agent keeps its proof across restarts and failed cleanups. An agent that dies before it records the refusal leaves the lease uncertain.
 
 When the agent reopens a lease with a committed `running` record, it has evidence that Docker completed the launch calls and that the agent inspected the listener before recording success. On startup the broker fences and drains the old lease. The agent removes only containers and volumes bearing that lease's ownership labels, then requires a fresh, complete inventory of the dedicated pilot daemon to be empty.
 
@@ -533,7 +533,15 @@ The daemon's message is not logged. The refused job is not retried on gharp: it 
 
 The same line repeating means every job will be refused the same way. Find the cause on the pilot daemon (`journalctl --user -u gharp-pilot-docker` as the pilot account) and stop the stack until it is fixed.
 
-A failed launch call without this line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete. So does a failure before any Docker change (issue #98).
+The agent also releases a lease whose start failed before it changed anything on the job daemon (issue #98):
+
+```text
+level=WARN msg="configure failed; no docker change was made" request=<request id> step=<token | "daemon check" | inventory | "daemon not empty">
+```
+
+The slot stays held until the daemon answers as the pinned one and is empty, then frees as above. `daemon check` and `inventory` mean the pilot daemon is down, unreadable or replaced, or the `gharp-jobs` network is missing or recreated. Repair the daemon, or for the network follow [Recreating the job network](#recreating-the-job-network), which this kind of held lease does not block. A different daemon is not accepted: restore the pinned one. `daemon not empty` means something else put a container or volume on the pilot daemon: list them (see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job)) and have the owner remove what gharp did not create. As with a refusal, the job stays queued on GitHub. If the services were restarted while the fault lasted, they may have used up their start limit: after the repair, `sudo systemctl reset-failed gharp-agent gharp-broker` and start them.
+
+A failed Docker change with neither line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete.
 
 ## Job disk space
 
@@ -578,7 +586,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 - Resource limits on the four services, the tmpfs sizes (`/tmp` 256m; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
 - The mediator does not authenticate the manager; only loopback reachability protects it. Job containers must not reach it (job network rules, #5).
 - Ghost registrations are no longer cleaned up by the manager; cleanup rests on the broker's settlement (#59).
-- Recovery after an agent or host restart can drain a lease with a committed `running` record. A lease with a proven [refused start](#a-refused-start) releases by itself. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+- Recovery after an agent or host restart can drain a lease with a committed `running` record. A lease with a proven [refused start, or a failure before any Docker change](#a-refused-start), releases by itself. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
 
 ## Open questions
 
