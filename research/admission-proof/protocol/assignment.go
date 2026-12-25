@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -168,6 +169,9 @@ func (g *DurableGateway) scope(ctx context.Context, id proof.Identity) (ScopeSna
 	ctx, cancel := context.WithTimeout(ctx, g.timing.OperationTimeout)
 	defer cancel()
 	v, err := g.authority.ObserveScope(ctx, id)
+	if errors.Is(err, ErrScopeLost) {
+		return v, ErrQuarantined
+	}
 	if err != nil || ctx.Err() != nil || !g.fresh(v.ObservedAt) {
 		return v, ErrStore
 	}
@@ -182,6 +186,9 @@ func (g *DurableGateway) job(ctx context.Context, id proof.Identity, jobID int64
 	ctx, cancel := context.WithTimeout(ctx, g.timing.OperationTimeout)
 	defer cancel()
 	v, err := g.authority.ObserveJob(ctx, id, jobID)
+	if errors.Is(err, ErrScopeLost) {
+		return v, ErrQuarantined
+	}
 	if err != nil || ctx.Err() != nil || !g.fresh(v.ObservedAt) {
 		return v, ErrStore
 	}
@@ -215,7 +222,8 @@ func (g *DurableGateway) snapshot(st *state, owner Owner, key Key) (reconciliati
 	if err != nil {
 		return reconciliation{}, err
 	}
-	if owner != g.owner || key.Epoch != owner.Epoch || st.AckEpoch != owner.Epoch {
+	// An older key is a lease this owner took over.
+	if owner != g.owner || key.Epoch > owner.Epoch || st.AckEpoch != owner.Epoch {
 		return reconciliation{}, ErrFenced
 	}
 	r := st.Receipts[l.Receipt.JobID]
@@ -243,7 +251,7 @@ func (g *DurableGateway) reconcile(ctx context.Context, owner Owner, key Key, hi
 }
 
 func (g *DurableGateway) observeAndCommit(ctx context.Context, owner Owner, key Key, hintJobID int64, claim gatewayEvent) error {
-	if owner != g.owner || key.Epoch != owner.Epoch {
+	if owner != g.owner || key.Epoch > owner.Epoch {
 		return ErrFenced
 	}
 	var before reconciliation
@@ -305,10 +313,14 @@ func (g *DurableGateway) observeAndCommit(ctx context.Context, owner Owner, key 
 			observedErr = ErrStore
 		}
 		if observedErr != nil {
+			// A failed, slow, stale or unclear read proves nothing, so it does
+			// not remove a runner: the lease stays and is asked about again, up
+			// to its maximum runtime.
+			if observedErr == ErrStore && reason == "" {
+				return nil
+			}
 			if reason == "" {
 				switch {
-				case observedErr == ErrStore:
-					reason = "authority"
 				case v.JobID != 0:
 					reason = "conflict"
 				default:

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,16 +92,33 @@ func (a *Adapter) token(ctx context.Context, id proof.Identity, permissions map[
 		InstallationID: id.InstallationID, OwnerID: id.OrgID,
 		Repositories: []ghapi.Repository{{ID: id.RepoID, FullName: id.FullName}},
 	}, permissions)
-	// GitHub's spelling must equal the identity exactly.
-	if err != nil || len(token.Repositories) != 1 || token.Repositories[0].FullName != id.FullName {
+	// GitHub refuses these two for an installation that is gone (404) and for a
+	// repository or permission it no longer has (422).
+	if lost(err, http.StatusNotFound, http.StatusUnprocessableEntity) || errors.Is(err, ghapi.ErrMismatch) {
+		return "", protocol.ErrScopeLost
+	}
+	if err != nil || len(token.Repositories) != 1 {
 		return "", errUnavailable
+	}
+	// GitHub's spelling must equal the identity exactly.
+	if token.Repositories[0].FullName != id.FullName {
+		return "", protocol.ErrScopeLost
 	}
 	return token.Value, nil
 }
 
+// lost reports that GitHub answered with one of these statuses.
+func lost(err error, statuses ...int) bool {
+	var e *ghapi.StatusError
+	return errors.As(err, &e) && slices.Contains(statuses, e.Status)
+}
+
 func (a *Adapter) get(ctx context.Context, path, bearer string, dst any, required ...string) error {
 	raw, err := a.app.Call(ctx, http.MethodGet, path, bearer, nil, http.StatusOK)
-	if err != nil || ghapi.DecodeResponse(raw, dst, required...) != nil {
+	if err != nil {
+		return errors.Join(errUnavailable, err)
+	}
+	if ghapi.DecodeResponse(raw, dst, required...) != nil {
 		return errUnavailable
 	}
 	return nil
@@ -130,7 +148,14 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 		SuspendedAt *time.Time `json:"suspended_at"`
 	}
 	if err = a.get(ctx, "/app/installations/"+strconv.FormatInt(id.InstallationID, 10), jwt, &install, "suspended_at"); err != nil {
+		if lost(err, http.StatusNotFound) {
+			return none, protocol.ErrScopeLost
+		}
 		return none, err
+	}
+	// A suspended installation gets no token, so say it here.
+	if install.ID == id.InstallationID && install.SuspendedAt != nil {
+		return none, protocol.ErrScopeLost
 	}
 	token, err := a.token(ctx, id, readScope)
 	if err != nil {

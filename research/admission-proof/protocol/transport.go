@@ -43,6 +43,8 @@ type agentResponse struct {
 	Fence     FenceProof
 	Bootstrap BootstrapProof
 	Exit      ExitProof
+	// Only the "running" method sets it, which an older broker never calls.
+	Running bool `json:",omitempty"`
 }
 
 func strictFrame(r io.Reader, dst any) error {
@@ -118,7 +120,7 @@ func validAgentRequest(q agentRequest) bool {
 		return q.Key == (Key{}) && q.Owner == (Owner{}) && q.Lease != nil && validConfigureLease(*q.Lease) && len(q.Token) > 0 && len(q.Token) <= 4096
 	case "start":
 		return validKey(q.Key) && q.Owner == (Owner{}) && q.Lease == nil && len(q.Token) == 0
-	case "cleanup":
+	case "cleanup", "running":
 		return validOwner(q.Owner) && q.Key == (Key{}) && len(q.Token) == 0 && q.Lease != nil && validKey(q.Lease.Key) && q.Lease.Key.StoreID == q.Owner.StoreID && q.Lease.Key.Epoch <= q.Owner.Epoch
 	}
 	return false
@@ -196,6 +198,12 @@ func serveAgent(c TransportConfig, backend Agent, w http.ResponseWriter, r *http
 		err = backend.Start(ctx, q.Key)
 	case "cleanup":
 		out.Exit, err = backend.Cleanup(ctx, q.Owner, *q.Lease)
+	case "running":
+		if p, ok := backend.(Prober); ok {
+			out.Running, err = p.Running(ctx, q.Owner, *q.Lease)
+		} else {
+			err = ErrQuarantined
+		}
 	}
 	if err != nil {
 		out = agentResponse{Version: 2, Code: "quarantined"}
@@ -213,7 +221,10 @@ type RemoteAgent struct {
 	transport *http.Transport
 }
 
-var _ Agent = (*RemoteAgent)(nil)
+var (
+	_ Agent  = (*RemoteAgent)(nil)
+	_ Prober = (*RemoteAgent)(nil)
+)
 
 func NewRemoteAgent(endpoint string, c TransportConfig) (*RemoteAgent, error) {
 	u, err := url.Parse(endpoint)
@@ -282,4 +293,10 @@ func (a *RemoteAgent) Start(ctx context.Context, k Key) error {
 func (a *RemoteAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof, error) {
 	r, e := a.call(ctx, agentRequest{Method: "cleanup", Owner: o, Lease: &l})
 	return r.Exit, e
+}
+
+// Running fails, so unknown, against an agent too old to have the method.
+func (a *RemoteAgent) Running(ctx context.Context, o Owner, l Lease) (bool, error) {
+	r, e := a.call(ctx, agentRequest{Method: "running", Owner: o, Lease: &l})
+	return r.Running, e
 }

@@ -151,7 +151,10 @@ type DurableAgent struct {
 	recoveredRunning Key
 }
 
-var _ Agent = (*DurableAgent)(nil)
+var (
+	_ Agent  = (*DurableAgent)(nil)
+	_ Prober = (*DurableAgent)(nil)
+)
 
 func canonicalAgentPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
@@ -490,6 +493,45 @@ func (a *DurableAgent) Start(ctx context.Context, k Key) error {
 		return nil
 	})
 }
+
+// Running confirms a listener only for the exact lease whose Start this journal
+// records as committed. Any other record is clearly not running it.
+func (a *DurableAgent) Running(ctx context.Context, o Owner, l Lease) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	if a.enter(ctx) != nil {
+		return false, ErrQuarantined
+	}
+	defer a.leave()
+	if !a.pins.allows(l) {
+		return false, ErrQuarantined
+	}
+	committed := false
+	err := a.change(ctx, func(st *agentState) error {
+		if !a.current(st, o) {
+			return ErrFenced
+		}
+		r, ok := st.Records[l.Key.RequestID]
+		if !ok || !sameBinding(r.Lease, l) {
+			return ErrQuarantined
+		}
+		committed = r.Status == "running" && st.Active == l.Key.RequestID
+		return nil
+	})
+	if err != nil || !committed {
+		return false, err
+	}
+	backend, ok := a.backend.(Prober)
+	if !ok {
+		return false, nil
+	}
+	running, err := backend.Running(ctx, o, l)
+	if err != nil || ctx.Err() != nil {
+		return false, ErrQuarantined
+	}
+	return running, nil
+}
+
 func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()

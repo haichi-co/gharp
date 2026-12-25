@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"maps"
 	"net/http"
 	"path/filepath"
@@ -163,7 +164,6 @@ func TestReportsDriftForTheGatewayToDeny(t *testing.T) {
 	}{
 		"public":             {set("repository", "private", false), func(v protocol.ScopeSnapshot) bool { return v.Visibility != "private" }},
 		"internal":           {set("repository", "visibility", "internal"), func(v protocol.ScopeSnapshot) bool { return v.Visibility == "internal" }},
-		"suspended":          {set("installation", "suspended_at", now), func(v protocol.ScopeSnapshot) bool { return v.Suspended }},
 		"other app":          {set("installation", "app_id", 56), func(v protocol.ScopeSnapshot) bool { return v.AppID == 56 }},
 		"replaced repo":      {set("repository", "id", 21), func(v protocol.ScopeSnapshot) bool { return v.Identity != id }},
 		"renamed repo":       {set("repository", "full_name", "haichi-co/renamed"), func(v protocol.ScopeSnapshot) bool { return v.Identity != id }},
@@ -568,6 +568,37 @@ func TestRunnerBusyNeedsAClearAnswer(t *testing.T) {
 		}
 		if busy, err := a.RunnerBusy(context.Background(), lease(2, "pool-1")); err == nil {
 			t.Fatal(name, "answered", busy)
+		}
+	}
+}
+
+// Only a clear answer says the access is gone. Anything else is unknown, which
+// must not remove a running job (#110).
+func TestOnlyAClearAnswerLosesScope(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(string, obj) (int, obj)
+		lost   bool
+	}{
+		"App uninstalled":         {fail("installation", 404), true},
+		"suspended":               {set("installation", "suspended_at", now), true},
+		"repository removed":      {fail("token", 422), true},
+		"installation not found":  {fail("token", 404), true},
+		"bad App credential":      {fail("installation", 401), false},
+		"rate limited":            {fail("token", 403), false},
+		"too many requests":       {fail("installation", 429), false},
+		"server error":            {fail("token", 500), false},
+		"repository read missing": {fail("repository", 404), false},
+		"job missing":             {fail("job", 404), false},
+	} {
+		g := newGitHub(t)
+		g.Override = c.change
+		a := adapter(t, g, now)
+		_, err := a.ObserveScope(context.Background(), id)
+		if name == "job missing" {
+			_, err = a.ObserveJob(context.Background(), id, 7)
+		}
+		if err == nil || errors.Is(err, protocol.ErrScopeLost) != c.lost {
+			t.Error(name, err)
 		}
 	}
 }

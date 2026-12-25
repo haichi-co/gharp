@@ -181,8 +181,13 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if o.PollInterval > 0 {
 		timing.PollInterval = o.PollInterval
 	}
+	logs := o.Log
+	if logs == nil {
+		logs = io.Discard
+	}
+	errorLog := log.New(logs, "gharp-broker: ", log.LstdFlags)
 	gate, supervisor, owner, err := protocol.RecoverGatewayWith(ctx, b.store, config, adapter, timing, adapter, b.agent, time.Now, effectTimeout,
-		protocol.Settlement{Settler: adapter, Grace: grace})
+		protocol.Settlement{Settler: adapter, Grace: grace, Log: errorLog.Printf})
 	if err != nil {
 		return abort("recovery")
 	}
@@ -191,12 +196,6 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if err = gate.ReplacePolicy(ctx, allowlist.Policy()); err != nil {
 		return abort("allowlist policy")
 	}
-	logs := o.Log
-	if logs == nil {
-		logs = io.Discard
-	}
-	errorLog := log.New(logs, "gharp-broker: ", log.LstdFlags)
-	supervisor.Log = errorLog.Printf
 	launcher, err := protocol.NewCommandAdapter(supervisor, c.Namespace)
 	if err != nil {
 		return abort("command adapter")
@@ -285,7 +284,7 @@ func forwarder(manager *url.URL, errorLog *log.Logger) http.Handler {
 }
 
 // Close stops ingress, then the manager endpoints, waiting for requests until
-// ctx ends. A held lease stays in the store for the next start to drain.
+// ctx ends. A held lease stays in the store for the next start to take over or drain.
 func (b *Broker) Close(ctx context.Context) error {
 	var first error
 	for _, server := range b.servers {

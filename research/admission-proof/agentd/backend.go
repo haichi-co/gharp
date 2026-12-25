@@ -58,7 +58,10 @@ type plan struct {
 	labels        string
 }
 
-var _ protocol.Agent = (*Backend)(nil)
+var (
+	_ protocol.Agent  = (*Backend)(nil)
+	_ protocol.Prober = (*Backend)(nil)
+)
 
 // NewBackend uses the Docker CLI named by the configuration.
 func NewBackend(c Config, log *slog.Logger) *Backend {
@@ -590,6 +593,60 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 	}
 	b.log.Info("started", "request", k.RequestID)
 	return nil
+}
+
+// Running says whether this lease's listener container still runs. The durable
+// agent calls it only for a lease whose Start it recorded as committed, so the
+// in-memory run is restored after a restart, as settled: a later Cleanup that
+// fails once can then still be retried to completion.
+func (b *Backend) Running(ctx context.Context, o protocol.Owner, l protocol.Lease) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, err := b.plan(l)
+	if err != nil {
+		return false, err
+	}
+	if o.StoreID != b.cfg.BrokerStoreID || o.Epoch == 0 || o.Epoch != b.epoch || l.Key.Epoch > o.Epoch {
+		return false, protocol.ErrFenced
+	}
+	if b.active != nil && b.active.plan.key != p.key {
+		return false, protocol.ErrQuarantined
+	}
+	if _, done := b.retired[p.key.RequestID]; done {
+		return false, nil
+	}
+	if b.active == nil {
+		b.active = &run{plan: p, configured: true, begun: true}
+	}
+	if err = b.verify(ctx); err != nil {
+		return false, err
+	}
+	inv, err := b.inventory(ctx)
+	if err != nil {
+		return false, err
+	}
+	mine := slices.DeleteFunc(slices.Clone(inv.containers), func(c object) bool { return !c.ownedBy(p.key.LeaseID) })
+	if len(mine) == 0 {
+		return false, nil
+	}
+	if len(mine) != 1 || mine[0].name != p.name {
+		return false, protocol.ErrQuarantined
+	}
+	st, err := b.inspect(ctx, mine[0].id)
+	if err != nil {
+		return false, err
+	}
+	switch st.Status {
+	case "exited", "dead", "created":
+		return false, nil
+	case "running":
+		if !inv.onlyOwnedBy(p.key.LeaseID) || len(inv.volumes) != 1 || inv.volumes[0].name != p.name {
+			return false, protocol.ErrQuarantined
+		}
+		b.active.runID = mine[0].id
+		return true, nil
+	}
+	return false, protocol.ErrQuarantined
 }
 
 // Cleanup removes this lease's own containers and volumes, by ID and only when

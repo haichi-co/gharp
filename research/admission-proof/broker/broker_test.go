@@ -90,6 +90,16 @@ type env struct {
 type flakyAgent struct {
 	*fixture.ReconcileBackend
 	failCleanup atomic.Bool
+	// What the agent says of a held lease's listener: by default it is gone, so
+	// a restart drains. unsure makes it unknown.
+	running, unsure atomic.Bool
+}
+
+func (a *flakyAgent) Running(context.Context, protocol.Owner, protocol.Lease) (bool, error) {
+	if a.unsure.Load() {
+		return false, errors.New("cannot tell")
+	}
+	return a.running.Load(), nil
 }
 
 func (a *flakyAgent) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
@@ -758,9 +768,9 @@ func TestDenyMatrix(t *testing.T) {
 		"suspended installation": {prepare: func(e *env) { e.override("installation", 0, object{"suspended_at": time.Now()}) },
 			status: 200, asked: true, sameJob: true},
 		"uninstalled App": {prepare: func(e *env) { e.override("installation", 404, nil) },
-			status: 503, asked: true, sameJob: true},
+			status: 200, asked: true, sameJob: true},
 		"removed from installation at GitHub": {prepare: func(e *env) { e.override("token", 422, nil) },
-			status: 503, asked: true, sameJob: true},
+			status: 200, asked: true, sameJob: true},
 		"missing system label": {body: noLabelBody, status: 200, sameJob: true},
 		"system label gone at GitHub": {prepare: func(e *env) { e.override("job", 0, object{"labels": missingLabel}) },
 			status: 200, asked: true, sameJob: true},

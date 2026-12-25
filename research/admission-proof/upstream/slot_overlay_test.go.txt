@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,9 +62,25 @@ type hub struct {
 	delay time.Duration
 	// fast is set while a webhook is delivered, which has its own deadline.
 	fast atomic.Bool
+	// down makes GitHub unavailable to the broker and the mediator.
+	down   atomic.Bool
+	failed atomic.Int64 // Requests refused while down.
+}
+
+func (g *hub) unavailable() (*http.Response, bool) {
+	if !g.down.Load() {
+		return nil, false
+	}
+	g.failed.Add(1)
+	w := httptest.NewRecorder()
+	w.WriteHeader(http.StatusBadGateway)
+	return w.Result(), true
 }
 
 func (g *hub) RoundTrip(r *http.Request) (*http.Response, error) {
+	if response, down := g.unavailable(); down {
+		return response, nil
+	}
 	// A late answer to a job read makes a refusal arrive after the launcher
 	// has stopped watching.
 	if !g.fast.Load() && strings.Contains(r.URL.Path, "/actions/jobs/") {
@@ -87,6 +104,9 @@ func (g *hub) answer(route string, out map[string]any) (int, map[string]any) {
 type readOnly struct{ hub *hub }
 
 func (g readOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if response, down := g.hub.unavailable(); down {
+		return response, nil
+	}
 	// A job reads as GitHub currently has it, so the manager never launches for
 	// one that another runner already took.
 	live := "queued"
@@ -146,6 +166,14 @@ func (a *agent) Cleanup(_ context.Context, o protocol.Owner, l protocol.Lease) (
 	defer a.mu.Unlock()
 	a.cleaned[l.Key] = true
 	return protocol.ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true}, nil
+}
+
+// Running says a started runner runs until it is cleaned up, as a real agent
+// does for a listener that survived the broker's restart.
+func (a *agent) Running(_ context.Context, _ protocol.Owner, l protocol.Lease) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Contains(a.started_, l.Key) && !a.cleaned[l.Key], nil
 }
 
 func (a *agent) started() map[int64]int {
@@ -208,6 +236,8 @@ type stack struct {
 	rec    *reconciler.Reconciler
 	log    *lines // The broker's and the manager's output.
 	labels map[int64][]string
+	// restartMediator stops the manager's only GitHub and starts a new one.
+	restartMediator func()
 }
 
 var mixed = [][]string{
@@ -308,11 +338,32 @@ func newStack(t *testing.T, o options) *stack {
 		slotFree, err = ghapi.SlotFree("http://" + b.Slot.Listen + "/slot")
 		must(t, err)
 	}
-	mediator, err := ghapi.New(ghapi.Config{AppID: 55, Owner: func(string, int64) bool { return true }, Repo: func(string) bool { return true },
-		Key: key, Transport: readOnly{s.hub}, SlotFree: slotFree})
-	must(t, err)
-	mediated := httptest.NewServer(mediator)
-	t.Cleanup(mediated.Close)
+	newMediator := func() http.Handler {
+		mediator, err := ghapi.New(ghapi.Config{AppID: 55, Owner: func(string, int64) bool { return true }, Repo: func(string) bool { return true },
+			Key: key, Transport: readOnly{s.hub}, SlotFree: slotFree})
+		must(t, err)
+		return mediator
+	}
+	mediated := httptest.NewServer(newMediator())
+	t.Cleanup(func() { mediated.Close() })
+	mediatedAddress := mediated.Listener.Addr().String()
+	s.restartMediator = func() {
+		mediated.Close()
+		var listener net.Listener
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			if listener, err = net.Listen("tcp", mediatedAddress); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("mediator address not free", err)
+			}
+		}
+		next := httptest.NewUnstartedServer(newMediator())
+		_ = next.Listener.Close()
+		next.Listener = listener
+		next.Start()
+		mediated = next
+	}
 
 	// The upstream manager, configured like deploy/etc/manager.env.example.
 	cfg := &config.Config{RunnerImage: image, RunnerNamePrefix: "gharp-", ContainerNamePrefix: namespace,

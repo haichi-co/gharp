@@ -329,3 +329,18 @@ func TestTransportConfigureBounds(t *testing.T) {
 		t.Fatal("bad token reached backend")
 	}
 }
+
+// The "running" method crosses the wire, and an agent without it, like an older
+// one, answers with an error: unknown, never "not running".
+func TestTransportRunning(t *testing.T) {
+	ctx := context.Background()
+	owner, lease := Owner{"store", 2}, transportLease()
+	client, _, _, _, _ := transportFixture(t, probingAgent{&agentBackend{}, true, nil})
+	if running, err := client.Running(ctx, owner, lease); err != nil || !running {
+		t.Fatal(running, err)
+	}
+	older, _, _, _, _ := transportFixture(t)
+	if running, err := older.Running(ctx, owner, lease); err != ErrQuarantined || running {
+		t.Fatal(running, err)
+	}
+}

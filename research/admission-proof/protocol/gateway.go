@@ -110,7 +110,7 @@ func RecoverGatewayWith(ctx context.Context, s *Store, c proof.Config, a RepoAut
 	if err != nil {
 		return nil, nil, Owner{}, err
 	}
-	recovery.settle = settle
+	recovery.settle, recovery.Log = settle, settle.Log
 	owner, err := recovery.Recover(ctx)
 	if err != nil {
 		return nil, nil, owner, err
@@ -123,8 +123,15 @@ func RecoverGatewayWith(ctx context.Context, s *Store, c proof.Config, a RepoAut
 	if err != nil {
 		return nil, nil, owner, err
 	}
-	supervisor.settle = settle
-	if held, err := s.Current(ctx); err == nil && held != nil && held.Phase == Quarantined && settle.Settler != nil {
+	supervisor.settle, supervisor.Log = settle, settle.Log
+	held, err := s.Current(ctx)
+	switch {
+	case err != nil || held == nil:
+	case held.Phase == Running:
+		// Recover took it over.
+		supervisor.adopted = held.Key
+		go supervisor.watch(gate, owner, held.Key)
+	case held.Phase == Quarantined && settle.Settler != nil:
 		go supervisor.redrain(owner, held.Key, timing.PollInterval)
 	}
 	return gate, supervisor, owner, nil
@@ -628,7 +635,8 @@ func (g *DurableGateway) lifecycle(ctx context.Context, e gatewayEvent) int {
 				markDemand(st, e.Job.ID, "assigned-elsewhere", g.now())
 			}
 		}
-		if l == nil || l.Key.Epoch != g.owner.Epoch {
+		// A lease an earlier owner left draining is not this one's to judge.
+		if l == nil || l.Key.Epoch != g.owner.Epoch && l.Phase == Quarantined {
 			return nil
 		}
 

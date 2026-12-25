@@ -47,6 +47,9 @@ type Settler interface {
 type Settlement struct {
 	Settler Settler
 	Grace   time.Duration
+	// Log, if set, is the Log of both supervisors. It is set before either
+	// starts a goroutine.
+	Log func(format string, args ...any)
 }
 
 type Supervisor struct {
@@ -64,6 +67,9 @@ type Supervisor struct {
 	// removed marks leases whose cleanup succeeded, so nothing of theirs runs.
 	// Guarded by cleanup.
 	removed map[Key]bool
+	// adopted is the running lease taken over from an earlier owner. It is set
+	// before any goroutine of this supervisor starts.
+	adopted Key
 	flight  *inflight
 	// Log receives one line for each refused launch and retired name. It never
 	// gets a token. Nil discards them.
@@ -116,6 +122,61 @@ func (s *Supervisor) settled(ctx context.Context, owner Owner, l Lease, p ExitPr
 	return p, true
 }
 
+// Prober is an Agent that can say whether a lease's listener still runs. false
+// with a nil error means it clearly does not; an error means unknown.
+type Prober interface {
+	Running(context.Context, Owner, Lease) (bool, error)
+}
+
+// takeOver decides what becomes of a lease that may be running a job when a new
+// owner finds it. A listener the agent confirms keeps running under this owner,
+// with the time it has used; one that is clearly gone is drained. While the
+// agent cannot tell, nothing changes and the successor does not start.
+func (s *Supervisor) takeOver(ctx context.Context, owner Owner) (bool, error) {
+	var l Lease
+	ask := false
+	if err := s.Store.change(ctx, &owner, func(st *state) error {
+		if st.Held == nil {
+			return nil
+		}
+		l = *st.Held
+		r := st.Receipts[l.Receipt.JobID]
+		// A timeout for want of a job may have been about to be withdrawn.
+		ask = l.Phase == StartRequested || l.Phase == Running ||
+			r.Drain == "assignment-timeout" && r.ActualJobID == 0 && !r.StartedAt.IsZero()
+		return nil
+	}); err != nil || !ask {
+		return false, err
+	}
+	running := false
+	if prober, ok := s.Agent.(Prober); ok {
+		var err error
+		if running, err = prober.Running(ctx, owner, l); err != nil {
+			s.logf("lease kept: job=%d the agent cannot tell whether its runner runs", l.Receipt.JobID)
+			return false, ErrQuarantined
+		}
+	}
+	err := s.Store.change(ctx, &owner, func(st *state) error {
+		current, err := held(st, l.Key)
+		if err != nil {
+			return err
+		}
+		if !running {
+			requestDrain(st, "recovery")
+			return nil
+		}
+		r := st.Receipts[l.Receipt.JobID]
+		current.Phase, r.Drain = Running, ""
+		st.Receipts[l.Receipt.JobID] = r
+		return nil
+	})
+	if err == nil && running {
+		s.adopted = l.Key
+		s.logf("lease taken over: job=%d request=%s its runner is still running", l.Receipt.JobID, l.Key.RequestID)
+	}
+	return running, err
+}
+
 // redrain keeps draining a lease left quarantined by an earlier process, which
 // no watcher owns, until it retires or is replaced.
 func (s *Supervisor) redrain(owner Owner, key Key, every time.Duration) {
@@ -151,7 +212,13 @@ func (s *Supervisor) Recover(ctx context.Context) (Owner, error) {
 	if err = s.Store.AckFence(ctx, owner, p); err != nil {
 		return owner, err
 	}
+	adopted := false
 	if l != nil {
+		if adopted, err = s.takeOver(ctx, owner); err != nil {
+			return owner, err
+		}
+	}
+	if l != nil && !adopted {
 		// A lease only waiting for GitHub to confirm the registration facts may
 		// need several attempts across the grace; the caller starts them (see
 		// RecoverGatewayWith). Any other failure, such as a cleanup error or an
@@ -221,7 +288,8 @@ func (s *Supervisor) Reconcile(ctx context.Context, owner Owner, key Key, hintJo
 }
 
 // The worker belongs to the lease, independent of the command and webhook
-// contexts. A successor fences and drains instead of resuming old effects.
+// contexts. A successor never resumes old launch effects: it watches a lease it
+// takes over and drains any other.
 func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 	ticker := time.NewTicker(gate.timing.PollInterval)
 	defer ticker.Stop()
@@ -231,6 +299,7 @@ func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 	wake := gate.subscribe()
 	var last, origin time.Time
 	attempted := false
+	unread := 0
 	for {
 		poll, due := false, false
 		select {
@@ -310,8 +379,19 @@ func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 		alarm = deadline.C
 		if poll || overdue && due {
 			read, stop := context.WithTimeout(context.Background(), min(remaining, s.Timeout))
-			_ = gate.Reconcile(read, owner, key, 0)
+			readErr := gate.Reconcile(read, owner, key, 0)
 			stop()
+			switch {
+			case readErr == ErrStore:
+				// Logged at the first failure and then every sixth.
+				if unread%6 == 0 {
+					s.logf("lease kept: request=%s no clear answer from GitHub (%d reads in a row); next time limit in %s", key.RequestID, unread+1, remaining.Round(time.Second))
+				}
+				unread++
+			case readErr == nil && unread > 0:
+				s.logf("lease read again: request=%s after %d failed reads", key.RequestID, unread)
+				unread = 0
+			}
 			if overdue {
 				gate.timeoutIfIdle(context.Background(), owner, key)
 			}
@@ -408,7 +488,8 @@ func (s *Supervisor) launch(ctx context.Context, owner Owner, jobID int64, lease
 		return s.fail(ctx, owner, key, err)
 	}
 	if durable {
-		if err = gate.Reconcile(ctx, owner, key, 0); err != nil && err != ErrPhase {
+		// The job runs by now, so an unclear read is left to the watcher.
+		if err = gate.Reconcile(ctx, owner, key, 0); err != nil && err != ErrPhase && err != ErrStore {
 			return err
 		}
 		return nil
@@ -452,7 +533,7 @@ func (s *Supervisor) attempt(ctx context.Context, owner Owner, expected *Key, re
 			}
 			return nil
 		}
-		if st.AckEpoch != owner.Epoch || requireIntent && (l.Key.Epoch != owner.Epoch || st.Receipts[l.Receipt.JobID].Drain == "") {
+		if st.AckEpoch != owner.Epoch || requireIntent && (l.Key.Epoch != owner.Epoch && l.Key != s.adopted || st.Receipts[l.Receipt.JobID].Drain == "") {
 			return ErrQuarantined
 		}
 		requestDrain(st, "explicit")
@@ -464,7 +545,7 @@ func (s *Supervisor) attempt(ctx context.Context, owner Owner, expected *Key, re
 	// A runner that timed out unassigned is asked about once more, directly
 	// before each removal attempt until one succeeds, in case GitHub has given it
 	// a job meanwhile.
-	if gate, ok := s.Authority.(*DurableGateway); ok && !s.removed[l.Key] && l.Key.Epoch == owner.Epoch && gate.asksBusy() {
+	if gate, ok := s.Authority.(*DurableGateway); ok && !s.removed[l.Key] && (l.Key.Epoch == owner.Epoch || l.Key == s.adopted) && gate.asksBusy() {
 		kept, err := s.keepBusy(ctx, gate, owner, *l)
 		if err != nil || kept {
 			return false, ErrQuarantined

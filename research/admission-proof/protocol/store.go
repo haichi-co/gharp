@@ -32,6 +32,9 @@ var (
 	// ErrRefused is a backend's proof that the daemon answered a launch call
 	// with an error and that nothing ran. Only the durable agent reads it.
 	ErrRefused = errors.New("start refused, nothing ran")
+	// ErrScopeLost is a clear answer that the App no longer has access to the
+	// repository. Every other failure to read it is only unknown.
+	ErrScopeLost = errors.New("repository access is gone")
 	// ErrRetired refuses a runner name the manager was already told is gone.
 	ErrRetired = errors.New("runner name is retired")
 	// ErrRetiredFull refuses new reservations and retirements rather than
@@ -443,7 +446,9 @@ func (s *Store) Acquire(ctx context.Context) (Owner, error) {
 		st.Epoch++
 		st.AckEpoch = 0
 		st.NoUntrackedWork = false
-		if st.Held != nil {
+		// A lease that may be running a job is left for the successor to take
+		// over or drain, once it has asked the agent (see takeOver).
+		if st.Held != nil && st.Held.Phase != StartRequested && st.Held.Phase != Running {
 			requestDrain(st, "recovery")
 		}
 		owner = Owner{s.id, st.Epoch}
