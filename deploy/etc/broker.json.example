@@ -6,6 +6,7 @@
   "namespace": "gharp-pilot-",
   "image": "ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3",
   "labels": ["self-hosted", "linux", "ubuntu", "gharp", "trusted"],
+  "slot": { "listen": "127.0.0.1:8446" },
   "webhook": { "listen": "127.0.0.1:8080", "manager": "http://127.0.0.1:9000" },
   "command": {
     "listen": "127.0.0.1:8443",

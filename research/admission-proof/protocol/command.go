@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -117,15 +119,41 @@ func NewCommandAdapter(s *Supervisor, namespace string) (*CommandAdapter, error)
 func (a *CommandAdapter) Launch(ctx context.Context, o Owner, q proof.LaunchRequest, leaseID, requestID string) error {
 	job, err := proof.JobIDFromName(a.namespace, q.RunnerName)
 	if err != nil || q.RunnerName != q.ContainerName {
+		// The name is not ours, so it is not repeated in the log.
+		a.supervisor.logf("launch refused: reason=runner name is not in gharp's format")
 		return ErrQuarantined
 	}
-	receipt, err := a.supervisor.Store.Receipt(ctx, job)
+	// From here until return, the reconciler answers "present" for this name.
+	defer a.supervisor.flight.add(q.RunnerName)()
+	why, err := a.launch(ctx, o, job, q, leaseID, requestID)
 	if err != nil {
-		return err
+		a.supervisor.logf("launch refused or failed: job=%d runner=%s reason=%s", job, q.RunnerName, cmp.Or(why, err.Error()))
+	}
+	return err
+}
+
+func (a *CommandAdapter) launch(ctx context.Context, o Owner, job int64, q proof.LaunchRequest, leaseID, requestID string) (why string, _ error) {
+	// Refuse a retired name before asking GitHub anything, so the launcher is
+	// still watching and the manager drops its row at once.
+	retired, err := a.supervisor.Store.retired(ctx, q.RunnerName)
+	if err != nil {
+		return "", err
+	}
+	if retired {
+		return "", ErrRetired
+	}
+	receipt, state, lifecycle, err := a.supervisor.Store.admission(ctx, job)
+	if err != nil {
+		return "the broker has not admitted this job", err
+	}
+	// A receipt never returns to "admitted", so no GitHub read is needed, and the
+	// refusal arrives while the launcher is still watching.
+	if state != "admitted" {
+		return fmt.Sprintf("job cannot launch again: receipt is %s, job is %s", state, cmp.Or(lifecycle, "queued")), ErrReplay
 	}
 	labels, err := LabelDigest(strings.Split(q.Labels, ","))
 	if err != nil || labels != receipt.LabelsDigest || q.Image != receipt.Image || q.RepoURL != "https://github.com/"+receipt.Identity.FullName {
-		return ErrQuarantined
+		return "repository, labels or image differ from the admitted job", ErrQuarantined
 	}
-	return a.supervisor.launch(ctx, o, job, leaseID, requestID, &LaunchManifest{a.namespace, q})
+	return "", a.supervisor.launch(ctx, o, job, leaseID, requestID, &LaunchManifest{a.namespace, q})
 }

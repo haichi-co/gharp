@@ -45,7 +45,12 @@ type Config struct {
 	} `json:"webhook"`
 	Command    Endpoint `json:"command"`
 	Reconciler Endpoint `json:"reconciler"`
-	Agent      struct {
+	// Slot, when set, serves GET /slot on a loopback address: "held" or "free",
+	// and nothing else. The mediator asks it before the manager dispatches.
+	Slot struct {
+		Listen string `json:"listen"`
+	} `json:"slot"`
+	Agent struct {
 		URL string `json:"url"`
 		TLS TLS    `json:"tls"`
 	} `json:"agent"`

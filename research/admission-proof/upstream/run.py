@@ -20,6 +20,8 @@ OVERLAYS = {
     "launcher_overlay_test.go.txt": "internal/runner/gharp_proof_test.go",
     "reconciler_overlay_test.go.txt": "internal/reconciler/gharp_proof_test.go",
     "mediator_overlay_test.go.txt": "internal/reconciler/gharp_mediator_test.go",
+    # The whole chain with the real manager: queued jobs on one slot (#106).
+    "slot_overlay_test.go.txt": "internal/gharpslot/slot_test.go",
 }
 
 
@@ -66,6 +68,7 @@ def main():
         for source, target in OVERLAYS.items():
             destination = checkout / target
             assert not destination.exists()
+            destination.parent.mkdir(exist_ok=True)
             shutil.copyfile(Path(__file__).parent / source, destination)
         run([args.go, "mod", "edit", "-require=gharp.local/admissionproof@v0.0.0", f"-replace=gharp.local/admissionproof={MODULE}"], checkout)
         command = [args.go, "test", "-count=1", "-timeout=90s"]
@@ -83,6 +86,13 @@ def main():
             reconcile_command += ["-run", "^TestProof(Constrained|Mediator)"]
         reconcile_command.append("./internal/reconciler")
         run(reconcile_command, checkout)
+        # Real launch and settlement waits, so it needs longer than the rest.
+        # Windows has no POSIX shell for the measurement wrapper or shim names.
+        if os.name != "nt":
+            slot_command = [args.go, "test", "-count=1", "-timeout=400s"]
+            if args.race:
+                slot_command.append("-race")
+            run(slot_command + ["./internal/gharpslot"], checkout)
         changed = run(["git", "diff", "--name-only"], checkout, capture=True).splitlines()
         assert set(changed) <= {"go.mod", "go.sum"}, changed
         print(json.dumps({"upstream_commit": PIN, "production_source_changed": False, "race": args.race, "overlay_files": list(OVERLAYS.values())}))

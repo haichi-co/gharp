@@ -68,6 +68,8 @@ func Provision(ctx context.Context, c Config) error {
 type Broker struct {
 	// Webhook, Command and Reconciler are the bound addresses.
 	Webhook, Command, Reconciler net.Addr
+	// Slot is nil unless the configuration names a slot listener.
+	Slot net.Addr
 	// Failed reports a listener that stopped on its own.
 	Failed  <-chan error
 	servers []*http.Server // In shutdown order: ingress first.
@@ -157,7 +159,11 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 		return abort("another instance holds the store")
 	}
 	// Nothing is accepted until Serve.
-	for _, address := range []string{c.Webhook.Listen, c.Command.Listen, c.Reconciler.Listen} {
+	addresses := []string{c.Webhook.Listen, c.Command.Listen, c.Reconciler.Listen}
+	if c.Slot.Listen != "" {
+		addresses = append(addresses, c.Slot.Listen)
+	}
+	for _, address := range addresses {
 		l, listenErr := ghapi.Listen(address)
 		if listenErr != nil {
 			err = listenErr
@@ -185,6 +191,12 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if err = gate.ReplacePolicy(ctx, allowlist.Policy()); err != nil {
 		return abort("allowlist policy")
 	}
+	logs := o.Log
+	if logs == nil {
+		logs = io.Discard
+	}
+	errorLog := log.New(logs, "gharp-broker: ", log.LstdFlags)
+	supervisor.Log = errorLog.Printf
 	launcher, err := protocol.NewCommandAdapter(supervisor, c.Namespace)
 	if err != nil {
 		return abort("command adapter")
@@ -205,14 +217,14 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	if err != nil {
 		return abort("manager URL")
 	}
-	logs := o.Log
-	if logs == nil {
-		logs = io.Discard
-	}
-	errorLog := log.New(logs, "gharp-broker: ", log.LstdFlags)
 	ingress := &http.Server{Handler: gate.Handler(forwarder(manager, errorLog)), ReadHeaderTimeout: forwardTimeout,
 		ReadTimeout: forwardTimeout, WriteTimeout: serverTimeout, IdleTimeout: forwardTimeout, MaxHeaderBytes: 16 << 10}
 	b.servers = []*http.Server{ingress, commandServer, reconcilerServer}
+	if c.Slot.Listen != "" {
+		b.servers = append(b.servers, &http.Server{Handler: slotHandler(b.store), ReadHeaderTimeout: forwardTimeout,
+			ReadTimeout: forwardTimeout, WriteTimeout: forwardTimeout, IdleTimeout: forwardTimeout, MaxHeaderBytes: 4 << 10})
+		b.Slot = listeners[3].Addr()
+	}
 	failed := make(chan error, len(b.servers))
 	b.Failed = failed
 	b.Webhook, b.Command, b.Reconciler = listeners[0].Addr(), listeners[1].Addr(), listeners[2].Addr()
@@ -231,6 +243,29 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 		}()
 	}
 	return b, nil
+}
+
+// slotHandler says only whether the one runner slot is taken. A journal it
+// cannot read is an error, which the mediator treats as held.
+func slotHandler(store *protocol.Store) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/slot" {
+			http.NotFound(w, r)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		lease, err := store.Current(ctx)
+		if err != nil {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		answer := "free"
+		if lease != nil {
+			answer = "held"
+		}
+		_, _ = io.WriteString(w, answer)
+	})
 }
 
 // forwarder sends the admitted request, body unchanged, to the manager once. It

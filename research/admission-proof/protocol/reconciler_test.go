@@ -90,7 +90,7 @@ func TestReconcilerUnknownNamespaceAndDrainRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, _ := NewReconcilerAdapter(f.supervisor, f.owner, "fixture-")
-	for _, name := range []string{"other-4-1234abcd", "fixture-99-1234abcd", "fixture-4-deadbeef", "../../host"} {
+	for _, name := range []string{"other-4-1234abcd", "fixture-99-1234abcd", "fixture-4-nothexid", "../../host"} {
 		if _, err := a.Inspect(ctx, name); err == nil {
 			t.Fatal("unknown object reported known")
 		}

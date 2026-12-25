@@ -61,13 +61,23 @@ type Supervisor struct {
 	// absent is when each lease's runner was first confirmed absent. It lives
 	// in memory only, so a restart restarts the grace. Guarded by cleanup.
 	absent map[Key]time.Time
+	flight *inflight
+	// Log receives one line for each refused launch and retired name. It never
+	// gets a token. Nil discards them.
+	Log func(format string, args ...any)
+}
+
+func (s *Supervisor) logf(format string, args ...any) {
+	if s.Log != nil {
+		s.Log(format, args...)
+	}
 }
 
 func NewSupervisor(store *Store, authority Authority, issuer Issuer, agent Agent, now func() time.Time, timeout time.Duration) (*Supervisor, error) {
 	if store == nil || authority == nil || issuer == nil || agent == nil || now == nil || timeout <= 0 {
 		return nil, ErrStore
 	}
-	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex), absent: map[Key]time.Time{}}, nil
+	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex), flight: new(inflight), absent: map[Key]time.Time{}}, nil
 }
 
 // settled completes an exit proof whose only missing facts are the two
@@ -309,6 +319,7 @@ func (s *Supervisor) launch(ctx context.Context, owner Owner, jobID int64, lease
 	}
 	check, err := s.demandPermit(ctx, r)
 	if err != nil {
+		s.logf("launch refused: job=%d reason=job not admitted for launch: %v", jobID, err)
 		return ErrQuarantined
 	}
 	l, err := s.Store.reserveChecked(ctx, owner, jobID, leaseID, requestID, manifest, s.Now(), check)

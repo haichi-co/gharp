@@ -32,6 +32,11 @@ var (
 	// ErrRefused is a backend's proof that the daemon answered a launch call
 	// with an error and that nothing ran. Only the durable agent reads it.
 	ErrRefused = errors.New("start refused, nothing ran")
+	// ErrRetired refuses a runner name the manager was already told is gone.
+	ErrRetired = errors.New("runner name is retired")
+	// ErrRetiredFull refuses new reservations and retirements rather than
+	// forget a retired name.
+	ErrRetiredFull = errors.New("retired runner name list is full")
 )
 
 type Phase string
@@ -90,6 +95,9 @@ type state struct {
 	Held            *Lease
 	Gateway         *gatewayState `json:",omitempty"`
 	Agent           *agentState   `json:",omitempty"`
+	// Retired maps a runner name that never held a lease, and was answered
+	// "gone", to its job. See retire.go.
+	Retired map[string]int64 `json:",omitempty"`
 }
 type FenceProof struct {
 	Owner                              Owner
@@ -123,7 +131,7 @@ func validate(st *state) bool {
 	if !validAgentState(st) || !validateAssignments(st) {
 		return false
 	}
-	if !validGatewayState(st.Gateway) {
+	if !validGatewayState(st.Gateway) || !validRetired(st) {
 		return false
 	}
 	if st.Receipts == nil || st.Epoch > math.MaxInt64 || st.AckEpoch > st.Epoch {
@@ -334,7 +342,7 @@ func (s *Store) valid(st *state) bool {
 		return false
 	}
 	if s.schema == 1 && (st.Epoch != 0 || st.AckEpoch != 0 || st.NoUntrackedWork ||
-		st.Held != nil || st.Gateway != nil || len(st.Receipts) != 0 || len(st.Assignments) != 0) {
+		st.Held != nil || st.Gateway != nil || len(st.Retired) != 0 || len(st.Receipts) != 0 || len(st.Assignments) != 0) {
 		return false
 	}
 	for _, r := range st.Receipts {
@@ -397,6 +405,8 @@ func (s *Store) change(ctx context.Context, owner *Owner, fn func(*state) error)
 	if err = fn(&st); err != nil {
 		return err
 	}
+	// Whatever this transaction did, drop the names it made impossible to launch.
+	pruneRetired(&st)
 	if !s.valid(&st) {
 		return ErrStore
 	}
@@ -517,6 +527,17 @@ func (s *Store) reserveChecked(ctx context.Context, owner Owner, jobID int64, le
 		}
 		if manifest != nil && !validLaunchManifest(r.Receipt, *manifest) {
 			return ErrQuarantined
+		}
+		// The same transaction that would reserve decides this, so a name is
+		// either retired or leased, never both.
+		pruneRetired(st)
+		if manifest != nil {
+			if _, retired := st.Retired[manifest.Request.RunnerName]; retired {
+				return ErrRetired
+			}
+		}
+		if len(st.Retired) >= maxRetired {
+			return ErrRetiredFull
 		}
 		if st.Held != nil {
 			return ErrBusy
