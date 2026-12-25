@@ -170,8 +170,11 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 		send(200, map[string]any{"slug": "gharp-test"})
 		return
 	case path == "/app/installations":
-		send(200, append([]any{map[string]any{"id": 5, "app_id": 1, "account": map[string]any{"login": "acme", "id": 9, "type": "Organization"},
-			"suspended_at": nil, "permissions": map[string]string{"actions": f.write}}}, f.strangers...))
+		all := append(append([]any{}, f.strangers...), []any{map[string]any{"id": 5, "app_id": 1, "account": map[string]any{"login": "acme", "id": 9, "type": "Organization"},
+			"suspended_at": nil, "permissions": map[string]string{"actions": f.write}}}...)
+		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
+		first := min(max(page-1, 0)*pageSize, len(all))
+		send(200, all[first:min(first+pageSize, len(all))])
 		return
 	case path == "/app/installations/5/access_tokens":
 		var body struct {
@@ -722,8 +725,12 @@ func TestRefusedWritePausesTheRepository(t *testing.T) {
 // installation whose owner is not allowlisted.
 func TestForeignInstallationIsIgnored(t *testing.T) {
 	h := newHarness(t, move)
-	h.fake.strangers = []any{map[string]any{"id": 6, "app_id": 1, "account": map[string]any{"login": "stranger", "id": 8, "type": "Organization"},
-		"suspended_at": nil, "permissions": map[string]string{"actions": "write"}}}
+	// More of them than ten pages hold, all listed before ours.
+	for i := range 1100 {
+		h.fake.strangers = append(h.fake.strangers, map[string]any{"id": 100 + i, "app_id": 1,
+			"account":      map[string]any{"login": fmt.Sprint("stranger-", i), "id": 1000 + i, "type": "Organization"},
+			"suspended_at": nil, "permissions": map[string]string{"actions": "write"}})
+	}
 	h.add(1, &job{Name: "build"})
 	h.cycle(time.Hour)
 	h.settle()
