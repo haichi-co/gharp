@@ -115,6 +115,9 @@ func RecoverGatewayWith(ctx context.Context, s *Store, c proof.Config, a RepoAut
 		return nil, nil, Owner{}, err
 	}
 	recovery.settle, recovery.Log = settle, settle.Log
+	if now != nil {
+		s.setClock(now)
+	}
 	owner, err := recovery.Recover(ctx)
 	if err != nil {
 		return nil, nil, owner, err
@@ -162,6 +165,7 @@ func NewDurableGateway(ctx context.Context, s *Store, o Owner, c proof.Config, a
 	}{c.AppID, c.Namespace, c.Image, labels, c.MaxSnapshotAge, timing, "v2-repository-ephemeral"})
 	sum := sha256.Sum256(pin)
 	configDigest := hex.EncodeToString(sum[:])
+	s.setClock(now)
 	err = s.change(ctx, &o, func(st *state) error {
 		if st.Gateway == nil {
 			st.Gateway = &gatewayState{ConfigDigest: configDigest, Deliveries: map[string]gatewayDelivery{}, Ingress: map[string]string{}}
@@ -169,6 +173,7 @@ func NewDurableGateway(ctx context.Context, s *Store, o Owner, c proof.Config, a
 		if st.Gateway.ConfigDigest != configDigest {
 			return ErrStore
 		}
+		dropUnmatchedIngress(st.Gateway)
 		return nil
 	})
 	if err != nil {
@@ -444,7 +449,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 			return nil
 		}
 		status = deliveryStatus(gate, delivery, hash, semantic)
-		if status != http.StatusConflict {
+		if status != http.StatusConflict && hasBody(gate, hash) {
 			gate.Ingress[delivery] = hash
 		}
 		if status == 0 && queued {
@@ -543,6 +548,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 					// A verified alternate without a queue has no upstream row.
 					// Deduplicate its observation without inventing a receipt.
 					if actual.JobID != 0 {
+						gate.Ingress[delivery] = hash
 						gate.Deliveries[delivery] = gatewayDelivery{Digest: hash, Semantic: semantic, Status: "observed", Kind: action, Epoch: g.owner.Epoch, JobID: jobID}
 					}
 					return nil
@@ -562,6 +568,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 		}
 
 		// Commit intent before forwarding any signed bytes.
+		gate.Ingress[delivery] = hash
 		gate.Deliveries[delivery] = gatewayDelivery{
 			Digest: hash, Semantic: semantic, Status: "pending", Kind: action, Epoch: g.owner.Epoch, JobID: jobID,
 		}
