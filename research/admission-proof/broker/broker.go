@@ -197,6 +197,7 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 	}
 	errorLog := log.New(logs, "gharp-broker: ", log.LstdFlags)
 	supervisor.Log = errorLog.Printf
+	gate.Log = errorLog.Printf
 	launcher, err := protocol.NewCommandAdapter(supervisor, c.Namespace)
 	if err != nil {
 		return abort("command adapter")
