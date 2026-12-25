@@ -395,7 +395,7 @@ systemctl is-active gharp-broker gharp-ghapi
 
 Keep the Doppler copy current (non-secret): `doppler secrets set GHARP_ALLOWLIST "$(cat /etc/gharp/allowlist.json)" --project haichi-co --config prd`.
 
-Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start, which [takes over a running job](#restarts-and-github-outages-while-a-job-runs)); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones; the script is idempotent), start it. Then run a test job with `runs-on: [gharp, linux]`. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
+Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start, which [takes over a running job](#restarts-and-github-outages-while-a-job-runs)); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones, keeping `:User` on personal accounts, which an omitted suffix would overwrite; the script is idempotent), start it. Then run a test job with `runs-on: [gharp, linux]`. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
 
 ### Personal accounts
 
@@ -420,7 +420,7 @@ The first admits every private repository the installation covers, the second on
 - A repository transferred away, made public or removed from the installation, or an account converted to an organization, stops being served.
 - The workflows need the same `runs-on` line, and the App the same permissions, accepted on that account.
 
-**Upgrading and rolling back.** Existing allowlists and journals are read unchanged. Upgrade the broker, mediator and agent binaries and `seed-manager.py` together, then add the entry. Once a user's job has been admitted, or a `users` entry or `ownerType` installed, an earlier broker refuses the journal and an earlier broker or mediator refuses the file: to roll back, first remove the entries, then [replace the journals](#replacing-the-journals) if the old broker still refuses.
+**Upgrading and rolling back.** Existing allowlists and journals are read unchanged. Upgrade the broker, mediator and agent binaries and `seed-manager.py` together, then add the entry. An earlier broker or mediator refuses a file with `users` or `ownerType`, so remove those first. Once a user's job has been admitted, both the broker journal and the agent journal record it and earlier binaries refuse them. The agent journal is never pruned, so this does not wear off: to roll back after that, [replace all the journals](#replacing-the-journals) together.
 
 ## Remove an organization or repository
 
@@ -640,6 +640,8 @@ Keep `agent.db.daemon` and `agent.db.network` in place. Check the two paths agai
 ## Rollback
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
+
+**Before installing a binary from before [personal accounts](#personal-accounts)**, once a user's job has been admitted: the broker and agent journals both record it and older binaries refuse them. Remove the `users` and `ownerType` entries and [replace all the journals](#replacing-the-journals).
 
 **Before installing an older agent** (from before issue #99): install the image it was deployed with at the same time. The older agent runs the newer image, but the digest is pinned in both journals, so changing it back needs new journals (see [Upgrading](#job-labels)).
 

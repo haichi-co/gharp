@@ -88,20 +88,28 @@ func (a Allowlist) validate() error {
 		seen[key] = true
 		return !bad
 	}
+	// One login is one kind of account, so no two entries may say otherwise.
+	kinds := map[string]bool{}
+	consistent := func(login string, user bool) bool {
+		login = strings.ToLower(login)
+		was, known := kinds[login]
+		kinds[login] = user
+		return !known || was == user
+	}
 	for _, o := range a.Orgs {
-		if !add(o.Name, o.ID, orgName.MatchString(o.Name)) {
+		if !consistent(o.Name, false) || !add(o.Name, o.ID, orgName.MatchString(o.Name)) {
 			return errAllowlist
 		}
 	}
 	for _, u := range a.Users {
-		if !add(u.Name, u.ID, u.ID > 0 && orgName.MatchString(u.Name)) {
+		if !consistent(u.Name, true) || !add(u.Name, u.ID, u.ID > 0 && orgName.MatchString(u.Name)) {
 			return errAllowlist
 		}
 	}
 	for _, r := range a.Repos {
 		owner, name, _ := strings.Cut(r.FullName, "/")
 		kind := r.personal() || (r.OwnerType == "" || r.OwnerType == "Organization") && r.OwnerID == 0
-		if !add(r.FullName, r.ID, kind && orgName.MatchString(owner) && repoName.MatchString(name) && name != "." && name != "..") {
+		if !consistent(owner, r.personal()) || !add(r.FullName, r.ID, kind && orgName.MatchString(owner) && repoName.MatchString(name) && name != "." && name != "..") {
 			return errAllowlist
 		}
 	}
