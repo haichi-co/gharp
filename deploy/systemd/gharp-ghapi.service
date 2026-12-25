@@ -1,4 +1,6 @@
 # GitHub API mediator: the only holder of the App key for the manager's reads.
+# It also runs the fallback timer, whose only writes are cancelling and re-running
+# an overdue run (/etc/gharp/fallback.toml); no HTTP route reaches them.
 # Read-only fence: forwards reads for allowlisted repositories, refuses deletes.
 # It reads the broker's own allowlist.json once at start (#60): one edit, then
 # restart gharp-broker and gharp-ghapi.
@@ -16,7 +18,9 @@ User=gharp-ghapi
 Group=gharp-ghapi
 # %d is this unit's credentials directory; the key is copied there as 0400.
 LoadCredential=app.pem:/etc/gharp/secrets/app.pem
-ExecStart=/opt/gharp/bin/gharp-ghapi -allowlist /etc/gharp/allowlist.json -listen 127.0.0.1:8081 -key-file %d/app.pem
+ExecStart=/opt/gharp/bin/gharp-ghapi -allowlist /etc/gharp/allowlist.json -listen 127.0.0.1:8081 -key-file %d/app.pem -fallback-config /etc/gharp/fallback.toml -fallback-state /var/lib/gharp-ghapi/fallback.db
+StateDirectory=gharp-ghapi
+StateDirectoryMode=0700
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=20s

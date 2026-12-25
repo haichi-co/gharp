@@ -11,6 +11,7 @@ This is an independent project, not affiliated with upstream gharp. It uses upst
 - Initial organizations: haichi-co, attention-spa and dhdarchive.
 - One ephemeral job runner at a time globally; zero idle job runners.
 - Job labels: `linux` or `ubuntu`, plus `self-hosted` or `gharp`, in any case; `trusted` optional; anything else is refused ([runbook](docs/runbook.md#job-labels)).
+- A job that waits too long (60 minutes by default) is moved to GitHub's runners, adjustable per organization and repository ([runbook](docs/runbook.md#fallback-jobs-that-wait-too-long)).
 - Keep credentials out of Git; use Doppler.
 - Prefer pinned [upstream](https://github.com/muhac/actions-runner-pool) images and deployment configuration over maintaining a fork.
 

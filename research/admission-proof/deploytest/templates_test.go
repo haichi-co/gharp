@@ -11,9 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gharp.local/admissionproof/agentd"
 	"gharp.local/admissionproof/broker"
+	"gharp.local/admissionproof/fallback"
 	"gharp.local/admissionproof/ghrepo"
 	"gharp.local/admissionproof/protocol"
 )
@@ -255,6 +257,24 @@ func TestDeploymentScriptsExecutable(t *testing.T) {
 		}
 		if info.Mode().Perm()&0o111 != 0o111 {
 			t.Errorf("%s must be executable, got %v", name, info.Mode())
+		}
+	}
+}
+
+// The shipped fallback config parses, changes nothing until dry_run is turned
+// off, and the unit that loads it keeps its state.
+func TestFallbackExampleIsSafe(t *testing.T) {
+	c, err := fallback.Parse([]byte(read(t, "etc/fallback.toml.example")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rule := c.For("any/repo"); !c.DryRun || rule.Wait != time.Hour || rule.Action != fallback.ActionGitHub {
+		t.Errorf("dry_run %v, %+v", c.DryRun, rule)
+	}
+	unit := read(t, "systemd/gharp-ghapi.service")
+	for _, want := range []string{"-fallback-config /etc/gharp/fallback.toml ", "-fallback-state /var/lib/gharp-ghapi/fallback.db", "\nStateDirectory=gharp-ghapi\n"} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("gharp-ghapi.service lacks %q", want)
 		}
 	}
 }
