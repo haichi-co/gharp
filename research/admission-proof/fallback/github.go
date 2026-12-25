@@ -19,6 +19,8 @@ import (
 const (
 	pageSize  = 100
 	pageLimit = 10
+	// Anyone may install the App, so ours can be listed after many others.
+	installationPageLimit = 100
 	// How long the list of installations and repositories is reused.
 	discoveryAge = 15 * time.Minute
 )
@@ -165,7 +167,12 @@ func (c *client) repositories(ctx context.Context) ([]repository, error) {
 	policy := c.allowlist.Policy()
 	out := []repository{}
 	var partial []error
-	for page := 1; page <= pageLimit; page++ {
+	for page := 1; ; page++ {
+		// A cut-off list could hide an allowlisted installation, and its
+		// unfinished moves would be abandoned.
+		if page > installationPageLimit {
+			return nil, errGitHub
+		}
 		jwt, err := c.app.JWT()
 		if err != nil {
 			return nil, errGitHub
