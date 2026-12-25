@@ -313,6 +313,8 @@ If the container is stopped or gone, the lease is drained and settled as usual. 
 
 A job is served when its `runs-on` names `linux` or `ubuntu`, plus `self-hosted` or `gharp`, in any letter case. `trusted` is accepted and never required. Any other label refuses the job, including `ubuntu-latest`, `x64` and `host`.
 
+**If the repository or its organization has another native self-hosted Linux runner, `runs-on` must include `gharp`**, as in `[self-hosted, linux, gharp]`. That runner also matches `[self-hosted, linux]` and would take the job.
+
 Every runner registers with all five: `self-hosted`, `linux`, `ubuntu`, `gharp`, `trusted`. GitHub, not gharp, then picks which queued job a runner takes, and it can give it any job whose labels are a subset of the five, including one gharp would not have started a runner for (`runs-on: [linux]` alone, say) in the same repository. See [When GitHub gives a runner to another job](#when-github-gives-a-runner-to-another-job).
 
 The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the literal in `RUNNER_COMMAND` must all carry exactly it.
@@ -576,7 +578,19 @@ A job that fills the filesystem fails with `No space left on device`. Check `df 
 
 ## Coexistence with the existing OCI runners
 
-gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
+gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Where the repository or its organization has another native self-hosted Linux runner, that is not enough: use `[self-hosted, linux, gharp]`, or the other runner takes the job. Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
+
+## Journal history
+
+The broker journal is capped at 8 MiB and refuses every change beyond that. A finished job's receipt, assignment and deliveries are dropped 7 days after the last recorded change to it, or after its launch ended (issue #115). GitHub redelivers webhooks for 3 days, queues a self-hosted job for at most 24 hours and runs it for at most 5 days, so a later replay finds no queued job and starts nothing. Kept longer: the held lease, admitted jobs, deliveries still pending or waiting for a retry, the jobs linked to any of these, and installation removals.
+
+The journal therefore holds about a week of jobs: in a test, about 5,400 finished jobs without a launch record fill it, and launched jobs take more room each. The agent journal is not pruned.
+
+**A delivery left pending or waiting for a retry is never dropped**, and neither is its job. This part of the journal is not bounded.
+
+**The manager must reconcile within 7 days of a job ending.** A runner row it still holds for a pruned job is answered `unavailable`, not `gone`, and stays, holding the only slot (as after [replacing only one journal](#replacing-the-journals)). That takes `gharp-manager` stopped, or the host down, for 7 days.
+
+The journal format is unchanged. An older broker opens a pruned journal and prunes nothing.
 
 ## Replacing the journals
 

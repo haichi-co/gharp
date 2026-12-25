@@ -242,6 +242,26 @@ type Store struct {
 	mu     sync.Mutex
 	closed bool
 	writes sync.WaitGroup
+	// now ages the history. It is nil until a gateway attaches, and nothing is
+	// pruned before that. See retention.go.
+	now func() time.Time
+}
+
+// clock reads now, or zero before a gateway attaches.
+func (s *Store) clock() time.Time {
+	s.mu.Lock()
+	now := s.now
+	s.mu.Unlock()
+	if now == nil {
+		return time.Time{}
+	}
+	return now()
+}
+
+func (s *Store) setClock(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = now
 }
 
 func connect(path, id string, schema int) (*Store, error) {
@@ -383,6 +403,7 @@ func (s *Store) change(ctx context.Context, owner *Owner, fn func(*state) error)
 		return ErrStore
 	}
 	s.writes.Add(1)
+	now := s.now
 	s.mu.Unlock()
 	defer s.writes.Done()
 	conn, err := s.db.Conn(ctx)
@@ -418,6 +439,10 @@ func (s *Store) change(ctx context.Context, owner *Owner, fn func(*state) error)
 	}
 	if err = fn(&st); err != nil {
 		return err
+	}
+	// Then drop what has aged out, so a journal near its size limit shrinks.
+	if now != nil {
+		pruneHistory(&st, now())
 	}
 	// Whatever this transaction did, drop the names it made impossible to launch.
 	pruneRetired(&st)
@@ -692,6 +717,11 @@ func (s *Store) retire(ctx context.Context, owner Owner, p ExitProof) (note stri
 		r := st.Receipts[l.Receipt.JobID]
 		r.State, r.Exit = "terminal", &p
 		note = rearm(st, &r)
+		// The record ages from the end of its launch, however long that took,
+		// so the manager can still be told its runner is gone.
+		if at := s.clock(); !at.IsZero() && r.State == "terminal" && r.Lifecycle != "" {
+			r.LifecycleAt = at.UTC()
+		}
 		st.Receipts[r.Receipt.JobID] = r
 		st.Held = nil
 		return nil
