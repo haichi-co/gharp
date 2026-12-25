@@ -59,6 +59,7 @@ type chain struct {
 	grace   time.Duration
 	mu      sync.Mutex
 	started []error
+	docker  dockerRunner
 }
 
 func assembledName(job int64) string { return namespace + strconv.FormatInt(job, 10) + "-abcdef01" }
@@ -81,9 +82,15 @@ func assembledAddress(t *testing.T) string {
 func newChain(t *testing.T) *chain {
 	t.Helper()
 	h := newHarness(t)
+	return newChainOn(t, h, h.cli)
+}
+
+// newChainOn assembles the chain over the given Docker runner.
+func newChainOn(t *testing.T, h *harness, docker dockerRunner) *chain {
+	t.Helper()
 	dir := t.TempDir()
 	ca := fixture.NewCA(t)
-	c := &chain{t: t, h: h, github: fixture.NewGitHub(t, time.Now), grace: 50 * time.Millisecond, env: map[string]string{}}
+	c := &chain{t: t, h: h, github: fixture.NewGitHub(t, time.Now), grace: 50 * time.Millisecond, env: map[string]string{}, docker: docker}
 	write := func(name string, data []byte) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, data, 0o600); err != nil {
@@ -124,7 +131,7 @@ func newChain(t *testing.T) *chain {
 	if err := broker.Provision(context.Background(), *b); err != nil {
 		t.Fatal(err)
 	}
-	if err := Provision(context.Background(), a, Options{Docker: h.cli}); err != nil {
+	if err := Provision(context.Background(), a, Options{Docker: docker}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.stopBroker)
@@ -136,7 +143,7 @@ func newChain(t *testing.T) *chain {
 
 func (c *chain) startAgent() {
 	c.t.Helper()
-	svc, err := Start(context.Background(), c.acfg, Options{Docker: c.h.cli})
+	svc, err := Start(context.Background(), c.acfg, Options{Docker: c.docker})
 	if err != nil {
 		c.t.Fatal(err)
 	}

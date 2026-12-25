@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -83,6 +84,7 @@ const (
 	containerFormat = `{{.Id}}|{{.Name}}|{{index .Config.Labels "gharp.owner"}}|{{index .Config.Labels "gharp.lease"}}`
 	volumeFormat    = `{{.Name}}|{{.Driver}}|{{json .Options}}|{{index .Labels "gharp.owner"}}|{{index .Labels "gharp.lease"}}`
 	stateFormat     = `{{json .State}}`
+	neverRanFormat  = `{"Id":{{json .Id}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"State":{{json .State}}}`
 )
 
 var (
@@ -393,8 +395,57 @@ func (b *Backend) effect(ctx context.Context, r *run, stdin io.Reader, args ...s
 	return out, nil
 }
 
-func (b *Backend) created(ctx context.Context, r *run, args []string) (string, error) {
-	out, err := b.effect(ctx, r, nil, args...)
+// launch is effect for the calls that create or start the job's objects. A
+// failure is uncertain unless the daemon itself answered with an error and
+// proof then shows that nothing ran and nothing can still run.
+func (b *Backend) launch(ctx context.Context, r *run, step string, proof func(context.Context) bool, stdin io.Reader, args ...string) ([]byte, error) {
+	out, err := b.docker.Run(ctx, stdin, args...)
+	if err == nil {
+		return out, nil
+	}
+	if errors.Is(err, errDaemonAnswered) && proof(ctx) && ctx.Err() == nil {
+		b.log.Warn("start refused by the daemon; nothing ran", "request", r.plan.key.RequestID, "step", step)
+		return nil, protocol.ErrRefused
+	}
+	r.uncertain = true
+	return nil, protocol.ErrQuarantined
+}
+
+// noContainer proves a refused creation: a complete inventory taken after the
+// error holds no container and nothing that is not this lease's own.
+func (b *Backend) noContainer(lease string) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		inv, err := b.inventory(ctx)
+		return err == nil && len(inv.containers) == 0 && inv.onlyOwnedBy(lease)
+	}
+}
+
+// neverRan proves a refused start: the container, addressed by ID, is still
+// only created, has never had a process, and will not be restarted.
+func (b *Backend) neverRan(id string) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		var c struct {
+			ID      string `json:"Id"`
+			Restart string
+			State   struct {
+				Status, StartedAt string
+				Running           bool
+				Pid               *int
+			}
+		}
+		out, err := b.docker.Run(ctx, nil, "container", "inspect", "--format", neverRanFormat, id)
+		if err != nil || json.Unmarshal(out, &c) != nil {
+			return false
+		}
+		s := c.State
+		return c.ID == id && c.Restart == "no" && s.Status == "created" && !s.Running && s.StartedAt == neverStarted && s.Pid != nil && *s.Pid == 0
+	}
+}
+
+const neverStarted = "0001-01-01T00:00:00Z"
+
+func (b *Backend) created(ctx context.Context, r *run, step string, args []string) (string, error) {
+	out, err := b.launch(ctx, r, step, b.noContainer(r.plan.key.LeaseID), nil, args...)
 	if err != nil {
 		return "", err
 	}
@@ -444,7 +495,7 @@ func (b *Backend) Configure(ctx context.Context, l protocol.Lease, input io.Read
 	}
 	r := &run{plan: p}
 	b.active = r
-	if _, err = b.effect(ctx, r, nil, "volume", "create", "--driver", "local", "--label", leaseLabel+"="+p.key.LeaseID, "--label", ownerLabel+"="+ownerValue, p.name); err != nil {
+	if _, err = b.launch(ctx, r, "volume create", b.noContainer(p.key.LeaseID), nil, "volume", "create", "--driver", "local", "--label", leaseLabel+"="+p.key.LeaseID, "--label", ownerLabel+"="+ownerValue, p.name); err != nil {
 		return protocol.BootstrapProof{}, err
 	}
 	// Docker returns an existing volume of that name without error: read it back.
@@ -452,10 +503,10 @@ func (b *Backend) Configure(ctx context.Context, l protocol.Lease, input io.Read
 		r.uncertain = true
 		return protocol.BootstrapProof{}, protocol.ErrQuarantined
 	}
-	if r.cfgID, err = b.created(ctx, r, b.create(p, p.cfgName, "configure", true)); err != nil {
+	if r.cfgID, err = b.created(ctx, r, "create", b.create(p, p.cfgName, "configure", true)); err != nil {
 		return protocol.BootstrapProof{}, err
 	}
-	out, err := b.effect(ctx, r, bytes.NewReader(line), "start", "--attach", "--interactive", r.cfgID)
+	out, err := b.launch(ctx, r, "start", b.neverRan(r.cfgID), bytes.NewReader(line), "start", "--attach", "--interactive", r.cfgID)
 	defer wipe(out)
 	if err != nil {
 		return protocol.BootstrapProof{}, err
@@ -527,10 +578,10 @@ func (b *Backend) Start(ctx context.Context, k protocol.Key) error {
 		return protocol.ErrQuarantined
 	}
 	r.begun = true
-	if r.runID, err = b.created(ctx, r, b.create(r.plan, r.plan.name, "listen", false)); err != nil {
+	if r.runID, err = b.created(ctx, r, "create", b.create(r.plan, r.plan.name, "listen", false)); err != nil {
 		return err
 	}
-	if _, err = b.effect(ctx, r, nil, "start", r.runID); err != nil {
+	if _, err = b.launch(ctx, r, "start", b.neverRan(r.runID), nil, "start", r.runID); err != nil {
 		return err
 	}
 	st, err := b.inspect(ctx, r.runID)
@@ -552,9 +603,10 @@ func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Leas
 	return b.cleanup(ctx, o, l, false)
 }
 
-// CleanupAfterStart accepts the durable agent's committed start receipt for
-// this lease. Configure and Start return success only after their Docker
-// mutations complete. The daemon checks and exit checks are still required.
+// CleanupAfterStart accepts the durable agent's committed record of a start or
+// of a refused launch for this lease. Configure and Start return success only
+// after their Docker mutations complete, and ErrRefused only when the refused
+// call can never take effect. The daemon checks and exit checks are still required.
 func (b *Backend) CleanupAfterStart(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
 	return b.cleanup(ctx, o, l, true)
 }

@@ -379,3 +379,30 @@ func TestSmokeScriptHardening(t *testing.T) {
 		}
 	})
 }
+
+// Only a CLI that exited by itself with the daemon's answer may open the check
+// for a refused launch.
+func TestCLIRecognisesTheDaemonsAnswer(t *testing.T) {
+	for name, c := range map[string]struct {
+		f    fakeFaults
+		want bool
+	}{
+		"answered":      {fakeFaults{Refuse: []string{"volume create"}}, true},
+		"killed":        {fakeFaults{Refuse: []string{"volume create"}, RefuseKilled: true}, false},
+		"truncated":     {fakeFaults{Refuse: []string{"volume create"}, RefuseFlood: true}, false},
+		"other failure": {fakeFaults{Fail: []string{"volume create"}}, false},
+		"other text":    {fakeFaults{Refuse: []string{"volume create"}, RefuseText: "failed to connect to the docker API"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.faults(c.f)
+			_, err := h.cli.Run(context.Background(), nil, "volume", "create", "v")
+			if !errors.Is(err, errDocker) || errors.Is(err, errDaemonAnswered) != c.want {
+				t.Fatal(err)
+			}
+			if strings.Contains(err.Error(), "synthetic-refusal") {
+				t.Fatal("the daemon's text escaped")
+			}
+		})
+	}
+}

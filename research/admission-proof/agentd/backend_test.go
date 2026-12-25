@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	proof "gharp.local/admissionproof"
@@ -65,14 +66,31 @@ func testLease(job int64, name string, epoch uint64, request string) protocol.Le
 	return protocol.Lease{Key: protocol.Key{StoreID: "broker-1", Epoch: epoch, LeaseID: "lease-" + request, RequestID: request}, Receipt: r, Phase: protocol.Bootstrapping, TokenExpiresUnix: 1, Manifest: &m}
 }
 
+var (
+	fakeOnce   sync.Once
+	fakeMaster string
+	fakeErr    error
+)
+
+// copyExecutable leaves one directory in the system temporary directory until
+// TestMain removes it.
+func copyExecutable(exe, name string) (string, error) {
+	body, err := os.ReadFile(exe)
+	if err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp("", "gharp-fake-docker-")
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, name)
+	return path, os.WriteFile(path, body, 0o755)
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(exe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +99,13 @@ func newHarness(t *testing.T) *harness {
 		name += ".exe"
 	}
 	path := filepath.Join(dir, name)
-	if err = os.WriteFile(path, body, 0o755); err != nil {
+	// Link one copy: writing an executable while a parallel test forks makes
+	// its first run fail with "text file busy".
+	fakeOnce.Do(func() { fakeMaster, fakeErr = copyExecutable(exe, name) })
+	if fakeErr != nil {
+		t.Fatal(fakeErr)
+	}
+	if err = os.Link(fakeMaster, path); err != nil {
 		t.Fatal(err)
 	}
 	h := &harness{t: t, dir: dir, cfg: testConfig(path)}

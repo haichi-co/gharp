@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -76,7 +77,7 @@ func validAgentState(st *state) bool {
 		leases[k.LeaseID] = true
 		jobs[r.Lease.Receipt.JobID] = true
 		switch r.Status {
-		case "unseen", "configuring", "configured", "starting", "running", "cleaning", "unknown", "retired", "cleaned", "released":
+		case "unseen", "configuring", "configured", "starting", "running", "cleaning", "unknown", "refused", "retired", "cleaned", "released":
 		default:
 			return false
 		}
@@ -118,8 +119,9 @@ func releaseCleaned(st *agentState, next string) {
 }
 
 // A backend can opt in to recovering a committed start. It must return from
-// Configure and Start successfully only after every launch effect has settled.
-// CleanupAfterStart can then use that evidence after revalidating the lease
+// Configure and Start successfully only after every launch effect has settled,
+// and return ErrRefused only when the refused call can never take effect.
+// CleanupAfterStart can then use either kind of evidence after revalidating the lease
 // and verifying runtime and bootstrap exit.
 type cleanupAfterStart interface {
 	CleanupAfterStart(context.Context, Owner, Lease) (ExitProof, error)
@@ -133,8 +135,9 @@ type cleanupAfterStart interface {
 // "cleaned" when it proved only local cleanup. A lease that never reached
 // "configuring" is "unseen" (see Cleanup) and ends "cleaned" the same way. A cleaned record stays active
 // and repeats its proof; it becomes "released" (inactive history) once the
-// broker moves on, see releaseCleaned. The agent never claims a registration
-// fact itself.
+// broker moves on, see releaseCleaned. A launch the backend proved refused is
+// "refused": it survives restarts and failed cleanups, so that the proof is not
+// lost, and ends "cleaned". The agent never claims a registration fact itself.
 type DurableAgent struct {
 	store   *Store
 	lock    *os.File
@@ -244,7 +247,7 @@ func openAgent(ctx context.Context, path, id string, p RuntimePolicy, b Agent, n
 				// This commits only after a successful Start. The record
 				// can only be cleaned up, since Start requires "configured".
 				recoveredRunning = r.Lease.Key
-			case "retired", "cleaned", "released", "unseen":
+			case "retired", "cleaned", "released", "unseen", "refused":
 			default:
 				r.Status = "unknown"
 				a.Records[key] = r
@@ -309,6 +312,25 @@ func (a *DurableAgent) unknown(id string) {
 			return ErrQuarantined
 		}
 		r.Status = "unknown"
+		st.Records[id] = r
+		return nil
+	})
+}
+
+// failed records a launch call that returned an error: "refused" only with the
+// backend's proof and an unexpired request, otherwise "unknown". A lost write
+// leaves the record as it was, which reopens as "unknown".
+func (a *DurableAgent) failed(ctx context.Context, id string, err error) {
+	if !errors.Is(err, ErrRefused) || ctx.Err() != nil {
+		a.unknown(id)
+		return
+	}
+	_ = a.result(func(st *agentState) error {
+		r, ok := st.Records[id]
+		if !ok {
+			return ErrQuarantined
+		}
+		r.Status = "refused"
 		st.Records[id] = r
 		return nil
 	})
@@ -420,7 +442,7 @@ func (a *DurableAgent) Configure(ctx context.Context, l Lease, input io.Reader) 
 	}
 	proof, err := a.backend.Configure(ctx, l, input)
 	if err != nil || ctx.Err() != nil || !validBootstrap(proof, l.Key) {
-		a.unknown(l.Key.RequestID)
+		a.failed(ctx, l.Key.RequestID, err)
 		return BootstrapProof{}, ErrQuarantined
 	}
 	err = a.result(func(st *agentState) error {
@@ -458,7 +480,7 @@ func (a *DurableAgent) Start(ctx context.Context, k Key) error {
 		return err
 	}
 	if err = a.backend.Start(ctx, k); err != nil || ctx.Err() != nil {
-		a.unknown(k.RequestID)
+		a.failed(ctx, k.RequestID, err)
 		return ErrQuarantined
 	}
 	return a.result(func(st *agentState) error {
@@ -515,7 +537,7 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 		if l.RunnerID > 0 && l.RunnerID != r.Bootstrap.RunnerID {
 			return ErrQuarantined
 		}
-		if r.Status == "unseen" {
+		if r.Status == "unseen" || r.Status == "refused" {
 			return nil // Sticky: a failed attempt must not turn it into unknown.
 		}
 		r.Status = "cleaning"
@@ -530,12 +552,12 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 		p.Owner = o
 		return p, nil
 	}
-	unseen := old.Status == "unseen"
+	unseen, refused := old.Status == "unseen", old.Status == "refused"
 	if old.Bootstrap.RunnerID > 0 {
 		l.RunnerID = old.Bootstrap.RunnerID
 	}
 	var proof ExitProof
-	if backend, ok := a.backend.(cleanupAfterStart); ok && old.Status == "running" && a.recoveredRunning == l.Key {
+	if backend, ok := a.backend.(cleanupAfterStart); ok && (refused || old.Status == "running" && a.recoveredRunning == l.Key) {
 		proof, err = backend.CleanupAfterStart(ctx, o, l)
 	} else {
 		proof, err = a.backend.Cleanup(ctx, o, l)
@@ -560,7 +582,9 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 		}
 	}
 	if err != nil || ctx.Err() != nil {
-		a.unknown(l.Key.RequestID)
+		if !refused {
+			a.unknown(l.Key.RequestID)
+		}
 		return ExitProof{}, ErrQuarantined
 	}
 	err = a.result(func(st *agentState) error {

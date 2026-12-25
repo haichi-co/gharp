@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -17,6 +18,18 @@ type dockerRunner interface {
 }
 
 var errDocker = errors.New("docker command failed")
+
+// errDaemonAnswered is a failure in which the CLI exited by itself and printed
+// an answer from the daemon. It only opens the check for a refused launch: the
+// daemon's inventory and inspect results are the proof. The text is never
+// returned or logged.
+var errDaemonAnswered = fmt.Errorf("%w: the daemon answered with an error", errDocker)
+
+var daemonAnswer = []byte("Error response from daemon: ")
+
+func answered(stderr []byte) bool {
+	return bytes.HasPrefix(stderr, daemonAnswer) || bytes.Contains(stderr, append([]byte{'\n'}, daemonAnswer...))
+}
 
 const outputLimit = 64 << 10
 
@@ -64,12 +77,20 @@ func (c *cli) Run(ctx context.Context, stdin io.Reader, args ...string) ([]byte,
 	cmd.Stdin = stdin
 	out := &limitedBuffer{n: outputLimit}
 	cmd.Stdout = out
-	// stderr is dropped: it can echo input and its text is never a verdict.
-	cmd.Stderr = io.Discard
+	// stderr can echo input: it is bounded, only matched, and wiped.
+	errOut := &limitedBuffer{n: outputLimit}
+	errOut.buf.Grow(outputLimit) // never reallocated, so the wipe below is whole
+	cmd.Stderr = errOut
+	defer func() { clear(errOut.buf.Bytes()) }()
 	cmd.WaitDelay = 5 * time.Second
 	// A truncated listing is never a complete one: treat it as failure.
 	if err := cmd.Run(); err != nil || out.over {
 		clear(out.buf.Bytes())
+		var exit *exec.ExitError
+		// A killed or cancelled CLI proves nothing about the daemon.
+		if !out.over && ctx.Err() == nil && errors.As(err, &exit) && exit.Exited() && answered(errOut.buf.Bytes()) {
+			return nil, errDaemonAnswered
+		}
 		return nil, errDocker
 	}
 	return out.buf.Bytes(), nil
