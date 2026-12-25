@@ -16,13 +16,13 @@ import (
 
 // realRunner drives the real CLI. It changes only what a CI daemon cannot
 // supply: the rootless identity, and the runner image's entrypoint, which a
-// shell script in a small image stands in for. Once, it drops the log option
-// whose absence made a real daemon refuse the listener's start (issue 95).
+// shell script in a small image stands in for. Once, it also spoils one call so
+// that the real daemon refuses it.
 type realRunner struct {
 	next    dockerRunner
 	image   string
 	mu      sync.Mutex
-	refuse  bool
+	refuse  string // the step still to spoil
 	refused []string
 }
 
@@ -37,14 +37,28 @@ func (r *realRunner) Run(ctx context.Context, stdin io.Reader, args ...string) (
 		if !listen {
 			script = "read -r token && echo GHARP_RUNNER_ID=4242"
 		}
-		args = append(slices.Clone(args[:i]), "--entrypoint", "/bin/sh", r.image, "-c", script)
+		entry := "/bin/sh"
 		r.mu.Lock()
-		if listen && r.refuse {
-			r.refuse = false
+		spoil := r.refuse
+		if spoil == "create cfg" && !listen || spoil == "start cfg" && !listen || spoil == "start run" && listen {
+			r.refuse = ""
+		} else {
+			spoil = ""
+		}
+		r.mu.Unlock()
+		if spoil == "start cfg" {
+			entry = "/gharp-no-such-entrypoint"
+		}
+		args = append(slices.Clone(args[:i]), "--entrypoint", entry, r.image, "-c", script)
+		switch spoil {
+		case "create cfg":
+			j := slices.Index(args, "--memory-swap")
+			args[j-1], args[j+1] = "1m", "1m"
+		case "start run":
+			// Without it the daemon refused the listener's start (issue 95).
 			j := slices.Index(args, "compress=false")
 			args = slices.Delete(args, j-1, j+1)
 		}
-		r.mu.Unlock()
 	}
 	out, err := r.next.Run(ctx, stdin, args...)
 	if errors.Is(err, errDaemonAnswered) {
@@ -80,6 +94,22 @@ func TestRealDaemonRefusedStartThenSecondJob(t *testing.T) {
 	if docker("ps", "-aq") != "" || docker("volume", "ls", "-q") != "" {
 		t.Fatal("the daemon is not empty; this test refuses to use it")
 	}
+	for step, call := range map[string]string{"create cfg": "create", "start cfg": "start", "start run": "start"} {
+		t.Run(step, func(t *testing.T) {
+			testRealRefusal(t, path, image, step, call)
+		})
+	}
+}
+
+func testRealRefusal(t *testing.T, path, image, step, call string) {
+	docker := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command(path, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
 	h := newHarness(t)
 	h.cfg.Image = image
 	h.cfg.Docker.Network = "gharp-real-test"
@@ -94,7 +124,7 @@ func TestRealDaemonRefusedStartThenSecondJob(t *testing.T) {
 		}
 		docker("network", "rm", h.cfg.Docker.Network)
 	})
-	real := &realRunner{next: newCLI(Docker{Path: path, Host: "unix:///var/run/docker.sock"}), image: image, refuse: true}
+	real := &realRunner{next: newCLI(Docker{Path: path, Host: "unix:///var/run/docker.sock"}), image: image, refuse: step}
 	c := newChainOn(t, h, real)
 
 	c.queueRefused(1)
@@ -102,7 +132,7 @@ func TestRealDaemonRefusedStartThenSecondJob(t *testing.T) {
 	real.mu.Lock()
 	refused := slices.Clone(real.refused)
 	real.mu.Unlock()
-	if !slices.Equal(refused, []string{"start"}) {
+	if !slices.Equal(refused, []string{call}) {
 		t.Fatal("the daemon refused ", refused)
 	}
 	if left := docker("ps", "-aq") + docker("volume", "ls", "-q"); left != "" {

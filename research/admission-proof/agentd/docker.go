@@ -79,6 +79,7 @@ func (c *cli) Run(ctx context.Context, stdin io.Reader, args ...string) ([]byte,
 	cmd.Stdout = out
 	// stderr can echo input: it is bounded, only matched, and wiped.
 	errOut := &limitedBuffer{n: outputLimit}
+	errOut.buf.Grow(outputLimit) // never reallocated, so the wipe below is whole
 	cmd.Stderr = errOut
 	defer func() { clear(errOut.buf.Bytes()) }()
 	cmd.WaitDelay = 5 * time.Second

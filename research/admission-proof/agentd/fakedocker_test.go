@@ -20,7 +20,11 @@ func TestMain(m *testing.M) {
 	if strings.TrimSuffix(filepath.Base(exe), ".exe") == "docker" {
 		os.Exit(fakeDocker(filepath.Dir(exe), os.Args[1:]))
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if fakeMaster != "" {
+		_ = os.RemoveAll(filepath.Dir(fakeMaster))
+	}
+	os.Exit(code)
 }
 
 type fakeContainer struct {
@@ -54,6 +58,9 @@ type fakeFaults struct {
 	Refuse, EffectThenRefuse []string
 	// RefuseText replaces the daemon's answer on stderr.
 	RefuseText string
+	// RefuseKilled dies by signal, and RefuseFlood overfills stdout, after
+	// printing the answer.
+	RefuseKilled, RefuseFlood bool
 	// Fields of the never-ran inspect to overrule, and a failure of it.
 	Ran     map[string]any
 	Restart string
@@ -156,6 +163,14 @@ func fakeDocker(dir string, args []string) int {
 	refuse := func() int {
 		fmt.Fprintln(os.Stderr, "Unable to find something")
 		fmt.Fprintln(os.Stderr, orDefault(faults.RefuseText, "Error response from daemon: synthetic-refusal"))
+		if faults.RefuseFlood {
+			fmt.Println(strings.Repeat("a", outputLimit+1))
+		}
+		if faults.RefuseKilled {
+			p, _ := os.FindProcess(os.Getpid())
+			_ = p.Kill()
+			select {}
+		}
 		return 1
 	}
 	if slices.Contains(faults.Refuse, step) {

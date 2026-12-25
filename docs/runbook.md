@@ -437,7 +437,7 @@ If the daemon refuses to create or start the job's volume or container, and the 
 level=WARN msg="start refused by the daemon; nothing ran" request=<request id> step=<volume create | create | start>
 ```
 
-The daemon's message is not logged. The refused job is not retried on gharp: it stays queued on GitHub until something cancels or re-runs it. The slot frees after the usual cleanup and, if the runner had registered, the 2-minute settlement grace.
+The daemon's message is not logged. The refused job is not retried on gharp: it stays queued on GitHub until something cancels or re-runs it. The slot frees after the usual cleanup and the 2-minute settlement grace, which applies even when no runner ever registered.
 
 The same line repeating means every job will be refused the same way. Find the cause on the pilot daemon (`journalctl --user -u gharp-pilot-docker` as the pilot account) and stop the stack until it is fixed.
 
@@ -451,14 +451,14 @@ gharp has no private test label any more: a workflow that already says `[self-ho
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
 
+**Before installing an older agent binary**, make sure no lease is held. An agent from before issue #95 cannot read a journal that holds a refused lease: it stops with `agent failed: journal unavailable or invalid`. Stop new deliveries first (below) but keep the current services running until the pilot daemon is empty and at least 2 more minutes have passed without a GitHub error, then stop them and replace the binaries. No command lists a held lease. If the older agent still stops with that error, reinstall the current binaries, start them, let them finish and try again. Do not edit, restore or reinitialize the journal.
+
 ```sh
 # First disable this App's webhook or stop only its dedicated ingress.
 # Let a running job finish (watch it in GitHub), then stop both coupled units:
 sudo systemctl stop gharp-manager gharp-ghapi gharp-broker gharp-agent
 sudo systemctl disable gharp-broker gharp-manager gharp-ghapi gharp-agent   # only if they were ever enabled
 ```
-
-**Before installing an older agent binary**, make sure the journal holds no refused lease. An agent from before issue #95 cannot read one: it stops with `agent failed: journal unavailable or invalid`. Stop new deliveries, keep the current binaries running until the slot is free (the broker has retired the lease and the pilot daemon is empty), then stop the units and replace them. If the older agent already stopped with that error, reinstall the current binary and let it finish the cleanup. Do not edit, restore or reinitialize the journal.
 
 Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot`. Queued jobs that only gharp can serve stay queued; the original runners keep serving what matches their labels. A runner registration left on GitHub (repository Settings, Actions, Runners) can be removed by hand. Removing the allowlist entries or uninstalling the App closes the routes without touching the host.
 

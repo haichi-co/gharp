@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,7 @@ func (h *harness) requireEmpty() {
 func TestRefusedLaunchIsSettled(t *testing.T) {
 	for _, s := range steps {
 		t.Run(s.step, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			var logs bytes.Buffer
 			h.b = newBackend(h.cfg, h.cli, slog.New(slog.NewTextHandler(&logs, nil)))
@@ -89,6 +91,7 @@ func TestUnprovenRefusalStaysQuarantined(t *testing.T) {
 	}
 	for name, f := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			h.fence()
 			h.faults(f)
@@ -115,6 +118,7 @@ func TestRefusedCreationNeedsACleanInventory(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			h.fence()
 			h.faults(fakeFaults{Refuse: []string{"create cfg"}})
@@ -138,6 +142,11 @@ func (h *harness) agent(b protocol.Agent, provision bool) *protocol.DurableAgent
 		open = protocol.ProvisionAgent
 	}
 	a, err := open(context.Background(), h.cfg.Store.Path, h.cfg.Store.ID, h.cfg.Policy(), b, time.Now, 30*time.Second)
+	// A parallel test's child holds the closed journal's lock until it execs.
+	for i := 0; i < 100 && errors.Is(err, protocol.ErrBusy); i++ {
+		time.Sleep(10 * time.Millisecond)
+		a, err = open(context.Background(), h.cfg.Store.Path, h.cfg.Store.ID, h.cfg.Policy(), b, time.Now, 30*time.Second)
+	}
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -191,6 +200,7 @@ func (h *harness) requireSettles(a *protocol.DurableAgent) {
 func TestRefusedLaunchSurvivesAgentRestart(t *testing.T) {
 	for _, s := range steps {
 		t.Run(s.step, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			a := h.agent(h.b, true)
 			h.faults(fakeFaults{Refuse: []string{s.step}})
@@ -213,6 +223,7 @@ func TestRefusedLaunchFailedRemoval(t *testing.T) {
 		"listener":  {"start run", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			a := h.agent(h.b, true)
 			h.faults(fakeFaults{Refuse: []string{c.step}})
@@ -254,6 +265,7 @@ func (c crashing) Start(ctx context.Context, k protocol.Key) error {
 func TestCrashBeforeRefusalIsRecordedStaysQuarantined(t *testing.T) {
 	for _, s := range steps {
 		t.Run(s.step, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			a := h.agent(crashing{h.b}, true)
 			h.faults(fakeFaults{Refuse: []string{s.step}})
@@ -277,41 +289,149 @@ func TestCrashBeforeRefusalIsRecordedStaysQuarantined(t *testing.T) {
 	}
 }
 
-// refusedChain sends job 1 while the daemon refuses its listener's start.
-func refusedChain(t *testing.T, f fakeFaults) *chain {
+// The request can expire while the proof is read, or after the backend answers.
+// Neither is a refusal.
+func TestExpiredRequestIsNotARefusal(t *testing.T) {
+	t.Run("during the proof", func(t *testing.T) {
+		h := newHarness(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h.b = newBackend(h.cfg, afterRunner{h.cli, func(args []string) {
+			if slices.Contains(args, neverRanFormat) {
+				cancel()
+			}
+		}}, nil)
+		h.fence()
+		h.configure()
+		h.faults(fakeFaults{Refuse: []string{"start run"}})
+		if err := h.b.Start(ctx, h.lease.Key); errors.Is(err, protocol.ErrRefused) || !errors.Is(err, protocol.ErrQuarantined) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("after the backend", func(t *testing.T) {
+		h := newHarness(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		a := h.agent(expiring{h.b, cancel}, true)
+		if _, err := a.Fence(ctx, h.owner, nil); err != nil {
+			t.Fatal(err)
+		}
+		h.lease.TokenExpiresUnix = time.Now().Add(time.Minute).Unix()
+		if _, err := a.Configure(ctx, h.lease, strings.NewReader(canary)); err != nil {
+			t.Fatal(err)
+		}
+		h.faults(fakeFaults{Refuse: []string{"start run"}})
+		if err := a.Start(ctx, h.lease.Key); err == nil {
+			t.Fatal("started")
+		}
+		h.faults(fakeFaults{})
+		a = h.reopen(a)
+		if p, err := a.Cleanup(context.Background(), h.owner, h.lease); !errors.Is(err, protocol.ErrQuarantined) || p.StartsSettled {
+			t.Fatalf("%+v %v", p, err)
+		}
+	})
+}
+
+type afterRunner struct {
+	next  dockerRunner
+	after func([]string)
+}
+
+func (r afterRunner) Run(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+	out, err := r.next.Run(ctx, stdin, args...)
+	r.after(args)
+	return out, err
+}
+
+type expiring struct {
+	protocol.Agent
+	cancel func()
+}
+
+func (e expiring) Start(ctx context.Context, k protocol.Key) error {
+	err := e.Agent.Start(ctx, k)
+	e.cancel()
+	return err
+}
+
+// dyingCleanup dies after the backend has removed everything, before the agent
+// journals "cleaned".
+type dyingCleanup struct{ *Backend }
+
+func (d dyingCleanup) CleanupAfterStart(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	p, err := d.Backend.CleanupAfterStart(ctx, o, l)
+	if err != nil {
+		return p, err
+	}
+	panic("died")
+}
+
+func TestCrashAfterRemovalKeepsTheProof(t *testing.T) {
+	h := newHarness(t)
+	a := h.agent(dyingCleanup{h.b}, true)
+	h.faults(fakeFaults{Refuse: []string{"start run"}})
+	if err := h.drive(a, true); err == nil {
+		t.Fatal("started")
+	}
+	h.faults(fakeFaults{})
+	func() {
+		defer func() {
+			if recover() != "died" {
+				t.Fatal("did not die")
+			}
+		}()
+		_, _ = a.Cleanup(context.Background(), h.owner, h.lease)
+	}()
+	h.requireEmpty()
+	h.requireSettles(h.reopen(a))
+}
+
+// refusedChain sends job 1 while the daemon refuses the step. A runner is
+// registered, and listed by GitHub, only when the step is the listener's.
+func refusedChain(t *testing.T, step string, f fakeFaults) *chain {
 	t.Helper()
 	c := newChain(t)
-	c.github.Lock()
-	c.github.Runners = []fixture.Runner{{ID: assembledRunner, Name: assembledName(1)}}
-	c.github.Unlock()
-	f.Refuse = []string{"start run"}
+	if strings.HasSuffix(step, "run") {
+		c.github.Lock()
+		c.github.Runners = []fixture.Runner{{ID: assembledRunner, Name: assembledName(1)}}
+		c.github.Unlock()
+	}
+	f.Refuse = []string{step}
 	c.h.faults(f)
 	c.queueRefused(1)
 	return c
 }
 
 // freesThenSecondJob needs no manual step: the slot frees by itself and job 2
-// runs. The refused job's registration is the only one deleted.
-func (c *chain) freesThenSecondJob() {
+// runs. Only the refused job's own registration may be deleted.
+func (c *chain) freesThenSecondJob(registered bool) {
 	c.t.Helper()
 	c.waitRetired()
 	c.requireDaemonEmpty()
-	c.onlyRunnerDeleted()
-	c.requireTokens(1)
+	if registered {
+		c.onlyRunnerDeleted()
+	} else if got := c.deletes(); len(got) != 0 {
+		c.t.Fatal("deleted ", got)
+	}
+	tokens := c.github.Count("/registration-token")
 	c.queue(2)
 	c.requireOnlyJob(2)
-	c.requireTokens(2)
+	c.requireTokens(tokens + 1)
 }
 
 func TestAssembledRefusedStartFreesSlot(t *testing.T) {
-	c := refusedChain(t, fakeFaults{})
-	c.h.faults(fakeFaults{})
-	c.freesThenSecondJob()
+	for _, s := range steps {
+		t.Run(s.step, func(t *testing.T) {
+			c := refusedChain(t, s.step, fakeFaults{})
+			c.h.faults(fakeFaults{})
+			c.freesThenSecondJob(s.atStart)
+		})
+	}
 }
 
 // Both processes restart while a failing removal still holds the slot.
 func TestAssembledRefusedStartFreesSlotAfterRestarts(t *testing.T) {
-	c := refusedChain(t, fakeFaults{Stubborn: []string{assembledName(1)}})
+	c := refusedChain(t, "start run", fakeFaults{Stubborn: []string{assembledName(1)}})
 	if c.held() == nil {
 		t.Fatal("slot freed while the container remains")
 	}
@@ -328,5 +448,5 @@ func TestAssembledRefusedStartFreesSlotAfterRestarts(t *testing.T) {
 	}
 	c.h.faults(fakeFaults{})
 	c.startBroker()
-	c.freesThenSecondJob()
+	c.freesThenSecondJob(true)
 }

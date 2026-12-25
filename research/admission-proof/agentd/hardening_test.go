@@ -388,6 +388,8 @@ func TestCLIRecognisesTheDaemonsAnswer(t *testing.T) {
 		want bool
 	}{
 		"answered":      {fakeFaults{Refuse: []string{"volume create"}}, true},
+		"killed":        {fakeFaults{Refuse: []string{"volume create"}, RefuseKilled: true}, false},
+		"truncated":     {fakeFaults{Refuse: []string{"volume create"}, RefuseFlood: true}, false},
 		"other failure": {fakeFaults{Fail: []string{"volume create"}}, false},
 		"other text":    {fakeFaults{Refuse: []string{"volume create"}, RefuseText: "failed to connect to the docker API"}, false},
 	} {
