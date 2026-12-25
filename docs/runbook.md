@@ -89,7 +89,7 @@ docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/r
 
 A pilot needs the image **published to a registry**. The agent pins `name@sha256:<64 hex>` and never pulls, and a `docker load`ed image has no repository digest, so loading it on the host is not enough. After publishing, pull that exact reference as the pilot account on the pilot daemon. Publish with the **Publish pilot runner image** workflow on `main`. It fails unless the `haichi-co/gharp-runner` package is confirmed private both before and after the push (the repository is public, the image must not be). Then copy the digest-pinned reference from the run summary. Use this same reference for promotion after pilot verification.
 
-**Published** (run 51290603636 from `main` `67a02ae`, 2026-12-23): `ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3`. The templates carry it. An anonymous pull is refused. The digest names a manifest list with the ARM64 image and its build-provenance attestation; the ARM64 daemon picks its platform. On the host, as the pilot account against the pilot socket only, sign in with the token the host already holds and pull that exact reference:
+**Published** (run 51290603636 from `main` `67a02ae`, 2026-12-23): `ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3`. The templates carry it. **It predates issue #99: do not run it with the current agent**, which no longer mounts a `_work` tmpfs, so its jobs cannot write their work directory. Publish a new image and repin it first. An anonymous pull is refused. The digest names a manifest list with the ARM64 image and its build-provenance attestation; the ARM64 daemon picks its platform. On the host, as the pilot account against the pilot socket only, sign in with the token the host already holds and pull that exact reference:
 
 ```sh
 DOCKER_HOST=unix:///run/user/995/docker.sock docker login ghcr.io -u <GITHUB_USER> --password-stdin <<<"$GHCR_TOKEN"
@@ -537,9 +537,13 @@ A failed launch call without this line stays quarantined: a timeout, a lost conn
 
 ## Job disk space
 
-A job writes to its own volume on the pilot filesystem, the 15 GiB image mounted at `/srv/gharp-pilot`, which also holds the runner image, the daemon's state and logs. That filesystem's free space is the job's hard disk limit, so a job cannot fill the server's disk. There is no smaller per-job quota; with one slot, one job can use all of it. The volume is removed with the lease and the next job starts with an empty one. Memory stays limited to 3 GiB.
+A job writes to its own volume on the pilot filesystem, the 15 GiB image mounted at `/srv/gharp-pilot`, which also holds the runner image, the daemon's state and logs. That filesystem's free space is the job's hard disk and file-count limit, so a job cannot fill the server's disk. There is no smaller per-job quota; with one slot, one job can use all the free space. The volume is removed with the lease and the next job starts with an empty one. Memory stays limited to 3 GiB.
 
-A job that fills the filesystem fails with `No space left on device`. The rootless daemon has no reserved blocks there, so removing that volume on a completely full filesystem is **unverified**: if the lease stays quarantined with the filesystem full, follow [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job). Check `df -h /srv/gharp-pilot` after a large job.
+A job that fills the filesystem fails with `No space left on device`. Check `df -h /srv/gharp-pilot` and `df -i /srv/gharp-pilot` after a large job. `/tmp` is still a 256 MiB tmpfs.
+
+- **The daemon stays up:** removing the job's volume worked on a full filesystem in a test with a root daemon. With the rootless daemon it is unverified.
+- **The daemon restarts while the filesystem is full** (reboot or crash during such a job): it cannot start (reproduced with a root daemon), so nothing can be verified or removed. Free space first without deleting anything by hand: with the stack and runtime stopped and the image unmounted, the owner can grow the image (`truncate -s` to a larger size, `e2fsck -f`, `resize2fs`) or release reserved blocks (`tune2fs -m`). Neither step has been tried on the host.
+- **Cleanup of a very large volume** took about 14 s of the agent's 25 s call budget in a test with 800,000 files. A first cleanup after an agent restart that exceeds it leaves the lease quarantined, as in [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
 
 ## Coexistence with the existing OCI runners
 
@@ -548,6 +552,8 @@ gharp has no private test label any more: a workflow that already says `[self-ho
 ## Rollback
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
+
+**Before installing an older agent** (from before issue #99): install the image it was deployed with at the same time. The older agent runs the newer image, but the digest is pinned in both journals, so changing it back needs new journals (see [Upgrading](#job-labels)).
 
 **Before installing an older broker** (from before issue #108): once any job has been made eligible again, the broker journal holds records an older broker cannot read. It exits with `broker failed: broker startup failed: store` and changes nothing. They are never dropped. Either reinstall the current broker, or follow [Upgrading from the pilot-label configuration](#job-labels) to move **both** journals aside and provision new ones (the job daemon must be empty, and replay history starts empty). Upgrading needs no step: existing journals are read as they are. Jobs whose launch was already spent before the upgrade are not revived; re-run or cancel them.
 
