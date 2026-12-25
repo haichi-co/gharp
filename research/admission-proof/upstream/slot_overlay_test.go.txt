@@ -272,7 +272,11 @@ func newStack(t *testing.T, o options) *stack {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	must(t, err)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	managerAddress := address(t)
+	// Held from here, so that no port picked or dialled meanwhile can take it.
+	managerListener, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	t.Cleanup(func() { _ = managerListener.Close() })
+	managerAddress := managerListener.Addr().String()
 	image := "ghcr.io/haichi-co/runner@sha256:" + strings.Repeat("a", 64)
 	b := &s.b
 	b.Store.Path, b.Store.ID = filepath.Join(dir, "broker.db"), "broker-1"
@@ -327,8 +331,6 @@ func newStack(t *testing.T, o options) *stack {
 	log := slog.New(slog.NewTextHandler(s.log, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	client := github.NewClient(cfg)
 	s.sch = scheduler.New(cfg, s.st, client, runner.NewLauncher(cfg), log)
-	managerListener, err := net.Listen("tcp", managerAddress)
-	must(t, err)
 	manager := httptest.NewUnstartedServer(httpapi.NewRouter(cfg, s.st, client, s.sch, log))
 	_ = manager.Listener.Close()
 	manager.Listener = managerListener
