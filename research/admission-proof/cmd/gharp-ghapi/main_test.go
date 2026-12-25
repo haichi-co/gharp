@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,6 +89,51 @@ func TestServesWhenTheTimerCannotOpenItsState(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "fallback timer is off") {
 		t.Error(logs.String())
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
+// -slot-url must reach the mediator: a held slot refuses the registration token.
+func TestSlotURLGatesRegistrationTokens(t *testing.T) {
+	dir := t.TempDir()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile, allowlist := filepath.Join(dir, "app.pem"), filepath.Join(dir, "allowlist.json")
+	for path, content := range map[string][]byte{
+		keyFile:   pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
+		allowlist: []byte(`{"appId":1,"orgs":[],"repos":[{"fullName":"acme/one"}]}`),
+	} {
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "held") }))
+	defer slot.Close()
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := probe.Addr().String()
+	probe.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"-allowlist", allowlist, "-listen", address, "-key-file", keyFile, "-slot-url", slot.URL + "/slot"}, &logBuffer{})
+	}()
+	status := 0
+	for deadline := time.Now().Add(10 * time.Second); status == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if resp, err := http.Post("http://"+address+"/repos/acme/one/actions/runners/registration-token", "", nil); err == nil {
+			resp.Body.Close()
+			status = resp.StatusCode
+		}
+	}
+	if status != http.StatusServiceUnavailable {
+		t.Error("status", status)
 	}
 	cancel()
 	if err := <-done; err != nil {

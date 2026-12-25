@@ -405,6 +405,8 @@ func (s *Store) change(ctx context.Context, owner *Owner, fn func(*state) error)
 	if err = fn(&st); err != nil {
 		return err
 	}
+	// Whatever this transaction did, drop the names it made impossible to launch.
+	pruneRetired(&st)
 	if !s.valid(&st) {
 		return ErrStore
 	}
@@ -558,7 +560,6 @@ func (s *Store) reserveChecked(ctx context.Context, owner Owner, jobID int64, le
 		r.LeaseID = leaseID
 		r.RequestID = requestID
 		st.Receipts[jobID] = r
-		pruneRetired(st) // This job can no longer launch under any name.
 		return nil
 	})
 	return l, err

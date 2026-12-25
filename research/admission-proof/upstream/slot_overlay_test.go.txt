@@ -597,3 +597,66 @@ func TestMeasureLaunchRefusedByAnEarlyInspect(t *testing.T) {
 		t.Fatal("the launch was not refused")
 	}
 }
+
+// deliver sends a queued webhook as GitHub would for any repository and labels,
+// whether or not gharp serves it.
+func (s *stack) deliver(id int64, repo string, repoID int64, labels []string) int {
+	t := s.t
+	t.Helper()
+	raw := fixture.JSON(map[string]any{"action": "queued",
+		"repository":   map[string]any{"id": repoID, "full_name": repo, "private": true, "visibility": "private", "owner": map[string]any{"id": 10, "login": "haichi-co", "type": "Organization"}},
+		"installation": map[string]any{"id": 30},
+		"workflow_job": map[string]any{"id": id, "run_id": 500, "run_attempt": 1, "labels": labels}})
+	r, err := http.NewRequest(http.MethodPost, "http://"+s.broker.Webhook.String()+"/github/webhook", strings.NewReader(string(raw)))
+	must(t, err)
+	r.Header.Set("X-GitHub-Event", "workflow_job")
+	r.Header.Set("X-GitHub-Delivery", "refused-"+strconv.FormatInt(id, 10))
+	r.Header.Set("X-Hub-Signature-256", proof.Sign([]byte(secret), raw))
+	response, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(r)
+	must(t, err)
+	_ = response.Body.Close()
+	return response.StatusCode
+}
+
+// Jobs the broker refuses, for their labels, their repository or their state,
+// leave no stuck row and do not block the job queued after them.
+func TestProofRefusedJobsNeverBlockTheNextOne(t *testing.T) {
+	s := newStack(t, options{gate: true, slow: 2500 * time.Millisecond})
+	s.queue(1)
+	deadline := time.Now().Add(20 * time.Second)
+	for s.held() == nil && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Only linux: the manager's own label filter would take it.
+	s.labels[2] = []string{"linux"}
+	s.state(2, "queued", "")
+	t.Log("linux only:", s.deliver(2, repoName, 20, []string{"linux"}))
+	t.Log("unlisted repository:", s.deliver(3, "haichi-co/other", 21, protocol.RunnerLabels()))
+	// Admitted and known to the manager, but finished on GitHub by the time it
+	// is dispatched, with the webhook saying so lost.
+	s.queue(4)
+	s.state(4, "completed", "")
+	s.queue(5)
+	s.drive(2, nil)
+	s.settled()
+	starts := s.agent.started()
+	if len(starts) != 2 || starts[1] != 1 || starts[5] != 1 {
+		t.Fatal("started", starts)
+	}
+	for _, id := range []int64{2, 3} {
+		if j := s.job(id); j != nil {
+			t.Log("manager knows refused job", id, j.Status)
+		}
+	}
+	// The refused job may be dispatched again, and is refused again each time.
+	for range 3 {
+		s.ticks()
+		time.Sleep(time.Second)
+	}
+	s.queue(6)
+	s.drive(1, nil)
+	s.settled()
+	if starts = s.agent.started(); starts[6] != 1 || starts[2]+starts[3]+starts[4] != 0 {
+		t.Fatal("started", starts)
+	}
+}

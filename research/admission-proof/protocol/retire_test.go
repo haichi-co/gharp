@@ -222,3 +222,31 @@ func TestFullRetiredListRefusesInsteadOfForgetting(t *testing.T) {
 		t.Fatal("entries left", n)
 	}
 }
+
+// A cancelled waiting job's entry goes with the next journal write, so an older
+// broker can read the journal once nothing is waiting.
+func TestRevokedJobsEntryIsDroppedAtOnce(t *testing.T) {
+	f, _, a, q, _ := reconcilerFixture(t)
+	ctx := context.Background()
+	if _, err := a.Inspect(ctx, q.RunnerName); err != nil || len(retiredNames(t, f.store)) != 1 {
+		t.Fatal("not retired", err)
+	}
+	if err := f.store.Revoke(ctx, f.owner, 4); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(retiredNames(t, f.store)); n != 0 {
+		t.Fatal("entry kept", n)
+	}
+}
+
+func TestStaleAllowlistRevisionCannotLaunch(t *testing.T) {
+	r := testReceipt(4)
+	st := &state{Receipts: map[int64]record{4: {Receipt: r, State: "admitted"}}, Gateway: &gatewayState{Revision: r.PolicyRevision}}
+	if !launchable(st, 4) {
+		t.Fatal("current revision refused")
+	}
+	st.Gateway.Revision++
+	if launchable(st, 4) {
+		t.Fatal("stale revision launchable")
+	}
+}
