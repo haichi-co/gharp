@@ -48,6 +48,17 @@ type fakeFaults struct {
 	// EffectThenFail applies the effect but exits 1, like a killed CLI whose
 	// request the daemon still completes.
 	EffectThenFail []string
+	// Refuse lists steps ("volume create", "create cfg", "create run",
+	// "start cfg", "start run") that the daemon answers with an error before
+	// any effect. EffectThenRefuse applies the effect first.
+	Refuse, EffectThenRefuse []string
+	// RefuseText replaces the daemon's answer on stderr.
+	RefuseText string
+	// Fields of the never-ran inspect to overrule, and a failure of it.
+	Ran     map[string]any
+	Restart string
+	FailRan bool
+	OtherID bool
 	// Stubborn container names survive rm.
 	Stubborn []string
 	// NoRunnerID makes the configure container print no runner id.
@@ -130,6 +141,26 @@ func fakeDocker(dir string, args []string) int {
 		code = 1
 	}
 	format := flagValue("--format")
+	step := sub
+	if sub == "create" || sub == "start" {
+		name := flagValue("--name")
+		if c := find(last); sub == "start" && c != nil {
+			name = c.Name
+		}
+		if strings.HasSuffix(name, cfgSuffix) {
+			step += " cfg"
+		} else {
+			step += " run"
+		}
+	}
+	refuse := func() int {
+		fmt.Fprintln(os.Stderr, "Unable to find something")
+		fmt.Fprintln(os.Stderr, orDefault(faults.RefuseText, "Error response from daemon: synthetic-refusal"))
+		return 1
+	}
+	if slices.Contains(faults.Refuse, step) {
+		return refuse()
+	}
 	switch sub {
 	case "info":
 		id, root := orDefault(faults.DaemonID, "daemon-aaaa-1111"), orDefault(faults.DataRoot, "/srv/gharp-pilot/docker")
@@ -224,6 +255,26 @@ func fakeDocker(dir string, args []string) int {
 				return 1
 			}
 			switch format {
+			case neverRanFormat:
+				if faults.FailRan {
+					return 1
+				}
+				st := map[string]any{"Status": c.Status, "Running": c.Status == "running", "Pid": 0, "StartedAt": neverStarted}
+				if c.Started {
+					st["StartedAt"] = "2026-01-01T00:00:00Z"
+				}
+				if c.Status == "running" {
+					st["Pid"] = 4242
+				}
+				for k, v := range faults.Ran {
+					st[k] = v
+				}
+				id := c.ID
+				if faults.OtherID {
+					id = strings.Repeat("f", 64)
+				}
+				b, _ := json.Marshal(map[string]any{"Id": id, "Restart": orDefault(faults.Restart, "no"), "State": st})
+				fmt.Println(string(b))
 			case stateFormat:
 				fmt.Printf("{\"Status\":%q,\"ExitCode\":0}\n", c.Status)
 			case containerFormat:
@@ -267,6 +318,9 @@ func fakeDocker(dir string, args []string) int {
 	tmp := fmt.Sprintf("%s.%d", stateFile, os.Getpid())
 	if os.WriteFile(tmp, b, 0o600) != nil || os.Rename(tmp, stateFile) != nil {
 		return 4
+	}
+	if slices.Contains(faults.EffectThenRefuse, step) {
+		return refuse()
 	}
 	return code
 }
