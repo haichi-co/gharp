@@ -4,7 +4,7 @@
 # account, with the runtime up, BEFORE the agent's first start or while no
 # lease is held: the agent treats any container on that daemon as untracked
 # work. The image is pulled, a container is created and copied from, then both
-# are removed.
+# are removed, with the anonymous volume the image declares (#92).
 #
 #   extract-manager.sh --docker /path/to/docker --out /tmp/gharp-manager
 #                      [--socket /run/user/995/docker.sock]
@@ -31,7 +31,7 @@ d info --format '{{.SecurityOptions}}' | grep -q rootless || { echo "daemon does
 
 d pull --platform linux/arm64 "$IMAGE" >/dev/null
 cid=$(d create --platform linux/arm64 "$IMAGE")
-trap 'd rm -f "$cid" >/dev/null 2>&1 || true; d rmi "$IMAGE" >/dev/null 2>&1 || true' EXIT
+trap 'd rm -f -v "$cid" >/dev/null 2>&1 || true; d rmi "$IMAGE" >/dev/null 2>&1 || true' EXIT
 d cp "$cid:/usr/local/bin/gharp" "$OUT"
 chmod 0755 "$OUT"
 echo "extracted to $OUT"
