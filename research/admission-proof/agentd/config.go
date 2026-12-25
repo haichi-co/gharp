@@ -111,7 +111,6 @@ func DefaultTmpfs() []Tmpfs {
 	return []Tmpfs{
 		{Path: diagPath, Size: "32m"},
 		{Path: "/tmp", Size: "256m", Exec: true},
-		{Path: "/actions-runner/_work", Size: "1g", Exec: true},
 	}
 }
 

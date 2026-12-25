@@ -81,7 +81,7 @@ Copy `dist/` and `deploy/` to the host. `dist/` is not committed.
 
 #### Runner image
 
-`deploy/runner-image` is the upstream `myoung34/github-runner` ARM64 image, pinned by digest (runner 2.338.2), plus the `/gharp/entrypoint` wrapper of the [image contract](../research/admission-proof/protocol/PROTOCOL.md#image-contract). It also moves the tool cache (`AGENT_TOOLSDIRECTORY`) from the read-only root to `/actions-runner/_work/_tool`, so setup actions such as `actions/setup-node` can install into it. The cache is downloaded anew for every job. It shares the 1 GiB `_work` tmpfs with the checkout, the setup action's own downloads in `_work/_temp` and `node_modules`; package-manager caches go to the 256 MiB `/tmp` (`HOME`). A large `npm install` can run out of space. The published image below predates this change: publish a new one and repin its digest before Node jobs can work. CI (`runner-image.yml`) builds and checks it on every change and pushes nothing. To build it by hand (an amd64 machine needs QEMU for arm64):
+`deploy/runner-image` is the upstream `myoung34/github-runner` ARM64 image, pinned by digest (runner 2.338.2), plus the `/gharp/entrypoint` wrapper of the [image contract](../research/admission-proof/protocol/PROTOCOL.md#image-contract). It also keeps everything large on disk, in the lease's volume: the work directory (`/runner-state/_work`, with checkouts, `node_modules` and build output), the tool cache (`AGENT_TOOLSDIRECTORY`) and the listener's `HOME` with package-manager caches (see [Job disk space](#job-disk-space)). `/tmp` stays a 256 MiB tmpfs. The agent and the image change together: an agent without the `_work` tmpfs cannot run jobs on an older image. Publish the new image, repin its digest and install the matching agent in one step; changing the digest needs new journals, as in [Upgrading](#job-labels). CI (`runner-image.yml`) builds and checks it on every change and pushes nothing. To build it by hand (an amd64 machine needs QEMU for arm64):
 
 ```sh
 docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/runner-image
@@ -89,7 +89,7 @@ docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/r
 
 A pilot needs the image **published to a registry**. The agent pins `name@sha256:<64 hex>` and never pulls, and a `docker load`ed image has no repository digest, so loading it on the host is not enough. After publishing, pull that exact reference as the pilot account on the pilot daemon. Publish with the **Publish pilot runner image** workflow on `main`. It fails unless the `haichi-co/gharp-runner` package is confirmed private both before and after the push (the repository is public, the image must not be). Then copy the digest-pinned reference from the run summary. Use this same reference for promotion after pilot verification.
 
-**Published** (run 51290603636 from `main` `67a02ae`, 2026-12-23): `ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3`. The templates carry it. An anonymous pull is refused. The digest names a manifest list with the ARM64 image and its build-provenance attestation; the ARM64 daemon picks its platform. On the host, as the pilot account against the pilot socket only, sign in with the token the host already holds and pull that exact reference:
+**Published** (run 51290603636 from `main` `67a02ae`, 2026-12-23): `ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3`. The templates carry it. **It predates issue #99: do not run it with the current agent**, which no longer mounts a `_work` tmpfs, so its jobs cannot write their work directory. Publish a new image and repin it first. An anonymous pull is refused. The digest names a manifest list with the ARM64 image and its build-provenance attestation; the ARM64 daemon picks its platform. On the host, as the pilot account against the pilot socket only, sign in with the token the host already holds and pull that exact reference:
 
 ```sh
 DOCKER_HOST=unix:///run/user/995/docker.sock docker login ghcr.io -u <GITHUB_USER> --password-stdin <<<"$GHCR_TOKEN"
@@ -328,7 +328,7 @@ The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the 
 **A workflow without this line is cancelled, re-run, queued on your runner again, and then left alone.** It gains nothing and loses its place in the queue. Set `action = "keep"` for every repository until all its workflows have the line. Use it as the `runs-on` of every job that may move:
 
 ```yaml
-runs-on: ${{ github.run_attempt != 1 && github.triggering_actor == 'gharp-haichi[bot]' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+runs-on: ${{ github.run_attempt != 1 && github.triggering_actor == 'gharp-haichi[bot]' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","gharp"]') }}
 ```
 
 `ubuntu-latest` is x64 and your runner is ARM64; name a GitHub ARM64 label instead if the job needs ARM64 and your plan offers one. A manual re-run goes back to your runner, and can be moved again, at most three moves per run.
@@ -564,6 +564,16 @@ The slot stays held until the daemon answers as the pinned one and is empty, the
 
 A failed Docker change with neither line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete.
 
+## Job disk space
+
+A job writes to its own volume on the pilot filesystem, the 15 GiB image mounted at `/srv/gharp-pilot`, which also holds the runner image, the daemon's state and logs. That filesystem's free space is the job's hard disk and file-count limit, so a job cannot fill the server's disk. There is no smaller per-job quota; with one slot, one job can use all the free space. The volume is removed with the lease and the next job starts with an empty one. Memory stays limited to 3 GiB.
+
+A job that fills the filesystem fails with `No space left on device`. Check `df -h /srv/gharp-pilot` and `df -i /srv/gharp-pilot` after a large job. `/tmp` is still a 256 MiB tmpfs.
+
+- **The daemon stays up:** removing the job's volume worked on a full filesystem in a test with a root daemon. With the rootless daemon it is unverified.
+- **The daemon restarts while the filesystem is full** (reboot or crash during such a job): it cannot start (reproduced with a root daemon), so nothing can be verified or removed. Free space first without deleting anything by hand: with the stack and runtime stopped and the image unmounted, the owner can grow the image (`truncate -s` to a larger size, `e2fsck -f`, `resize2fs`) or release reserved blocks (`tune2fs -m`). Neither step has been tried on the host.
+- **Cleanup of a very large volume** took about 14 s of the agent's 25 s call budget in a test with 800,000 files. A first cleanup after an agent restart that exceeds it leaves the lease quarantined, as in [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+
 ## Coexistence with the existing OCI runners
 
 gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
@@ -592,6 +602,8 @@ Keep `agent.db.daemon` and `agent.db.network` in place. Check the two paths agai
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
 
+**Before installing an older agent** (from before issue #99): install the image it was deployed with at the same time. The older agent runs the newer image, but the digest is pinned in both journals, so changing it back needs new journals (see [Upgrading](#job-labels)).
+
 **Before installing an older broker** (from before issue #108): once any job has been made eligible again, the broker journal holds records an older broker cannot read. It exits with `broker failed: broker startup failed: store` and changes nothing. They are never dropped. Either reinstall the current broker, or follow [Replacing the journals](#replacing-the-journals). Upgrading needs no step: existing journals are read as they are. Jobs whose launch was already spent before the upgrade are not revived; re-run or cancel them.
 
 **Before installing an older broker or agent** (from before issues #110 and #111): make sure no job runs, and replace both together. No journal change needs undoing, but an older broker stops a running job when it starts, and a newer broker does not start over a lease whose job may be running with an older agent. Restore the previous unit files if you want the old start limit.
@@ -617,7 +629,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 - Allowlist changes take effect only at a restart of `gharp-broker` and `gharp-ghapi`; a mediator restart leaves the manager's reads failing for up to about 55 minutes.
 - While the broker is down, nothing enforces a running job's maximum runtime, and webhooks are not received.
 - Stopping the agent stops the broker (`BindsTo=`); agent recovery upholds the broker (`Upholds=`, #67). Stop both to keep the broker down.
-- Resource limits on the four services, the tmpfs sizes (`/tmp` 256m, `_work` 1g; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
+- Resource limits on the four services, the tmpfs sizes (`/tmp` 256m; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
 - The mediator does not authenticate the manager; only loopback reachability protects it. Job containers must not reach it (job network rules, #5).
 - Ghost registrations are no longer cleaned up by the manager; cleanup rests on the broker's settlement (#59).
 - A broker or agent restart takes over a running job; a host reboot ends it. A lease with a proven [refused start, or a failure before any Docker change](#a-refused-start), releases by itself. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
