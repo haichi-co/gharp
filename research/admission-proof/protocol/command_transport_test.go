@@ -75,7 +75,7 @@ func newCommandTransportFixture(t *testing.T) *commandTransportFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(remote.Close)
-	q := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: "pilot,linux,self-hosted", Image: f.cfg.Image}
+	q := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: strings.Join(RunnerLabels(), ","), Image: f.cfg.Image}
 	return &commandTransportFixture{f, remote, cc, ca, endpoint, q, minted, sup}
 }
 func TestCommandTransportLaunchReplayAndFields(t *testing.T) {

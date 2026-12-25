@@ -166,7 +166,7 @@ func Start(ctx context.Context, c Config, o Options) (_ *Broker, err error) {
 		listeners = append(listeners, l)
 	}
 	config := proof.Config{AppID: allowlist.AppID, Namespace: c.Namespace, Image: c.Image, Labels: c.Labels,
-		PilotLabel: c.PilotLabel, WebhookSecret: webhookSecret, MaxSnapshotAge: observationAge}
+		WebhookSecret: webhookSecret, MaxSnapshotAge: observationAge}
 	grace := o.SettleGrace
 	if grace <= 0 {
 		grace = settleGrace

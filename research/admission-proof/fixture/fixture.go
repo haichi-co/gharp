@@ -175,7 +175,7 @@ type Harness struct {
 func New(t testing.TB) *Harness {
 	t.Helper()
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	cfg := proof.Config{AppID: 55, Namespace: "fixture-pool-", Image: "fixture.invalid/runner@sha256:" + strings.Repeat("a", 64), PilotLabel: "pilot-only", Labels: []string{"self-hosted", "Linux", "trusted", "pilot-only"}, WebhookSecret: []byte("synthetic-fixture-only-not-a-real-secret"), MaxSnapshotAge: 5 * time.Second}
+	cfg := proof.Config{AppID: 55, Namespace: "fixture-pool-", Image: "fixture.invalid/runner@sha256:" + strings.Repeat("a", 64), PilotLabel: "gharp", Labels: []string{"self-hosted", "Linux", "ubuntu", "gharp", "trusted"}, WebhookSecret: []byte("synthetic-fixture-only-not-a-real-secret"), MaxSnapshotAge: 5 * time.Second}
 	id := proof.Identity{OrgID: 10, RepoID: 20, InstallationID: 30, FullName: "fixture-org/repo"}
 	a := &Authority{states: map[int64]proof.Snapshot{}, repositories: map[string]proof.Snapshot{}}
 	h := &Harness{Journal: proof.NewMemoryJournal(), Authority: a, Runtime: NewRuntime(), Config: cfg, Policy: proof.Policy{Version: 1, ExpiresAt: now.Add(time.Hour), Entries: []proof.Identity{id}}, Now: now}

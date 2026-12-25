@@ -132,32 +132,19 @@ func RecoverGatewayWith(ctx context.Context, s *Store, c proof.Config, a RepoAut
 
 func NewDurableGateway(ctx context.Context, s *Store, o Owner, c proof.Config, a RepoAuthority, timing Timing, now func() time.Time) (*DurableGateway, error) {
 	labels, err := LabelDigest(c.Labels)
-	if s == nil || a == nil || now == nil || err != nil || c.AppID <= 0 || len(c.WebhookSecret) == 0 || !timing.valid(c.MaxSnapshotAge) || !image.MatchString(c.Image) || !strings.HasSuffix(c.Namespace, "-") {
+	if s == nil || a == nil || now == nil || err != nil || !IsRunnerLabels(c.Labels) || c.AppID <= 0 || len(c.WebhookSecret) == 0 || !timing.valid(c.MaxSnapshotAge) || !image.MatchString(c.Image) || !strings.HasSuffix(c.Namespace, "-") {
 		return nil, ErrStore
 	}
 	if _, err = LabelDigest([]string{c.Namespace}); err != nil || c.Namespace != strings.ToLower(c.Namespace) {
 		return nil, ErrStore
 	}
-	pilot := strings.ToLower(c.PilotLabel)
-	if pilot == "self-hosted" || pilot == "linux" || pilot == "trusted" || pilot == "" {
-		return nil, ErrStore
-	}
-	found := false
-	for _, l := range c.Labels {
-		if strings.ToLower(l) == pilot {
-			found = true
-		}
-	}
-	if !found {
-		return nil, ErrStore
-	}
 	pin, _ := json.Marshal(struct {
-		AppID                           int64
-		Namespace, Image, Labels, Pilot string
-		MaxAge                          time.Duration
-		Timing                          Timing
-		Registration                    string
-	}{c.AppID, c.Namespace, c.Image, labels, pilot, c.MaxSnapshotAge, timing, "v2-repository-ephemeral"})
+		AppID                    int64
+		Namespace, Image, Labels string
+		MaxAge                   time.Duration
+		Timing                   Timing
+		Registration             string
+	}{c.AppID, c.Namespace, c.Image, labels, c.MaxSnapshotAge, timing, "v2-repository-ephemeral"})
 	sum := sha256.Sum256(pin)
 	configDigest := hex.EncodeToString(sum[:])
 	err = s.change(ctx, &o, func(st *state) error {
@@ -269,8 +256,7 @@ func (g *DurableGateway) observeDemand(ctx context.Context, id proof.Identity, j
 	if err != nil {
 		return demandObservation{}, err
 	}
-	labels, err := LabelDigest(job.Labels)
-	if err != nil || labels != g.labels || job.Status != "queued" || job.RunnerID != 0 || job.RunnerName != "" {
+	if !AcceptsJobLabels(job.Labels) || job.Status != "queued" || job.RunnerID != 0 || job.RunnerName != "" {
 		return demandObservation{scope, job}, ErrQuarantined
 	}
 	return demandObservation{scope, job}, nil
@@ -453,8 +439,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 
 	var observation demandObservation
 	if queued {
-		labels, labelErr := LabelDigest(e.Job.Labels)
-		if labelErr != nil || labels != g.labels || !e.validScope() || e.Job.ID <= 0 || e.Job.RunnerID != 0 {
+		if !AcceptsJobLabels(e.Job.Labels) || !e.validScope() || e.Job.ID <= 0 || e.Job.RunnerID != 0 {
 			return false, http.StatusOK
 		}
 		observation, err = g.observeDemand(ctx, e.identity(), e.Job.ID)

@@ -38,7 +38,6 @@ type Config struct {
 	Namespace         string   `json:"namespace"`
 	Image             string   `json:"image"`
 	Labels            []string `json:"labels"`
-	PilotLabel        string   `json:"pilotLabel"`
 	Webhook           struct {
 		Listen string `json:"listen"`
 		// Manager is the base URL of the upstream manager on loopback.
@@ -83,7 +82,7 @@ func LoadConfig(path string) (Config, error) {
 }
 
 func (c Config) validate() error {
-	for _, v := range []string{c.Store.Path, c.Store.ID, c.Namespace, c.Image, c.PilotLabel,
+	for _, v := range []string{c.Store.Path, c.Store.ID, c.Namespace, c.Image,
 		c.Webhook.Listen, c.Command.Listen, c.Reconciler.Listen, c.Agent.URL} {
 		if v == "" {
 			return errConfig

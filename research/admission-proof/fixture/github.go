@@ -58,7 +58,7 @@ func NewGitHub(t testing.TB, now func() time.Time) *GitHub {
 func JobAnswer(jobID, runID int64, status string, runner int64, name string) map[string]any {
 	out := map[string]any{"id": jobID, "run_id": runID, "run_attempt": 1, "status": status,
 		"run_url": "https://api.github.com/repos/haichi-co/repo/actions/runs/" + strconv.FormatInt(runID, 10),
-		"labels":  []string{"self-hosted", "Linux", "trusted", "pilot-only"}, "runner_id": nil, "runner_name": nil}
+		"labels":  []string{"self-hosted", "Linux", "ubuntu", "gharp", "trusted"}, "runner_id": nil, "runner_name": nil}
 	if runner != 0 {
 		out["runner_id"], out["runner_name"] = runner, name
 	}

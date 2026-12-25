@@ -55,13 +55,13 @@ Doppler project `haichi-co`, config `prd`. The three secrets exist in `prd` (and
 | Manager settings | no | none | `/etc/gharp/manager.env` | manager |
 | App ID, org and repo IDs | no | none | inside the allowlist (installation IDs are only given to `seed-manager.py`) | broker, mediator |
 
-Settings that must agree across files, or the broker, agent and manager refuse each other: `image` (broker, agent, `RUNNER_IMAGE`), `labels` and `pilotLabel` (broker, agent, `RUNNER_LABELS`), `namespace` = `RUNNER_NAME_PREFIX` + `GHARP_INSTANCE_ID` + `-` (`gharp-pilot-`), broker `store.id` = agent `brokerStoreId`, and the agent's `dataRoot` = the pilot daemon's data root (also the smoke script's `--data-root`) with `docker.uid` = the uid in `docker.host` and in the agent unit's socket path. `deploytest` checks the file-to-file agreements on the templates.
+Settings that must agree across files, or the broker, agent and manager refuse each other: `image` (broker, agent, `RUNNER_IMAGE`), `labels` (broker, agent, `RUNNER_LABELS` and the fixed list in `RUNNER_COMMAND`; see [Job labels](#job-labels)), `namespace` = `RUNNER_NAME_PREFIX` + `GHARP_INSTANCE_ID` + `-` (`gharp-pilot-`), broker `store.id` = agent `brokerStoreId`, and the agent's `dataRoot` = the pilot daemon's data root (also the smoke script's `--data-root`) with `docker.uid` = the uid in `docker.host` and in the agent unit's socket path. `deploytest` checks the file-to-file agreements on the templates.
 
 The manager's environment is inherited by the `RUNNER_COMMAND` child, so the `GHARP_COMMAND_*` and `GHARP_RECONCILE_*` variables in `manager.env` reach `gharp-launch` and the `gharp-docker` shim. With `GITHUB_API_BASE` set, no manager API call reaches `api.github.com`; `GITHUB_WEB_BASE` stays `https://github.com` and only builds the repository URL.
 
 `RUNNER_COMMAND` must contain all five upstream placeholders (`ContainerName`, `RegistrationToken`, `RunnerName`, `RepoURL`, `Labels`) as a substring, yet `gharp-launch` takes exactly five arguments and no token. Each array element is rendered separately by `text/template`, with no shell, so the token placeholder is hidden in a template comment inside the first element (`{{.RepoURL}}{{/* {{.RegistrationToken}} */}}`): it renders to the repository URL alone, the token never appears, and `gharp-launch` gets five arguments.
 
-Fixed in the manager unit and env: `GITHUB_API_BASE=http://127.0.0.1:8081` (the mediator), `RUNNER_COMMAND` pointing at `gharp-launch`, `MAX_CONCURRENT_RUNNERS=1`, the pilot label, the pinned image.
+Fixed in the manager unit and env: `GITHUB_API_BASE=http://127.0.0.1:8081` (the mediator), `RUNNER_COMMAND` pointing at `gharp-launch`, `MAX_CONCURRENT_RUNNERS=1`, the runner labels, the pinned image.
 
 ## Install order
 
@@ -246,9 +246,19 @@ sudo journalctl -u gharp-broker -u gharp-agent -u gharp-ghapi -u gharp-manager -
 
 Expect four `active`, listeners only on `127.0.0.1` (the manager's `:9000` is reachable only from loopback because of the unit's IP filter), `/healthz` answering, and no `startup failed` line. The broker's start failures name a stage (`allowlist`, `agent certificates`, `recovery`, ...) and never a value. The repository does not document the log text for an admission or denial, so judge those by GitHub and the runner list.
 
-**It works when:** a workflow in an allowlisted private repository with `runs-on: [self-hosted, linux, gharp-pilot-test]` starts a runner named `gharp-pilot-...`, runs, and the job finishes; the same workflow in a repository that is not listed stays queued and creates nothing (`docker ps -a` on the pilot socket stays empty); and the two protected runner services are still `active` with unchanged start times.
+**It works when:** a workflow in an allowlisted private repository with `runs-on: [gharp, linux]` starts a runner named `gharp-pilot-...`, runs, and the job finishes; the same workflow in a repository that is not listed stays queued and creates nothing (`docker ps -a` on the pilot socket stays empty); and the two protected runner services are still `active` with unchanged start times.
 
 After a job, the lease slot is not free at once: the broker deletes the lease's own runner if GitHub still lists it, then needs it absent for a continuous 2-minute grace before it retires the lease. A GitHub error or a runner found listed again restarts that grace. A second job therefore starts at the earliest about 2 minutes after the first one's container is gone, with no broker restart. A failed registration-token request frees the slot by itself (#71).
+
+## Job labels
+
+A job is served when its `runs-on` names `linux` or `ubuntu`, plus `self-hosted` or `gharp`, in any letter case. `trusted` is accepted and never required. Any other label refuses the job, including `ubuntu-latest`, `x64` and `host`.
+
+Every runner registers with all five: `self-hosted`, `linux`, `ubuntu`, `gharp`, `trusted`. GitHub, not gharp, then picks which queued job a runner takes, and it can give it any job whose labels are a subset of the five, including one gharp would not have started a runner for (`runs-on: [linux]` alone, say) in the same repository. The job the runner was started for then stays queued on gharp: its admission is spent and no second runner is started for it. Re-run it, or cancel it.
+
+The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the literal in `RUNNER_COMMAND` must all carry exactly it.
+
+**Upgrading from the pilot-label configuration.** Both journals pin the old labels and refuse to open with the new ones. First stop the webhook ingress or disable the App's webhook, so that no job arrives while the stack is down. Wait until no job is running or queued for gharp, the last lease has settled (at least the 2-minute grace after its job; its repository lists no `gharp-pilot-*` runner), and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Then stop the four services, remove `pilotLabel` from `broker.json`, set the labels in both JSON files and `manager.env` (copy `RUNNER_COMMAND` from the template), install the new binaries, move `broker.db` and `agent.db` aside (keep them; keep `agent.db.daemon` and `agent.db.network` in place), and run both `-provision` commands of step 6. Replay history starts empty. Start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works), re-enable the webhook or ingress, and change any `runs-on` that names `gharp-pilot-test`: those jobs are now refused.
 
 ## Add an organization or repository
 
@@ -270,7 +280,7 @@ systemctl is-active gharp-broker gharp-ghapi
 
 Keep the Doppler copy current (non-secret): `doppler secrets set GHARP_ALLOWLIST "$(cat /etc/gharp/allowlist.json)" --project haichi-co --config prd`.
 
-Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start to drain, so the first start afterwards may take longer); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones; the script is idempotent), start it. Then run a test job with the pilot label. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
+Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start to drain, so the first start afterwards may take longer); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones; the script is idempotent), start it. Then run a test job with `runs-on: [gharp, linux]`. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
 
 ## Remove an organization or repository
 
@@ -419,7 +429,7 @@ If recovery stays blocked, stop the pilot stack and its dedicated ingress as des
 
 ## Coexistence with the existing OCI runners
 
-Start with the unique test label `gharp-pilot-test` (already in the templates). Do not use `trusted` or a label the existing runners carry until validation has passed, and check first: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Switching to the production labels, and retiring the old runner, are later steps outside this runbook: change `labels`/`pilotLabel` in `broker.json` and `agent.json` and `RUNNER_LABELS` together. Labels must be lowercase here (the agent rejects uppercase; GitHub matches case-insensitively), so the README's `Linux` becomes `linux` (open question 4).
+gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
 
 ## Rollback
 
@@ -432,7 +442,7 @@ sudo systemctl stop gharp-manager gharp-ghapi gharp-broker gharp-agent
 sudo systemctl disable gharp-broker gharp-manager gharp-ghapi gharp-agent   # only if they were ever enabled
 ```
 
-Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot`. Queued jobs with the test label simply stay queued; the original runners keep serving everything else. A runner registration left on GitHub (repository Settings, Actions, Runners) can be removed by hand. Removing the allowlist entries or uninstalling the App closes the routes without touching the host.
+Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot`. Queued jobs that only gharp can serve stay queued; the original runners keep serving what matches their labels. A runner registration left on GitHub (repository Settings, Actions, Runners) can be removed by hand. Removing the allowlist entries or uninstalling the App closes the routes without touching the host.
 
 ## Known limits
 
@@ -451,7 +461,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 
    Read from the host on 2026-12-24 (read-only): pilot account `gharp-pilot` (uid and gid 995, shell `nologin`, home `/srv/gharp-pilot/home`); Docker 29.10.1 static binaries in `/opt/gharp-pilot/29.10.1/bin` (CLI `docker`, `dockerd-rootless.sh`, `rootlesskit`); data root `/srv/gharp-pilot/data`; socket `/run/user/995/docker.sock`. `/srv/gharp-pilot` is the mount point of the 15 GiB image `/var/lib/gharp-pilot/storage.ext4`, currently unmounted, so the home and its user unit `gharp-pilot-docker.service` and `daemon.json` are only visible once it is mounted. No lingering, no autostart. Slice `user-995.slice`: 1.25 CPU, 4 GiB, no swap, 768 tasks. The host's `gh` is signed in as agent-hachi with a token that includes `write:packages`, enough to pull the private runner image. `cloudflared` is not installed; `tailscale`, `nft`, `doppler`, `jq`, `flock` and `python3` are. The commands to mount the image and start and stop the runtime are in [Job runtime](#job-runtime-decision-83).
 3. **Doppler secret names**: resolved 2026-12-24. `GHARP_APP_PRIVATE_KEY`, `GHARP_WEBHOOK_SECRET` and `GHARP_MANAGER_ADMIN_TOKEN` exist in `haichi-co` / `prd` and `dev`, plus `GHARP_APP` (non-secret metadata).
-4. **Label case.** README says `Linux`, `trusted`; the agent accepts lowercase labels only.
+4. **Label case.** Resolved: jobs may write labels in any case; the configuration lists them in lowercase.
 
 Settled since the first draft: the token placeholder (hidden in a template comment), seeding the manager (`seed-manager.py`), environment inheritance, all-repositories installs (admitted), the mediator reading the allowlist (#60), registration settlement (#59), and the freed slot after a failed registration-token request (#71).
 

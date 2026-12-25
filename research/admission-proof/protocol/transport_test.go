@@ -145,12 +145,12 @@ func transportKey() Key { return Key{"store", 1, "lease", "request"} }
 
 func transportLease() Lease {
 	r := testReceipt(4)
-	r.LabelsDigest, _ = LabelDigest([]string{"pilot", "linux", "self-hosted"})
+	r.LabelsDigest, _ = LabelDigest(RunnerLabels())
 	m := LaunchManifest{Namespace: "fixture-"}
 	m.Request.RepoURL = "https://github.com/" + r.Identity.FullName
 	m.Request.RunnerName = "fixture-4-1234abcd"
 	m.Request.ContainerName = m.Request.RunnerName
-	m.Request.Labels = "pilot,linux,self-hosted"
+	m.Request.Labels = strings.Join(RunnerLabels(), ",")
 	m.Request.Image = r.Image
 	return Lease{Key: transportKey(), Receipt: r, Phase: Bootstrapping, TokenExpiresUnix: time.Now().Add(time.Hour).Unix(), Manifest: &m}
 }

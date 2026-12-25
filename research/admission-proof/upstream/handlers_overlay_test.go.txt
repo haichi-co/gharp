@@ -46,7 +46,7 @@ func TestDurableGatewayRealWebhookRecovery(t *testing.T) {
 			case "api-down":
 				h.Authority.Fail(errors.New("fixture offline"))
 			case "no-pilot":
-				s.Labels = []string{"self-hosted", "Linux", "trusted"}
+				s.Labels = []string{"self-hosted", "trusted"} // no system label
 				h.Authority.Set(1, s)
 				body = h.Body(1, "queued")
 			}

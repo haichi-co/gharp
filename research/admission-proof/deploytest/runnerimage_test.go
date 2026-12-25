@@ -13,15 +13,17 @@ import (
 	"testing"
 
 	"gharp.local/admissionproof/agentd"
+	"gharp.local/admissionproof/protocol"
 )
 
 const (
-	runnerToken  = "AAAA-secret-registration-token"
-	runnerBase   = "docker.io/myoung34/github-runner@sha256:88b207ee728a50a43bbdd66af5d8c5e93ff88a01713a3928b4d58718ae0ad92f"
-	runnerURL    = "https://github.com/example-org/example.repo"
-	runnerName   = "gharp-pilot-1-0a1b2c3d"
-	runnerLabels = "self-hosted,linux,gharp-pilot-test"
+	runnerToken = "AAAA-secret-registration-token"
+	runnerBase  = "docker.io/myoung34/github-runner@sha256:88b207ee728a50a43bbdd66af5d8c5e93ff88a01713a3928b4d58718ae0ad92f"
+	runnerURL   = "https://github.com/example-org/example.repo"
+	runnerName  = "gharp-pilot-1-0a1b2c3d"
 )
+
+var runnerLabels = strings.Join(protocol.RunnerLabels(), ",")
 
 // match returns the first group of the one match of pattern in a runner-image file.
 func match(t *testing.T, file, pattern string) string {

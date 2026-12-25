@@ -55,6 +55,8 @@ func TestConfigIsStrictAndPinsImmutableImage(t *testing.T) {
 		"no namespace dash": func(c *Config) { c.Namespace = "gharp-pilot" },
 		"no labels":         func(c *Config) { c.Labels = nil },
 		"bad label":         func(c *Config) { c.Labels = []string{"a b"} },
+		"label subset":      func(c *Config) { c.Labels = []string{"self-hosted", "linux"} },
+		"extra label":       func(c *Config) { c.Labels = append(protocol.RunnerLabels(), "host") },
 		"relative state":    func(c *Config) { c.Runner.StateDir = "state" },
 		"tmpfs dup":         func(c *Config) { c.Runner.Tmpfs = []Tmpfs{{Path: "/tmp", Size: "1m"}, {Path: "/tmp", Size: "1m"}} },
 		"tmpfs unbounded":   func(c *Config) { c.Runner.Tmpfs = []Tmpfs{{Path: "/tmp", Size: ""}} },

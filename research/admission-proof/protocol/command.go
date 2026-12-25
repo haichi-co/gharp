@@ -36,6 +36,43 @@ func LabelDigest(labels []string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// runnerLabels is what every runner registers with: the whole accepted
+// vocabulary, so GitHub can match every job AcceptsJobLabels admits.
+var runnerLabels = []string{"self-hosted", "linux", "ubuntu", "gharp", "trusted"}
+
+// RunnerLabels returns a copy of the labels every runner registers with.
+func RunnerLabels() []string { return slices.Clone(runnerLabels) }
+
+// IsRunnerLabels reports whether labels are exactly RunnerLabels, in any order
+// and letter case.
+func IsRunnerLabels(labels []string) bool {
+	got, err := LabelDigest(labels)
+	want, wantErr := LabelDigest(runnerLabels)
+	return err == nil && wantErr == nil && got == want
+}
+
+// AcceptsJobLabels is the admission rule for a job's runs-on labels: linux or
+// ubuntu, plus self-hosted or gharp, in any letter case. trusted is accepted and
+// never required. Any other label, or a repeated one, refuses the job.
+func AcceptsJobLabels(labels []string) bool {
+	var system, pool bool
+	seen := map[string]bool{}
+	for _, label := range labels {
+		// ASCII only: Unicode case mapping would let look-alikes through.
+		if strings.IndexFunc(label, func(r rune) bool { return r > 0x7f }) >= 0 {
+			return false
+		}
+		label = strings.ToLower(label)
+		if seen[label] || !slices.Contains(runnerLabels, label) {
+			return false
+		}
+		seen[label] = true
+		system = system || label == "linux" || label == "ubuntu"
+		pool = pool || label == "self-hosted" || label == "gharp"
+	}
+	return system && pool
+}
+
 // CommandAdapter is a trusted local binding, not a network launch endpoint.
 // Namespace is immutable per adapter and must match the pinned manager instance.
 type CommandAdapter struct {

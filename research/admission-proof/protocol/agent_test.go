@@ -71,7 +71,7 @@ func (b *agentBackend) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 }
 func agentPolicy() RuntimePolicy {
 	l := transportLease()
-	return RuntimePolicy{l.Key.StoreID, l.Manifest.Namespace, l.Receipt.Image, []string{"pilot", "linux", "self-hosted"}}
+	return RuntimePolicy{l.Key.StoreID, l.Manifest.Namespace, l.Receipt.Image, RunnerLabels()}
 }
 
 type agentFixture struct {

@@ -47,7 +47,7 @@ const (
 	image         = "fixture.invalid/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 )
 
-var labels = []string{"self-hosted", "Linux", "trusted", "pilot-only"}
+var labels = []string{"self-hosted", "Linux", "ubuntu", "gharp", "trusted"}
 
 // main (by name and ID) and control (by name) are allowlisted and admissible.
 // The others are known to the fake GitHub, so only the allowlist can deny them.
@@ -132,7 +132,7 @@ func newEnv(t *testing.T) *env {
 	e.writeAllowlist()
 	c.AppKeyFile = e.file("app.pem", appKey)
 	c.WebhookSecretFile = e.file("webhook", []byte(webhookSecret+"\n"))
-	c.Namespace, c.Image, c.Labels, c.PilotLabel = namespace, image, labels, "pilot-only"
+	c.Namespace, c.Image, c.Labels = namespace, image, labels
 	c.Webhook.Listen, c.Webhook.Manager = freeAddress(t), manager.URL
 	c.Command = broker.Endpoint{Listen: freeAddress(t), TLS: e.tls("command", "broker.test", "manager.test")}
 	c.Reconciler = broker.Endpoint{Listen: freeAddress(t), TLS: e.tls("reconciler", "broker.test", "manager.test")}
@@ -722,7 +722,7 @@ func allowRepo(repo ghrepo.Repo) func(*env) {
 }
 
 func TestDenyMatrix(t *testing.T) {
-	missingLabel := labels[:3]
+	missingLabel := []string{"self-hosted", "trusted"} // no system label
 	noLabelBody := fixture.JSON(event("queued", mainRepo, object{"id": 1, "labels": missingLabel}))
 	for name, c := range map[string]struct {
 		repo    fixture.Repo // Denied repository; main by default.
@@ -761,8 +761,8 @@ func TestDenyMatrix(t *testing.T) {
 			status: 503, asked: true, sameJob: true},
 		"removed from installation at GitHub": {prepare: func(e *env) { e.override("token", 422, nil) },
 			status: 503, asked: true, sameJob: true},
-		"missing pilot label": {body: noLabelBody, status: 200, sameJob: true},
-		"pilot label gone at GitHub": {prepare: func(e *env) { e.override("job", 0, object{"labels": missingLabel}) },
+		"missing system label": {body: noLabelBody, status: 200, sameJob: true},
+		"system label gone at GitHub": {prepare: func(e *env) { e.override("job", 0, object{"labels": missingLabel}) },
 			status: 200, asked: true, sameJob: true},
 		"newly installed without entry": {repo: newInstal, prepare: func(e *env) {
 			created := object{"action": "created", "installation": object{"id": 31, "account": object{"id": 11, "type": "Organization"}}}
@@ -1005,7 +1005,7 @@ func TestStartupFailsClosed(t *testing.T) {
 		{"empty bind host", "listener", func() { e.config.Webhook.Listen = ":0" }},
 		{"non-loopback bind", "listener", func() { e.config.Reconciler.Listen = "192.0.2.1:8443" }},
 		{"agent unreachable", "recovery", func() { e.config.Agent.URL = "https://" + freeAddress(t) }},
-		{"pilot not in labels", "recovery", func() { e.config.PilotLabel = "absent" }},
+		{"labels are not the runner set", "recovery", func() { e.config.Labels = []string{"self-hosted", "linux"} }},
 		{"mutable image", "recovery", func() { e.config.Image = "runner:latest" }},
 		{"remote manager", "configuration", func() { e.config.Webhook.Manager = "http://192.0.2.1:8080" }},
 		{"manager with path", "configuration", func() { e.config.Webhook.Manager += "/elsewhere" }},

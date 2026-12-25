@@ -14,7 +14,7 @@ func commandFixture(t *testing.T) (*protocolFixture, *CommandAdapter, proof.Laun
 	// Provision a fresh job with the explicit shared label-digest contract.
 	r := testReceipt(4)
 	var err error
-	r.LabelsDigest, err = LabelDigest([]string{"self-hosted", "linux", "pilot"})
+	r.LabelsDigest, err = LabelDigest(RunnerLabels())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +25,7 @@ func commandFixture(t *testing.T) (*protocolFixture, *CommandAdapter, proof.Laun
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := proof.LaunchRequest{RepoURL: "https://github.com/" + r.Identity.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: "self-hosted,linux,pilot", Image: r.Image}
+	q := proof.LaunchRequest{RepoURL: "https://github.com/" + r.Identity.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: strings.Join(RunnerLabels(), ","), Image: r.Image}
 	return f, a, q
 }
 func TestCommandBindsEveryLaunchField(t *testing.T) {
@@ -39,7 +39,7 @@ func TestCommandBindsEveryLaunchField(t *testing.T) {
 		"job":             func(q *proof.LaunchRequest) { q.RunnerName = "fixture-5-1234abcd"; q.ContainerName = q.RunnerName },
 		"image":           func(q *proof.LaunchRequest) { q.Image = "untrusted:latest" },
 		"labels":          func(q *proof.LaunchRequest) { q.Labels = "self-hosted,linux" },
-		"duplicate":       func(q *proof.LaunchRequest) { q.Labels += ",PILOT" },
+		"duplicate":       func(q *proof.LaunchRequest) { q.Labels += ",GHARP" },
 	}
 	for name, change := range mutations {
 		t.Run(name, func(t *testing.T) {
@@ -58,7 +58,7 @@ func TestCommandBindsEveryLaunchField(t *testing.T) {
 func TestCommandDurableReplayAndAuthority(t *testing.T) {
 	t.Run("reopen", func(t *testing.T) {
 		f, a, q := commandFixture(t)
-		q.Labels = "PILOT,linux,SELF-HOSTED"
+		q.Labels = "TRUSTED,GHARP,ubuntu,linux,SELF-HOSTED"
 		ctx := context.Background()
 		if e := a.Launch(ctx, f.owner, q, "cmd-lease", "cmd-request"); e != nil {
 			t.Fatal(e)
