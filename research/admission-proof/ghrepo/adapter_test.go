@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"maps"
 	"net/http"
 	"path/filepath"
@@ -77,6 +78,16 @@ func fail(route string, status int) func(string, obj) (int, obj) {
 			return 0, nil
 		}
 		return status, obj{"message": "upstream-detail"}
+	}
+}
+
+// both applies whichever change matches the route.
+func both(a, b func(string, obj) (int, obj)) func(string, obj) (int, obj) {
+	return func(r string, out obj) (int, obj) {
+		if status, body := a(r, out); status != 0 {
+			return status, body
+		}
+		return b(r, out)
 	}
 }
 
@@ -163,7 +174,6 @@ func TestReportsDriftForTheGatewayToDeny(t *testing.T) {
 	}{
 		"public":             {set("repository", "private", false), func(v protocol.ScopeSnapshot) bool { return v.Visibility != "private" }},
 		"internal":           {set("repository", "visibility", "internal"), func(v protocol.ScopeSnapshot) bool { return v.Visibility == "internal" }},
-		"suspended":          {set("installation", "suspended_at", now), func(v protocol.ScopeSnapshot) bool { return v.Suspended }},
 		"other app":          {set("installation", "app_id", 56), func(v protocol.ScopeSnapshot) bool { return v.AppID == 56 }},
 		"replaced repo":      {set("repository", "id", 21), func(v protocol.ScopeSnapshot) bool { return v.Identity != id }},
 		"renamed repo":       {set("repository", "full_name", "haichi-co/renamed"), func(v protocol.ScopeSnapshot) bool { return v.Identity != id }},
@@ -196,7 +206,7 @@ func TestFailuresAreUnavailableAndNeverRetried(t *testing.T) {
 		"run total null":       {set("runs", "total_count", nil), scan, 2},
 		"run total omitted":    {drop("runs", "total_count"), scan, 2},
 		"not installed":        {fail("installation", 404), scope, 1},
-		"not selected":         {fail("token", 422), scope, 2},
+		"not selected":         {fail("token", 422), scope, 3},
 		"rate limited":         {fail("repository", 429), scope, 3},
 		"owner mismatch":       {set("repository", "owner", obj{"id": 11, "type": "Organization"}), scope, 3},
 		"broader token":        {set("token", "repository_selection", "all"), scope, 2},
@@ -568,6 +578,39 @@ func TestRunnerBusyNeedsAClearAnswer(t *testing.T) {
 		}
 		if busy, err := a.RunnerBusy(context.Background(), lease(2, "pool-1")); err == nil {
 			t.Fatal(name, "answered", busy)
+		}
+	}
+}
+
+// Only a clear answer says the access is gone. Anything else is unknown, which
+// must not remove a running job (#110).
+func TestOnlyAClearAnswerLosesScope(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(string, obj) (int, obj)
+		lost   bool
+	}{
+		"App uninstalled":         {fail("installation", 404), true},
+		"suspended":               {set("installation", "suspended_at", now), true},
+		"repository removed":      {both(fail("token", 422), fail("repo-installation", 404)), true},
+		"token request spammed":   {fail("token", 422), false},
+		"unconfirmed removal":     {both(fail("token", 422), fail("repo-installation", 500)), false},
+		"installation not found":  {fail("token", 404), true},
+		"bad App credential":      {fail("installation", 401), false},
+		"rate limited":            {fail("token", 403), false},
+		"too many requests":       {fail("installation", 429), false},
+		"server error":            {fail("token", 500), false},
+		"repository read missing": {fail("repository", 404), false},
+		"job missing":             {fail("job", 404), false},
+	} {
+		g := newGitHub(t)
+		g.Override = c.change
+		a := adapter(t, g, now)
+		_, err := a.ObserveScope(context.Background(), id)
+		if name == "job missing" {
+			_, err = a.ObserveJob(context.Background(), id, 7)
+		}
+		if err == nil || errors.Is(err, protocol.ErrScopeLost) != c.lost {
+			t.Error(name, err)
 		}
 	}
 }

@@ -577,7 +577,19 @@ func TestV2UnboundCompletionOutage(t *testing.T) {
 	if a.JobID != 0 {
 		t.Fatal("signed hint invented assignment")
 	}
-	f.drain(l, "authority", 1, 1, 1)
+	f.keeps(l)
+}
+
+// keeps fails unless the lease still runs, with no drain and nothing removed.
+func (f *v2Fixture) keeps(l *Lease) {
+	f.t.Helper()
+	held, err := f.store.Current(context.Background())
+	if err != nil || held == nil || held.Key != l.Key || held.Phase != Running {
+		f.t.Fatalf("lease %+v %v", held, err)
+	}
+	if r, _ := f.read(); r.Drain != "" || f.backend.cleanups.Load() != 0 {
+		f.t.Fatal("drained", r.Drain, f.backend.cleanups.Load())
+	}
 }
 
 func (f *v2Fixture) bind(l *Lease, id int64) {

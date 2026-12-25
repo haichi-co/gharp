@@ -111,6 +111,9 @@ func (g *GitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 		status = http.StatusCreated
 		out = map[string]any{"token": "installation-token", "expires_at": g.now().Add(time.Hour), "permissions": maps.Clone(in.Permissions),
 			"repository_selection": "selected", "repositories": []any{map[string]any{"id": repo.ID, "full_name": repo.FullName, "owner": map[string]any{"id": repo.OwnerID}}}}
+	case repo.ID != 0 && len(parts) == 4 && parts[3] == "installation":
+		route = "repo-installation"
+		out = map[string]any{"id": repo.InstallationID}
 	case repo.ID != 0 && len(parts) == 3 && parts[0] == "repos":
 		route = "repository"
 		out = map[string]any{"id": repo.ID, "full_name": repo.FullName, "private": true, "visibility": "private", "owner": owner}

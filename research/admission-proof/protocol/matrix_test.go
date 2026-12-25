@@ -273,7 +273,7 @@ func TestV2RevocationAfterReady(t *testing.T) {
 				f.a.scope.Identity.RepoID++
 			case "unavailable":
 				f.a.scopeErr = errors.New(tokenCanary)
-				reason = "authority"
+				reason = ""
 			case "policy":
 				f.a.beforeJob = func() {
 					if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{}); err != nil {
@@ -295,6 +295,10 @@ func TestV2RevocationAfterReady(t *testing.T) {
 			}
 			if _, a := f.read(); a.JobID != 0 {
 				t.Fatal("bound after revocation")
+			}
+			if reason == "" {
+				f.keeps(l)
+				return
 			}
 			f.drain(l, reason, 1, 1, 1)
 		})
@@ -419,7 +423,12 @@ func TestV2AmbiguousAuthority(t *testing.T) {
 				if f.supervisor.Reconcile(ctx, f.owner, l.Key, 0) == nil {
 					t.Fatal("ambiguous refresh")
 				}
-				f.drain(l, "authority", 1, 1, 1)
+				if mode == "reversed" {
+					f.drain(l, "authority", 1, 1, 1)
+					return
+				}
+				// A read that proves nothing leaves the running lease alone.
+				f.keeps(l)
 			})
 		}
 	}

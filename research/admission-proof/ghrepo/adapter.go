@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,16 +92,46 @@ func (a *Adapter) token(ctx context.Context, id proof.Identity, permissions map[
 		InstallationID: id.InstallationID, OwnerID: id.OrgID,
 		Repositories: []ghapi.Repository{{ID: id.RepoID, FullName: id.FullName}},
 	}, permissions)
-	// GitHub's spelling must equal the identity exactly.
-	if err != nil || len(token.Repositories) != 1 || token.Repositories[0].FullName != id.FullName {
+	// GitHub refuses with 404 for an installation that is gone. A 422 can also
+	// mean too many requests, so it counts only once GitHub confirms that the App
+	// is not installed on the repository.
+	if lost(err, http.StatusNotFound) || errors.Is(err, ghapi.ErrMismatch) ||
+		lost(err, http.StatusUnprocessableEntity) && a.uninstalled(ctx, id) {
+		return "", protocol.ErrScopeLost
+	}
+	if err != nil || len(token.Repositories) != 1 {
 		return "", errUnavailable
+	}
+	// GitHub's spelling must equal the identity exactly.
+	if token.Repositories[0].FullName != id.FullName {
+		return "", protocol.ErrScopeLost
 	}
 	return token.Value, nil
 }
 
+// uninstalled is true only when GitHub clearly says the App is not installed
+// on the repository.
+func (a *Adapter) uninstalled(ctx context.Context, id proof.Identity) bool {
+	jwt, err := a.app.JWT()
+	if err != nil {
+		return false
+	}
+	_, err = a.app.Call(ctx, http.MethodGet, "/repos/"+id.FullName+"/installation", jwt, nil, http.StatusOK)
+	return lost(err, http.StatusNotFound)
+}
+
+// lost reports that GitHub answered with one of these statuses.
+func lost(err error, statuses ...int) bool {
+	var e *ghapi.StatusError
+	return errors.As(err, &e) && slices.Contains(statuses, e.Status)
+}
+
 func (a *Adapter) get(ctx context.Context, path, bearer string, dst any, required ...string) error {
 	raw, err := a.app.Call(ctx, http.MethodGet, path, bearer, nil, http.StatusOK)
-	if err != nil || ghapi.DecodeResponse(raw, dst, required...) != nil {
+	if err != nil {
+		return errors.Join(errUnavailable, err)
+	}
+	if ghapi.DecodeResponse(raw, dst, required...) != nil {
 		return errUnavailable
 	}
 	return nil
@@ -130,7 +161,14 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 		SuspendedAt *time.Time `json:"suspended_at"`
 	}
 	if err = a.get(ctx, "/app/installations/"+strconv.FormatInt(id.InstallationID, 10), jwt, &install, "suspended_at"); err != nil {
+		if lost(err, http.StatusNotFound) {
+			return none, protocol.ErrScopeLost
+		}
 		return none, err
+	}
+	// A suspended installation gets no token, so say it here.
+	if install.ID == id.InstallationID && install.SuspendedAt != nil {
+		return none, protocol.ErrScopeLost
 	}
 	token, err := a.token(ctx, id, readScope)
 	if err != nil {

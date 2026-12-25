@@ -59,6 +59,22 @@ func sameBinding(a, b Lease) bool {
 	return a.Key == b.Key && a.Receipt == b.Receipt && a.Manifest != nil && b.Manifest != nil && *a.Manifest == *b.Manifest && a.TokenExpiresUnix == b.TokenExpiresUnix
 }
 
+// settled says this record's launch is over: nothing of it runs and nothing of
+// it can still appear. Only then may the same job be launched again (#108).
+func (r agentRecord) settled() bool {
+	return r.Status == "retired" || r.Status == "cleaned" || r.Status == "released"
+}
+
+// unfinishedLaunch reports a launch of this job that is not settled.
+func unfinishedLaunch(records map[string]agentRecord, job int64) bool {
+	for _, r := range records {
+		if r.Lease.Receipt.JobID == job && !r.settled() {
+			return true
+		}
+	}
+	return false
+}
+
 func validAgentState(st *state) bool {
 	a := st.Agent
 	if a == nil {
@@ -71,11 +87,11 @@ func validAgentState(st *state) bool {
 	active := ""
 	for id, r := range a.Records {
 		k := r.Lease.Key
-		if id != k.RequestID || !a.Pins.allows(r.Lease) || k.Epoch > a.Epoch || !validPhase(r.Lease.Phase) || leases[k.LeaseID] || jobs[r.Lease.Receipt.JobID] {
+		if id != k.RequestID || !a.Pins.allows(r.Lease) || k.Epoch > a.Epoch || !validPhase(r.Lease.Phase) || leases[k.LeaseID] || !r.settled() && jobs[r.Lease.Receipt.JobID] {
 			return false
 		}
 		leases[k.LeaseID] = true
-		jobs[r.Lease.Receipt.JobID] = true
+		jobs[r.Lease.Receipt.JobID] = jobs[r.Lease.Receipt.JobID] || !r.settled()
 		switch r.Status {
 		case "unseen", "configuring", "configured", "starting", "running", "cleaning", "unknown", "refused", "retired", "cleaned", "released":
 		default:
@@ -152,7 +168,10 @@ type DurableAgent struct {
 	recoveredRunning Key
 }
 
-var _ Agent = (*DurableAgent)(nil)
+var (
+	_ Agent  = (*DurableAgent)(nil)
+	_ Prober = (*DurableAgent)(nil)
+)
 
 func canonicalAgentPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
@@ -381,8 +400,11 @@ func (a *DurableAgent) Fence(ctx context.Context, o Owner, l *Lease) (FenceProof
 				if st.Active != "" || l.RunnerID != 0 {
 					return ErrQuarantined
 				}
+				if unfinishedLaunch(st.Records, l.Receipt.JobID) {
+					return ErrReplay
+				}
 				for _, r := range st.Records {
-					if r.Lease.Key.LeaseID == l.Key.LeaseID || r.Lease.Receipt.JobID == l.Receipt.JobID {
+					if r.Lease.Key.LeaseID == l.Key.LeaseID {
 						return ErrReplay
 					}
 				}
@@ -426,8 +448,11 @@ func (a *DurableAgent) Configure(ctx context.Context, l Lease, input io.Reader) 
 		if !st.NoUntracked {
 			return ErrQuarantined
 		}
+		if unfinishedLaunch(st.Records, l.Receipt.JobID) {
+			return ErrReplay
+		}
 		for _, r := range st.Records {
-			if r.Lease.Key.RequestID == l.Key.RequestID || r.Lease.Key.LeaseID == l.Key.LeaseID || r.Lease.Receipt.JobID == l.Receipt.JobID {
+			if r.Lease.Key.RequestID == l.Key.RequestID || r.Lease.Key.LeaseID == l.Key.LeaseID {
 				return ErrReplay
 			}
 		}
@@ -492,6 +517,45 @@ func (a *DurableAgent) Start(ctx context.Context, k Key) error {
 		return nil
 	})
 }
+
+// Running confirms a listener only for the exact lease whose Start this journal
+// records as committed. Any other record is clearly not running it.
+func (a *DurableAgent) Running(ctx context.Context, o Owner, l Lease) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	if a.enter(ctx) != nil {
+		return false, ErrQuarantined
+	}
+	defer a.leave()
+	if !a.pins.allows(l) {
+		return false, ErrQuarantined
+	}
+	committed := false
+	err := a.change(ctx, func(st *agentState) error {
+		if !a.current(st, o) {
+			return ErrFenced
+		}
+		r, ok := st.Records[l.Key.RequestID]
+		if !ok || !sameBinding(r.Lease, l) {
+			return ErrQuarantined
+		}
+		committed = r.Status == "running" && st.Active == l.Key.RequestID
+		return nil
+	})
+	if err != nil || !committed {
+		return false, err
+	}
+	backend, ok := a.backend.(Prober)
+	if !ok {
+		return false, nil
+	}
+	running, err := backend.Running(ctx, o, l)
+	if err != nil || ctx.Err() != nil {
+		return false, ErrQuarantined
+	}
+	return running, nil
+}
+
 func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
@@ -515,8 +579,11 @@ func (a *DurableAgent) Cleanup(ctx context.Context, o Owner, l Lease) (ExitProof
 			if st.Active != "" || l.RunnerID != 0 || l.Key.Epoch > o.Epoch {
 				return ErrQuarantined
 			}
+			if unfinishedLaunch(st.Records, l.Receipt.JobID) {
+				return ErrQuarantined
+			}
 			for _, x := range st.Records {
-				if x.Lease.Key.LeaseID == l.Key.LeaseID || x.Lease.Receipt.JobID == l.Receipt.JobID {
+				if x.Lease.Key.LeaseID == l.Key.LeaseID {
 					return ErrQuarantined
 				}
 			}

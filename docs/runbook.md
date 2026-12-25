@@ -286,7 +286,28 @@ The broker logs `job eligible again: job=<id> reason=its runner ran job <other>`
 
 **A busy runner is not timed out.** Past the assignment wait the broker asks GitHub whether the lease's runner is busy, every 10 s, and asks again directly before each attempt to remove it, until one succeeds. Only a clear "not busy" (or the runner being gone) allows the timeout; an error or an unclear answer keeps the lease. The 1-hour maximum runtime remains the limit. **Remaining window:** GitHub can give the runner a job between the "not busy" answer and the container's removal, normally a few seconds. That job is cut off and GitHub ends it as failed; re-run it.
 
-This does not protect a running job from a failed GitHub read during the poll (issue #110) or from a broker restart (issue #111).
+## Restarts and GitHub outages while a job runs
+
+**A GitHub read that proves nothing does not stop a job** (issue #110). A failed, slow, stale or unclear read keeps the lease; the broker asks again at the next poll and logs the first failure and every sixth after it:
+
+```text
+gharp-broker: ... lease kept: request=<id> no clear answer from GitHub (<n> reads in a row); next time limit in <duration>
+gharp-broker: ... lease read again: request=<id> after <n> failed reads
+```
+
+The 1-hour maximum runtime still ends the job, also during an outage. A clear answer still stops it: the repository is not on the allowlist, the installation is uninstalled or suspended, GitHub no longer issues a token for the repository and says the App is not installed on it (removed from the installation, deleted or transferred), or the repository was renamed, the repository is no longer private, or the job read contradicts the lease. A new launch needs a fresh, clear answer as before. A deleted App or a bad App key answers 401, which is not a clear answer about one repository: uninstall the App or remove the allowlist entry to stop a running job.
+
+**A broker, agent or mediator restart does not stop a job** (issue #111). The new broker fences the agent and asks it whether that lease's container still runs. If it does, the broker takes the lease over, with the time already used, and logs:
+
+```text
+gharp-broker: ... lease taken over: job=<id> request=<id> its runner is still running
+```
+
+If the container is stopped or gone, the lease is drained and settled as usual. If the agent cannot tell, the broker does not start (`broker startup failed: recovery`) and systemd retries every 10 s. It logs `lease kept: job=<id> the agent does not answer for the runtime` (job daemon or agent not answering, or an unexpected object on the daemon) or `... the agent cannot tell whether its runner runs`. The job keeps running meanwhile, but until the broker is up nothing enforces its maximum runtime (only GitHub's own job timeout does) and webhooks are refused.
+
+**A server reboot ends the job.** Once the pilot runtime, agent and broker are up again, the stopped container is removed and the slot frees after the usual 2-minute grace, with no manual step. This needs the four gharp services to start at boot, which the install steps leave off: until `sudo systemctl enable gharp-agent gharp-ghapi gharp-broker gharp-manager` has run (after the reboot test), start them by hand with the commands of [Start order](#start-order-health-checks-how-to-tell-it-works). A reboot while the job is still being launched or cleaned up can leave the lease [stuck](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+
+**Upgrading** (from a build before issues #110 and #111). Do it while no job runs. If the installed agent predates issue #99, or the pinned image does, first follow the [image and agent step](#runner-image): publish and repin the image, install the matching agent and replace the journals. Replace `gharp-agent`, `gharp-broker` and `gharp-ghapi`, install the new `gharp-agent.service` (with the `sed` command of [step 7](#7-install-the-units-then-seed-the-manager)) and `gharp-broker.service`, then `sudo systemctl daemon-reload && sudo systemctl restart gharp-agent gharp-ghapi` (the agent's `Upholds=` starts the broker again). Replace the agent and broker together: with an older agent the new broker cannot take over a lease and does not start while one may be running. The journals are read as they are and their format is unchanged.
 
 ## Job labels
 
@@ -296,7 +317,7 @@ Every runner registers with all five: `self-hosted`, `linux`, `ubuntu`, `gharp`,
 
 The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the literal in `RUNNER_COMMAND` must all carry exactly it.
 
-**Upgrading from the pilot-label configuration.** Both journals pin the old labels and refuse to open with the new ones. First stop the webhook ingress or disable the App's webhook, so that no job arrives while the stack is down. Wait until no job is running or queued for gharp, the last lease has settled (at least the 2-minute grace after its job; its repository lists no `gharp-pilot-*` runner), and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Then stop the four services, remove `pilotLabel` from `broker.json`, set the labels in both JSON files and `manager.env` (copy `RUNNER_COMMAND` from the template), install the new binaries, move `broker.db` and `agent.db` aside (keep them; keep `agent.db.daemon` and `agent.db.network` in place), and run both `-provision` commands of step 6. Replay history starts empty. Start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works), re-enable the webhook or ingress, and change any `runs-on` that names `gharp-pilot-test`: those jobs are now refused.
+**Upgrading from the pilot-label configuration.** Both journals pin the old labels and refuse to open with the new ones. First stop the webhook ingress or disable the App's webhook, so that no job arrives while the stack is down. Wait until no job is running or queued for gharp, the last lease has settled (at least the 2-minute grace after its job; its repository lists no `gharp-pilot-*` runner), and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Then stop the four services, remove `pilotLabel` from `broker.json`, set the labels in both JSON files and `manager.env` (copy `RUNNER_COMMAND` from the template), install the new binaries and follow [Replacing the journals](#replacing-the-journals). Start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works), re-enable the webhook or ingress, and change any `runs-on` that names `gharp-pilot-test`: those jobs are now refused.
 
 ## Fallback: jobs that wait too long
 
@@ -372,7 +393,7 @@ systemctl is-active gharp-broker gharp-ghapi
 
 Keep the Doppler copy current (non-secret): `doppler secrets set GHARP_ALLOWLIST "$(cat /etc/gharp/allowlist.json)" --project haichi-co --config prd`.
 
-Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start to drain, so the first start afterwards may take longer); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones; the script is idempotent), start it. Then run a test job with `runs-on: [gharp, linux]`. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
+Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start, which [takes over a running job](#restarts-and-github-outages-while-a-job-runs)); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones; the script is idempotent), start it. Then run a test job with `runs-on: [gharp, linux]`. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
 
 ## Remove an organization or repository
 
@@ -505,7 +526,7 @@ Then, as the pilot account against the pilot socket only, remove and recreate th
 
 A lease whose launch was [refused, or failed before any Docker change](#a-refused-start), is recovered the same way: the agent keeps its proof across restarts and failed cleanups. An agent that dies before it records the refusal leaves the lease uncertain.
 
-When the agent reopens a lease with a committed `running` record, it has evidence that Docker completed the launch calls and that the agent inspected the listener before recording success. On startup the broker fences and drains the old lease. The agent removes only containers and volumes bearing that lease's ownership labels, then requires a fresh, complete inventory of the dedicated pilot daemon to be empty.
+When the agent reopens a lease with a committed `running` record, it has evidence that Docker completed the launch calls and that the agent inspected the listener before recording success. On startup the broker fences the old owner and [takes over the lease](#restarts-and-github-outages-while-a-job-runs) if its container still runs; otherwise it drains it. A drain removes only containers and volumes bearing that lease's ownership labels, then requires a fresh, complete inventory of the dedicated pilot daemon to be empty.
 
 The broker releases the slot after GitHub confirms the lease's runner is absent for the usual 2-minute grace period. A GitHub error extends the wait. Check that the repository is still allowlisted, because the broker cannot settle a lease for a removed repository.
 
@@ -539,7 +560,7 @@ The agent also releases a lease whose start failed before it changed anything on
 level=WARN msg="configure failed; no docker change was made" request=<request id> step=<token | "daemon check" | inventory | "daemon not empty">
 ```
 
-The slot stays held until the daemon answers as the pinned one and is empty, then frees as above. `daemon check` and `inventory` mean the pilot daemon is down, unreadable or replaced, or the `gharp-jobs` network is missing or recreated. Repair the daemon, or for the network follow [Recreating the job network](#recreating-the-job-network), which this kind of held lease does not block. A different daemon is not accepted: restore the pinned one. `daemon not empty` means something else put a container or volume on the pilot daemon: list them (see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job)) and have the owner remove what gharp did not create. As with a refusal, the job stays queued on GitHub. If the services were restarted while the fault lasted, they may have used up their start limit: after the repair, `sudo systemctl reset-failed gharp-agent gharp-broker` and start them.
+The slot stays held until the daemon answers as the pinned one and is empty, then frees as above. `daemon check` and `inventory` mean the pilot daemon is down, unreadable or replaced, or the `gharp-jobs` network is missing or recreated. Repair the daemon, or for the network follow [Recreating the job network](#recreating-the-job-network), which this kind of held lease does not block. A different daemon is not accepted: restore the pinned one. `daemon not empty` means something else put a container or volume on the pilot daemon: list them (see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job)) and have the owner remove what gharp did not create. As with a refusal, the job stays queued on GitHub. A unit installed before issues #110 and #111 has a start limit and may have used it up while the fault lasted: after the repair, `sudo systemctl reset-failed gharp-agent gharp-broker` and start them.
 
 A failed Docker change with neither line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete.
 
@@ -557,17 +578,41 @@ A job that fills the filesystem fails with `No space left on device`. Check `df 
 
 gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
 
+## Replacing the journals
+
+Move the broker journal, the agent journal and the manager's database aside **together**, never the journals alone. A new broker journal does not know the manager's rows: it answers `unavailable` for them, the row stays `starting` for ever and holds the only slot, although `/slot` says `free`.
+
+Do it while no job runs or waits and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Stop the webhook ingress first. Replay history and the manager's job rows start empty, so queued jobs must be re-run.
+
+```sh
+sudo systemctl stop gharp-manager gharp-ghapi gharp-broker gharp-agent
+old=old-$(date -u +%Y%m%dT%H%M%SZ)
+for f in /var/lib/gharp-broker/broker.db /var/lib/gharp-agent/agent.db /var/lib/gharp-manager/gharp.db; do
+  for s in '' -journal -wal -shm; do
+    if sudo test -e "$f$s"; then sudo mv "$f$s" "$f.$old$s"; fi
+  done
+done
+sudo -u gharp-broker /opt/gharp/bin/gharp-broker -config /etc/gharp/broker.json -provision
+sudo -u "$PILOT"     /opt/gharp/bin/gharp-agent  -config /etc/gharp/agent.json  -provision
+```
+
+Keep `agent.db.daemon` and `agent.db.network` in place. Check the two paths against `broker.json` and `agent.json`. Then seed the manager again with the commands of [step 7](#7-install-the-units-then-seed-the-manager) (start it once, stop it, run `seed-manager.py`), start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works) and re-enable the ingress.
+
 ## Rollback
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
 
 **Before installing an older agent** (from before issue #99): install the image it was deployed with at the same time. The older agent runs the newer image, but the digest is pinned in both journals, so changing it back needs new journals (see [Upgrading](#job-labels)).
 
-**Before installing an older broker** (from before issue #108): once any job has been made eligible again, the broker journal holds records an older broker cannot read. It exits with `broker failed: broker startup failed: store` and changes nothing. They are never dropped. Either reinstall the current broker, or follow [Upgrading from the pilot-label configuration](#job-labels) to move **both** journals aside and provision new ones (the job daemon must be empty, and replay history starts empty). Upgrading needs no step: existing journals are read as they are. Jobs whose launch was already spent before the upgrade are not revived; re-run or cancel them.
+**Before installing an older broker** (from before issue #108): once any job has been made eligible again, the broker journal holds records an older broker cannot read. It exits with `broker failed: broker startup failed: store` and changes nothing. They are never dropped. Either reinstall the current broker, or follow [Replacing the journals](#replacing-the-journals). Upgrading needs no step: existing journals are read as they are. Jobs whose launch was already spent before the upgrade are not revived; re-run or cancel them.
+
+**Before installing an older broker or agent** (from before issues #110 and #111): make sure no job runs, and replace both together. No journal change needs undoing, but an older broker stops a running job when it starts, and a newer broker does not start over a lease whose job may be running with an older agent. Restore the previous unit files if you want the old start limit.
+
+**Before installing an older agent** (from before this relaunch fix): once any job has been launched a second time, the agent journal holds two records for it, which an older agent cannot read (`agent failed: journal unavailable or invalid`). Either reinstall the current agent, or follow [Replacing the journals](#replacing-the-journals).
 
 **Before installing an older agent binary**, make sure no lease is held. An agent from before issue #95 cannot read a journal that holds a refused lease: it stops with `agent failed: journal unavailable or invalid`. Stop new deliveries first (below) but keep the current services running until the pilot daemon is empty and at least 2 more minutes have passed without a GitHub error, then stop them and replace the binaries. No command lists a held lease. If the older agent still stops with that error, reinstall the current binaries, start them, let them finish and try again. Do not edit, restore or reinitialize the journal.
 
-**Before installing an older broker or mediator** (from before issue #106): remove `slot` from `broker.json` and restore the older `gharp-ghapi.service`; an older binary does not start with either. The broker journal can also hold retired runner names, which an older broker cannot read: it exits with `broker failed: broker startup failed: store` and changes nothing. The list empties once every job that has an entry has launched or been cancelled, but no command shows it. If the older broker stops with that error, either reinstall the current binaries, let waiting jobs finish or cancel them, and try again; or follow [Upgrading from the pilot-label configuration](#job-labels) to move **both** journals aside and provision new ones (the job daemon must be empty, and replay history starts empty). Never edit the journal.
+**Before installing an older broker or mediator** (from before issue #106): remove `slot` from `broker.json` and restore the older `gharp-ghapi.service`; an older binary does not start with either. The broker journal can also hold retired runner names, which an older broker cannot read: it exits with `broker failed: broker startup failed: store` and changes nothing. The list empties once every job that has an entry has launched or been cancelled, but no command shows it. If the older broker stops with that error, either reinstall the current binaries, let waiting jobs finish or cancel them, and try again; or follow [Replacing the journals](#replacing-the-journals). Never edit the journal.
 
 ```sh
 # First disable this App's webhook or stop only its dedicated ingress.
@@ -580,13 +625,14 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 
 ## Known limits
 
-- **After a job the slot stays held for at least the 2-minute settlement grace** (#59, approved for the restricted pilot only; not production); a GitHub error extends it. Absence for two minutes plus a dead container is an operational judgment, not proof that no registration can complete; the residual risk is in `protocol/PROTOCOL.md`, Registration settlement. A repository removed from the allowlist cannot be settled and its lease stays quarantined.
+- **After a job the slot stays held for at least the 2-minute settlement grace** (#59, approved for the restricted pilot only; not production); a GitHub error extends it. Absence for two minutes plus a dead container is an operational judgment, not proof that no registration can complete; the residual risk is in `protocol/PROTOCOL.md`, Registration settlement. A repository removed from the allowlist, or an uninstalled App, cannot be settled and its lease stays quarantined until access is restored.
 - Allowlist changes take effect only at a restart of `gharp-broker` and `gharp-ghapi`; a mediator restart leaves the manager's reads failing for up to about 55 minutes.
+- While the broker is down, nothing enforces a running job's maximum runtime, and webhooks are not received.
 - Stopping the agent stops the broker (`BindsTo=`); agent recovery upholds the broker (`Upholds=`, #67). Stop both to keep the broker down.
 - Resource limits on the four services, the tmpfs sizes (`/tmp` 256m; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
 - The mediator does not authenticate the manager; only loopback reachability protects it. Job containers must not reach it (job network rules, #5).
 - Ghost registrations are no longer cleaned up by the manager; cleanup rests on the broker's settlement (#59).
-- Recovery after an agent or host restart can drain a lease with a committed `running` record. A lease with a proven [refused start, or a failure before any Docker change](#a-refused-start), releases by itself. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+- A broker or agent restart takes over a running job; a host reboot ends it. A lease with a proven [refused start, or a failure before any Docker change](#a-refused-start), releases by itself. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
 
 ## Open questions
 
@@ -603,8 +649,8 @@ Settled since the first draft: the token placeholder (hidden in a template comme
 
 No host, Doppler, GitHub App or network was touched, so none of the following ran: installing or starting any unit; the `LoadCredential` paths and sandbox directives on Ubuntu 24.04; `IPAddressDeny` behavior; the pilot socket and agent hardening on the real daemon, including `smoke.sh --execute` (only its dry run was run); the extract script; `fetch-secrets.sh` against Doppler; `seed-manager.py` against a real manager schema (it was run only against a stand-in with the documented table and column names); cloudflared; the manager starting with this environment; a webhook, a job, or any GitHub permission set.
 
-**The `BindsTo=`/`Upholds=` coupling of broker and agent (#67) is untested on a running host.** Whether systemd really restarts the broker when it restarts the agent after a crash, whether the broker's start limit (5 in 300 s) is hit by an agent that keeps crashing, and what the broker does when its agent restarts during a drain, are all unobserved.
+**The `BindsTo=`/`Upholds=` coupling of broker and agent (#67) is untested on a running host.** Whether systemd really restarts the broker when it restarts the agent after a crash, and what the broker does when its agent restarts during a drain, are unobserved. Neither has a start limit: a service that keeps failing is retried every 10 s.
 
-The assembled tests reopen both services with a held lease and verify recovery using fake Docker and GitHub. Restart recovery and network recreation have yet to be verified on a live host.
+The assembled tests restart both services with a running job (taken over) and with a stopped one (drained), using fake Docker and GitHub. No restart, reboot or GitHub outage has been tried against real Docker or GitHub. Restart recovery and network recreation have yet to be verified on a live host.
 
 Checked offline, on the Linux sandbox: `systemd-analyze verify` on the four units reports only that the binaries under `/opt/gharp/bin` do not exist there; with stand-in executables in a scratch root it prints nothing and exits 0 (a syntax and dependency check, not a sandbox-behavior check). `deploytest` loads each `deploy/etc/*.json.example` through the real `broker.LoadConfig`, `agentd.LoadConfig` and `ghrepo.ParseAllowlist` after replacing placeholders with dummy values, shows the unedited allowlist refused, and checks the cross-file values listed above and in the unit files. The scripts pass `bash -n` or `sh -n` matching their shebangs, and `seed-manager.py` passes Python syntax checks; their executable modes are checked by `deploytest`; `shellcheck` is not available here. `gen-tls.sh` was run end to end earlier with OpenSSL 3.5.6 and passed its own role-separation checks (Ubuntu ships OpenSSL 3.0, not run). The smoke script's dry run prints its plan with the options used in this runbook. Flag, field and variable names come from the code, `PROTOCOL.md` and upstream v1.3.3's `internal/config/config.go`.

@@ -13,8 +13,9 @@ After=user@995.service
 # Keep the broker present whenever this agent is active, including after a crash.
 # Stop the agent (or both units together) to keep the broker stopped.
 Upholds=gharp-broker.service
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Never give up: after a reboot the job daemon may be slow to answer, and the
+# broker waits rather than touch a runner it cannot ask about.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

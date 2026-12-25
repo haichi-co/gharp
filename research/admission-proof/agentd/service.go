@@ -112,7 +112,7 @@ func Start(ctx context.Context, c Config, o Options) (*Service, error) {
 }
 
 // Close stops serving, waits for calls to join, then releases the journal and
-// locks. It does not clean up a running lease: the next owner fences and drains.
+// locks. It does not clean up a running lease: that is for the next owner.
 func (s *Service) Close(ctx context.Context) error {
 	err := s.server.Shutdown(ctx)
 	if err != nil {

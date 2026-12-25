@@ -531,11 +531,11 @@ func TestAssembledFailedTokenRequestFreesSlotAfterBrokerRestart(t *testing.T) {
 	c.slotFreesThenSecondJob()
 }
 
-// TestAssembledRestartWhileRunningSettles exercises the #69 recovery path
-// through the broker, mTLS agent service, durable agent journal, Docker backend,
-// and fake daemon. It restarts both processes while the listener is still live,
-// then verifies automatic recovery and the normal GitHub grace settlement.
-func TestAssembledRestartWhileRunningSettles(t *testing.T) {
+// TestAssembledRebootSettles is a server reboot during a job: the daemon keeps
+// the listener's container, stopped. Recovery through the broker, mTLS agent
+// service, durable agent journal, Docker backend and fake daemon removes it and
+// runs the normal GitHub grace settlement, with no manual step.
+func TestAssembledRebootSettles(t *testing.T) {
 	c := newChain(t)
 	c.queue(1)
 	c.requireOnlyJob(1)
@@ -544,11 +544,10 @@ func TestAssembledRestartWhileRunningSettles(t *testing.T) {
 	c.github.Unlock()
 	c.failListing(true)
 
-	// A process restart must preserve the active listener and its committed
-	// running record. It cannot infer completion merely from losing memory.
 	c.stopBroker()
 	c.stopAgent()
 	c.requireOnlyJob(1)
+	c.exitContainers()
 	effects := len(c.h.mutating())
 
 	c.startAgent()

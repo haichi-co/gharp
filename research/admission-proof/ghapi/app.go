@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -26,6 +27,19 @@ const (
 // ErrRefused means GitHub did not return exactly what was asked for. It carries
 // no response text.
 var ErrRefused = errors.New("GitHub request refused")
+
+// StatusError is a refusal in which GitHub answered with another status. It
+// matches ErrRefused and carries no response text.
+type StatusError struct{ Status int }
+
+func (e *StatusError) Error() string {
+	return ErrRefused.Error() + ": status " + strconv.Itoa(e.Status)
+}
+func (e *StatusError) Is(target error) bool { return target == ErrRefused }
+
+// ErrMismatch is a token that GitHub issued for another repository name or
+// owner than the one asked for.
+var ErrMismatch = fmt.Errorf("%w: a different repository", ErrRefused)
 
 // App is the holder of one GitHub App private key. It talks only to
 // api.github.com, follows no redirects and inherits no proxy.
@@ -115,7 +129,10 @@ func (a *App) Call(ctx context.Context, method, pathAndQuery, bearer string, bod
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
-	if err != nil || resp.StatusCode != status || len(raw) > responseLimit {
+	if err == nil && resp.StatusCode != status {
+		return nil, &StatusError{resp.StatusCode}
+	}
+	if err != nil || len(raw) > responseLimit {
 		return nil, ErrRefused
 	}
 	return raw, nil
@@ -201,7 +218,7 @@ func (a *App) InstallationToken(ctx context.Context, in Installation, permission
 	for _, repo := range out.Repositories {
 		name, ok := want[repo.ID]
 		if !ok || !strings.EqualFold(name, repo.FullName) || repo.Owner.ID != in.OwnerID {
-			return Token{}, ErrRefused
+			return Token{}, ErrMismatch
 		}
 		delete(want, repo.ID)
 		token.Repositories = append(token.Repositories, Repository{ID: repo.ID, FullName: repo.FullName})

@@ -14,8 +14,9 @@ Documentation=https://github.com/haichi-co/gharp/blob/main/docs/runbook.md
 After=network-online.target gharp-agent.service
 Wants=network-online.target
 BindsTo=gharp-agent.service
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Never give up: after a reboot the job daemon may be slow to answer, and the
+# broker waits rather than touch a runner it cannot ask about.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
