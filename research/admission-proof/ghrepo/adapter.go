@@ -195,7 +195,7 @@ func (a *Adapter) ObserveScope(ctx context.Context, id proof.Identity) (protocol
 		visibility = "" // Contradictory answer.
 	}
 	return protocol.ScopeSnapshot{
-		Identity: proof.Identity{OrgID: repo.Owner.ID, RepoID: repo.ID, InstallationID: install.ID, FullName: repo.FullName},
+		Identity: proof.Identity{OrgID: repo.Owner.ID, RepoID: repo.ID, InstallationID: install.ID, FullName: repo.FullName, Personal: repo.Owner.Type == "User"},
 		AppID:    install.AppID, AccountID: install.Account.ID, OwnerType: install.Account.Type,
 		Visibility: visibility, Selected: true, Suspended: install.SuspendedAt != nil, ObservedAt: at,
 	}, nil

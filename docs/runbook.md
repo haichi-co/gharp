@@ -1,6 +1,6 @@
 # gharp deployment runbook (#56)
 
-One-sitting install of the admission broker, runtime agent, GitHub API mediator and the pinned upstream manager on the Ubuntu 24.04 ARM64 host, plus the one-minute change for adding or removing an organization or repository.
+One-sitting install of the admission broker, runtime agent, GitHub API mediator and the pinned upstream manager on the Ubuntu 24.04 ARM64 host, plus the one-minute change for adding or removing an organization, a [personal account](#personal-accounts) or a repository.
 
 **Status: written and checked offline only. No host, GitHub App, secret or Doppler entry was touched.** [What was and was not verified](#what-was-not-verified) and [Open questions](#open-questions) come last; open questions 1 and 2 stop a live run until answered.
 
@@ -53,7 +53,7 @@ Doppler project `haichi-co`, config `prd`. The three secrets exist in `prd` (and
 | Broker settings | no | none | `/etc/gharp/broker.json` | broker |
 | Agent settings | no | none | `/etc/gharp/agent.json` | agent |
 | Manager settings | no | none | `/etc/gharp/manager.env` | manager |
-| App ID, org and repo IDs | no | none | inside the allowlist (installation IDs are only given to `seed-manager.py`) | broker, mediator |
+| App ID, org, user and repo IDs | no | none | inside the allowlist (installation IDs are only given to `seed-manager.py`) | broker, mediator |
 
 Settings that must agree across files, or the broker, agent and manager refuse each other: `image` (broker, agent, `RUNNER_IMAGE`), `labels` (broker, agent, `RUNNER_LABELS` and the fixed list in `RUNNER_COMMAND`; see [Job labels](#job-labels)), `namespace` = `RUNNER_NAME_PREFIX` + `GHARP_INSTANCE_ID` + `-` (`gharp-pilot-`), broker `store.id` = agent `brokerStoreId`, and the agent's `dataRoot` = the pilot daemon's data root (also the smoke script's `--data-root`) with `docker.uid` = the uid in `docker.host` and in the agent unit's socket path. `deploytest` checks the file-to-file agreements on the templates.
 
@@ -132,7 +132,7 @@ Add a row for each organization installed later (see [Add](#add-an-organization-
 4. Subscribe to **Workflow job**. `installation` and `installation_repositories` are delivered to every App; tick them if the form offers them.
 5. Create the App, note the **App ID** (not a secret), generate a private key, put the downloaded `.pem` into Doppler as `GHARP_APP_PRIVATE_KEY`, and delete the local file.
 6. Put an admin token in Doppler as `GHARP_MANAGER_ADMIN_TOKEN` (`openssl rand -hex 32`).
-7. Install the App on each organization (Install App, **Only select repositories**; the installation URL contains the numeric installation ID, `https://github.com/organizations/<ORG>/settings/installations/<ID>`). Installing alone grants nothing: the allowlist decides (#4). An all-repositories install is also admitted (owner decision: the allowlist is the only authority); selected repositories is still the tidier choice.
+7. Install the App on each organization or [personal account](#personal-accounts) (Install App, **Only select repositories**; the installation URL contains the numeric installation ID, `https://github.com/organizations/<ORG>/settings/installations/<ID>`). Installing alone grants nothing: the allowlist decides (#4). An all-repositories install is also admitted (owner decision: the allowlist is the only authority); selected repositories is still the tidier choice.
 
 ### 3. Host base
 
@@ -225,7 +225,7 @@ sudo systemd-run --unit=gharp-seed-manager --wait --collect --pipe \
   --base-url https://<PUBLIC_HOST> --app-id <APP_ID> \
   --webhook-secret-file /run/credentials/gharp-seed-manager.service/webhook-secret \
   --pem-file /run/credentials/gharp-seed-manager.service/manager-unregistered.pem \
-  --installation <INSTALLATION_ID>:<ORG_ID>:<ORG>      # repeat per organization
+  --installation <INSTALLATION_ID>:<ORG_ID>:<ORG>      # repeat per account; append :User for a personal one
 ```
 
 The transient service runs as `gharp-manager` and receives only the two specified credentials; the root-only source files and directory retain their modes. Do not copy the real App key to the manager or relax secret permissions. The installation ID is the number in the URL after installing the App (`https://github.com/organizations/<ORG>/settings/installations/<ID>`); the account ID is `gh api orgs/<ORG> -q .id`. `--base-url` must equal `BASE_URL` exactly. The script (python3 standard library only) writes `app_config` and `installations`, nothing else, is safe to re-run, never prints a secret, and refuses to run while `gharp-manager` is active unless `--force`. The manager fills `installation_repos` itself from queued webhooks; the `installations` row must exist before the first job. The manager's webhook secret must be the real one (it re-verifies the forwarded signature; an empty secret never verifies); the PEM is the unregistered one.
@@ -323,7 +323,7 @@ The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the 
 
 ## Fallback: jobs that wait too long
 
-`gharp-ghapi` also runs a timer. Every 2 minutes it looks for queued gharp jobs in allowlisted private organization repositories; a job that has waited longer than the configured time gets its run cancelled and, by default, re-run on GitHub's runners. It works from GitHub's own lists, so jobs queued while the server was down are handled once it is back. GitHub itself fails a self-hosted job after 24 hours, so a longer outage is beyond it.
+`gharp-ghapi` also runs a timer. Every 2 minutes it looks for queued gharp jobs in allowlisted private repositories of organizations and personal accounts; a job that has waited longer than the configured time gets its run cancelled and, by default, re-run on GitHub's runners. It works from GitHub's own lists, so jobs queued while the server was down are handled once it is back. GitHub itself fails a self-hosted job after 24 hours, so a longer outage is beyond it.
 
 ### Paste this into the workflow
 
@@ -337,7 +337,7 @@ runs-on: ${{ github.run_attempt != 1 && github.triggering_actor == 'gharp-haichi
 
 ### Settings
 
-`/etc/gharp/fallback.toml` ([example](../deploy/etc/fallback.toml.example)) sets `wait` and `action` as a default, per organization and per repository; the most specific value wins, field by field. Edits apply at the next look, with no restart. A bad file is logged and the last valid settings stay, also across restarts. The file never grants access: that is the allowlist.
+`/etc/gharp/fallback.toml` ([example](../deploy/etc/fallback.toml.example)) sets `wait` and `action` as a default, per organization and per repository (an `[orgs."<name>"]` section also covers a personal account of that name); the most specific value wins, field by field. Edits apply at the next look, with no restart. A bad file is logged and the last valid settings stay, also across restarts. The file never grants access: that is the allowlist.
 
 | `action` | When a job has waited too long |
 | --- | --- |
@@ -395,11 +395,36 @@ systemctl is-active gharp-broker gharp-ghapi
 
 Keep the Doppler copy current (non-secret): `doppler secrets set GHARP_ALLOWLIST "$(cat /etc/gharp/allowlist.json)" --project haichi-co --config prd`.
 
-Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start, which [takes over a running job](#restarts-and-github-outages-while-a-job-runs)); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones; the script is idempotent), start it. Then run a test job with `runs-on: [gharp, linux]`. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
+Expect: the broker restart returns within about a minute (shutdown drains; a held lease is left for the next start, which [takes over a running job](#restarts-and-github-outages-while-a-job-runs)); no hot reload, in either program; installing the same list changes nothing; a changed list takes effect at once and revokes receipts the new list no longer allows. Install the App on the new organization (step 2.7), then register it with the manager: stop `gharp-manager`, rerun the `seed-manager.py` command from step 7 with one more `--installation <ID>:<ORG_ID>:<ORG>` (repeat the existing ones, keeping `:User` on personal accounts, which an omitted suffix would overwrite; the script is idempotent), start it. Then run a test job with `runs-on: [gharp, linux]`. The mediator restart makes the manager's cached token refused for up to about 55 minutes: reads fail as transient errors meanwhile, and the broker checks independently.
+
+### Personal accounts
+
+A repository owned by a user account is served only through an entry that says so. An organization entry, or a repository entry without `ownerType`, never matches it, and the entries below never match an organization.
+
+```sh
+gh api users/<LOGIN> -q '.type, .id'   # must print User, then the account ID
+```
+
+Add one of these to `allowlist.json`:
+
+```json
+"users": [{ "name": "<LOGIN>", "id": <USER_ID> }]
+"repos": [{ "fullName": "<LOGIN>/<REPO>", "id": <REPO_ID>, "ownerType": "User", "ownerId": <USER_ID> }]
+```
+
+The first admits every private repository the installation covers, the second one repository. The account ID is required in both. The rest is as for an organization, with these differences:
+
+- **Who can run code on the server.** Every collaborator on a personal repository has write access, so every collaborator on a listed one can.
+- Install the App from the account itself; the installation ID is the number in `https://github.com/settings/installations/<ID>`.
+- Seed the manager with `--installation <ID>:<USER_ID>:<LOGIN>:User`.
+- A repository transferred away, made public or removed from the installation, or an account converted to an organization, stops being served.
+- The workflows need the same `runs-on` line, and the App the same permissions, accepted on that account.
+
+**Upgrading and rolling back.** Existing allowlists and journals are read unchanged. Upgrade the broker, mediator and agent binaries and `seed-manager.py` together, then add the entry. An earlier broker or mediator refuses a file with `users` or `ownerType`, so remove those first. Once a user's job has been admitted, both the broker journal and the agent journal record it and earlier binaries refuse them. The agent journal is never pruned, so this does not wear off: to roll back after that, [replace all the journals](#replacing-the-journals) together.
 
 ## Remove an organization or repository
 
-Delete the entry from `allowlist.json`, validate with `python3 -m json.tool`, restart `gharp-broker` and `gharp-ghapi`, update the Doppler copy. Receipts the new list does not allow are revoked at that start. For a hard stop also uninstall the App from that organization (Settings, GitHub Apps, Configure, Uninstall). GitHub is asked live at every admission, so a repository removed from the installation stops working immediately even before the restart.
+Delete the entry from `allowlist.json`, validate with `python3 -m json.tool`, restart `gharp-broker` and `gharp-ghapi`, update the Doppler copy. Receipts the new list does not allow are revoked at that start. For a personal account, remove its `users` entry or repository entries the same way. For a hard stop also uninstall the App from that account (Settings, GitHub Apps, Configure, Uninstall). GitHub is asked live at every admission, so a repository removed from the installation stops working immediately even before the restart.
 
 ## Webhook ingress
 
@@ -615,6 +640,8 @@ Keep `agent.db.daemon` and `agent.db.network` in place. Check the two paths agai
 ## Rollback
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
+
+**Before installing a binary from before [personal accounts](#personal-accounts)**, once a user's job has been admitted: the broker and agent journals both record it and older binaries refuse them. Remove the `users` and `ownerType` entries and [replace all the journals](#replacing-the-journals).
 
 **Before installing an older agent** (from before issue #99): install the image it was deployed with at the same time. The older agent runs the newer image, but the digest is pinned in both journals, so changing it back needs new journals (see [Upgrading](#job-labels)).
 

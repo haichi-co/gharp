@@ -122,7 +122,7 @@ func (g readOnly) RoundTrip(r *http.Request) (*http.Response, error) {
 	status, out := http.StatusOK, any(map[string]any{"status": live})
 	switch {
 	case r.URL.Path == "/app/installations/30":
-		out = map[string]any{"id": 30, "app_id": 55, "account": map[string]any{"id": 10, "login": "haichi-co", "type": "Organization"}, "repository_selection": "selected", "suspended_at": nil}
+		out = map[string]any{"id": 30, "app_id": 55, "account": map[string]any{"id": 10, "login": "haichi-co", "type": g.hub.GitHub.Repos[0].OwnerType()}, "repository_selection": "selected", "suspended_at": nil}
 	case r.URL.Path == "/app/installations/30/access_tokens":
 		status = http.StatusCreated
 		out = map[string]any{"token": "read-token", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "permissions": map[string]string{"metadata": "read", "actions": "read", "administration": "read"}, "repository_selection": "selected"}
@@ -268,6 +268,8 @@ type options struct {
 	slow time.Duration // How late GitHub answers the broker's job reads.
 	// late makes gharp-launch reach the broker this long after it is started.
 	late time.Duration
+	// personal makes the repository's owner a user account.
+	personal bool
 }
 
 type stack struct {
@@ -357,7 +359,11 @@ func newStack(t *testing.T, o options) *stack {
 	image := "ghcr.io/haichi-co/runner@sha256:" + strings.Repeat("a", 64)
 	b := &s.b
 	b.Store.Path, b.Store.ID = filepath.Join(dir, "broker.db"), "broker-1"
-	b.Allowlist = write("allowlist.json", fixture.JSON(ghrepo.Allowlist{AppID: 55, Repos: []ghrepo.Repo{{FullName: repoName, ID: 20}}}))
+	allowlist := ghrepo.Allowlist{AppID: 55, Repos: []ghrepo.Repo{{FullName: repoName, ID: 20}}}
+	if o.personal {
+		allowlist = ghrepo.Allowlist{AppID: 55, Users: []ghrepo.User{{Name: "haichi-co", ID: 10}}}
+	}
+	b.Allowlist = write("allowlist.json", fixture.JSON(allowlist))
 	b.AppKeyFile = write("app.pem", keyPEM)
 	b.WebhookSecretFile = write("webhook", []byte(secret+"\n"))
 	b.Namespace, b.Image, b.Labels = namespace, image, protocol.RunnerLabels()
@@ -368,6 +374,7 @@ func newStack(t *testing.T, o options) *stack {
 	b.Slot.Listen = address(t)
 	s.hub = &hub{GitHub: fixture.NewGitHub(t, time.Now), jobs: map[int64]map[string]any{}, delay: o.slow}
 	s.hub.Override = s.hub.answer
+	s.hub.Repos[0].Personal = o.personal
 	s.agent.real = runtimeAgent(t, s.b)
 	must(t, broker.Provision(ctx, s.b))
 	s.startBroker()
@@ -387,7 +394,7 @@ func newStack(t *testing.T, o options) *stack {
 		must(t, err)
 	}
 	newMediator := func() http.Handler {
-		mediator, err := ghapi.New(ghapi.Config{AppID: 55, Owner: func(string, int64) bool { return true }, Repo: func(string) bool { return true },
+		mediator, err := ghapi.New(ghapi.Config{AppID: 55, Owner: allowlist.AllowsOwner, Repo: allowlist.AllowsName,
 			Key: key, Transport: readOnly{s.hub}, SlotFree: slotFree})
 		must(t, err)
 		return mediator
@@ -426,7 +433,7 @@ func newStack(t *testing.T, o options) *stack {
 	must(t, err)
 	t.Cleanup(func() { _ = s.st.Close() })
 	must(t, s.st.SaveAppConfig(ctx, &store.AppConfig{AppID: 55, WebhookSecret: secret, PEM: keyPEM, BaseURL: "https://example.invalid"}))
-	must(t, s.st.UpsertInstallation(ctx, &store.Installation{ID: 30, AccountID: 10, AccountLogin: "haichi-co", AccountType: "Organization"}))
+	must(t, s.st.UpsertInstallation(ctx, &store.Installation{ID: 30, AccountID: 10, AccountLogin: "haichi-co", AccountType: s.hub.Repos[0].OwnerType()}))
 	log := slog.New(slog.NewTextHandler(s.log, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	client := github.NewClient(cfg)
 	s.sch = scheduler.New(cfg, s.st, client, runner.NewLauncher(cfg), log)
@@ -448,7 +455,7 @@ func (s *stack) send(action string, id int64, job map[string]any) {
 	t.Helper()
 	job["id"], job["run_id"], job["run_attempt"], job["labels"] = id, 500, 1, s.labels[id]
 	raw := fixture.JSON(map[string]any{"action": action,
-		"repository":   map[string]any{"id": 20, "name": "repo", "full_name": repoName, "private": true, "visibility": "private", "owner": map[string]any{"id": 10, "login": "haichi-co", "type": "Organization"}},
+		"repository":   map[string]any{"id": 20, "name": "repo", "full_name": repoName, "private": true, "visibility": "private", "owner": map[string]any{"id": 10, "login": "haichi-co", "type": s.hub.Repos[0].OwnerType()}},
 		"installation": map[string]any{"id": 30},
 		"workflow_job": job})
 	r, err := http.NewRequest(http.MethodPost, "http://"+s.broker.Webhook.String()+"/github/webhook", strings.NewReader(string(raw)))
@@ -608,7 +615,16 @@ func TestProofSlowRefusalsDoNotBlockTheSlot(t *testing.T) {
 // Six jobs with mixed labels and a seventh cancelled while it waits, with the
 // broker restarted during a settlement wait.
 func TestProofSixQueuedJobsEachRunOnce(t *testing.T) {
-	s := newStack(t, options{gate: true})
+	sixQueuedJobs(t, options{gate: true})
+}
+
+// The same, for a repository of a user account.
+func TestProofSixQueuedJobsOfAPersonalRepository(t *testing.T) {
+	sixQueuedJobs(t, options{gate: true, personal: true})
+}
+
+func sixQueuedJobs(t *testing.T, o options) {
+	s := newStack(t, o)
 	for id := range int64(7) {
 		s.queue(id + 1)
 	}
@@ -725,7 +741,7 @@ func (s *stack) deliver(id int64, repo string, repoID int64, labels []string) in
 	t := s.t
 	t.Helper()
 	raw := fixture.JSON(map[string]any{"action": "queued",
-		"repository":   map[string]any{"id": repoID, "full_name": repo, "private": true, "visibility": "private", "owner": map[string]any{"id": 10, "login": "haichi-co", "type": "Organization"}},
+		"repository":   map[string]any{"id": repoID, "full_name": repo, "private": true, "visibility": "private", "owner": map[string]any{"id": 10, "login": "haichi-co", "type": s.hub.Repos[0].OwnerType()}},
 		"installation": map[string]any{"id": 30},
 		"workflow_job": map[string]any{"id": id, "run_id": 500, "run_attempt": 1, "labels": labels}})
 	r, err := http.NewRequest(http.MethodPost, "http://"+s.broker.Webhook.String()+"/github/webhook", strings.NewReader(string(raw)))

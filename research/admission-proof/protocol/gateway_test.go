@@ -99,7 +99,7 @@ func timedGateway(t *testing.T, timing Timing) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Repos: []Allowed{{id.FullName, id.RepoID}}}); err != nil {
+	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Repos: []Allowed{{Name: id.FullName, ID: id.RepoID}}}); err != nil {
 		t.Fatal(err)
 	}
 	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"haichi-co/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","trusted"]}}`)
@@ -236,8 +236,8 @@ func TestDurableGatewayLifecycleOutageRetainsLease(t *testing.T) {
 func TestDurableGatewayPolicyPoisonAndPinsSurviveReopen(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
-	entry := Allowed{f.id.FullName, f.id.RepoID}
-	bad := RepoPolicy{Repos: []Allowed{entry, {strings.ToUpper(entry.Name), 0}}}
+	entry := Allowed{Name: f.id.FullName, ID: f.id.RepoID}
+	bad := RepoPolicy{Repos: []Allowed{entry, {Name: strings.ToUpper(entry.Name), ID: 0}}}
 	if f.gateway.ReplacePolicy(ctx, bad) != ErrQuarantined {
 		t.Fatal("duplicate entry accepted")
 	}
@@ -515,7 +515,7 @@ func TestUnlistedRemovalKeepsUnrelatedReceipt(t *testing.T) {
 func TestEquivalentPolicyKeepsRevision(t *testing.T) {
 	f := newGatewayFixture(t)
 	ctx := context.Background()
-	two := RepoPolicy{Orgs: []Allowed{{"a-org", 0}, {"b-org", 5}}, Repos: []Allowed{{f.id.FullName, f.id.RepoID}, {"haichi-co/z", 0}}}
+	two := RepoPolicy{Orgs: []Allowed{{Name: "a-org", ID: 0}, {Name: "b-org", ID: 5}}, Repos: []Allowed{{Name: f.id.FullName, ID: f.id.RepoID}, {Name: "haichi-co/z", ID: 0}}}
 	if err := f.gateway.ReplacePolicy(ctx, two); err != nil {
 		t.Fatal(err)
 	}
@@ -526,11 +526,11 @@ func TestEquivalentPolicyKeepsRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	same := RepoPolicy{Orgs: []Allowed{{"B-ORG", 5}, {"a-org", 0}}, Repos: []Allowed{{"haichi-co/z", 0}, {strings.ToUpper(f.id.FullName), f.id.RepoID}}}
+	same := RepoPolicy{Orgs: []Allowed{{Name: "B-ORG", ID: 5}, {Name: "a-org", ID: 0}}, Repos: []Allowed{{Name: "haichi-co/z", ID: 0}, {Name: strings.ToUpper(f.id.FullName), ID: f.id.RepoID}}}
 	if err = f.gateway.ReplacePolicy(ctx, same); err != nil || f.gateway.Check(ctx, r) != nil {
 		t.Fatal("reordered or re-cased policy invalidated the receipt", err)
 	}
-	other := RepoPolicy{Repos: []Allowed{{f.id.FullName, f.id.RepoID}, {"haichi-co/b", 0}}}
+	other := RepoPolicy{Repos: []Allowed{{Name: f.id.FullName, ID: f.id.RepoID}, {Name: "haichi-co/b", ID: 0}}}
 	if err = f.gateway.ReplacePolicy(ctx, other); err != nil || f.gateway.Check(ctx, r) == nil {
 		t.Fatal("changed policy kept the receipt", err)
 	}
@@ -544,14 +544,14 @@ func TestDurableGatewayInvalidAndNarrowedPolicyAreDurable(t *testing.T) {
 			if f.send(f.gateway, f.body, "workflow_job", "queued", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })) != 200 {
 				t.Fatal("positive control failed")
 			}
-			entry := Allowed{f.id.FullName, f.id.RepoID}
+			entry := Allowed{Name: f.id.FullName, ID: f.id.RepoID}
 			p := RepoPolicy{Repos: []Allowed{entry, entry}}
 			want := ErrQuarantined
 			switch mode {
 			case "entry-removed":
-				p, want = RepoPolicy{Orgs: []Allowed{{"other-org", 0}}}, nil
+				p, want = RepoPolicy{Orgs: []Allowed{{Name: "other-org", ID: 0}}}, nil
 			case "id-mismatch":
-				p, want = RepoPolicy{Orgs: []Allowed{{"haichi-co", f.id.OrgID + 1}}}, nil
+				p, want = RepoPolicy{Orgs: []Allowed{{Name: "haichi-co", ID: f.id.OrgID + 1}}}, nil
 			}
 			if f.gateway.ReplacePolicy(ctx, p) != want {
 				t.Fatal("policy result")

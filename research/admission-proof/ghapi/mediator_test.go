@@ -35,8 +35,8 @@ var testKey = func() *rsa.PrivateKey {
 
 // Stand-ins for the allowlist: acme (org ID 101) admits all its repositories,
 // and other/repo is a single named repository.
-func testOwner(login string, id int64) bool {
-	return strings.EqualFold(login, "acme") && id == 101 || strings.EqualFold(login, "other")
+func testOwner(login string, id int64, accountType string) bool {
+	return accountType == "Organization" && (strings.EqualFold(login, "acme") && id == 101 || strings.EqualFold(login, "other"))
 }
 
 func testRepo(full string) bool {
@@ -110,7 +110,7 @@ func setup(t *testing.T) (*Mediator, *upstream, *strings.Builder) {
 			if id == "22" {
 				login, owner = "other", 202
 			}
-			out := map[string]any{"id": json.Number(id), "app_id": 7, "suspended_at": nil, "account": map[string]any{"login": login, "id": owner}}
+			out := map[string]any{"id": json.Number(id), "app_id": 7, "suspended_at": nil, "account": map[string]any{"login": login, "id": owner, "type": "Organization"}}
 			if u.installation != nil {
 				u.installation(out)
 			}
@@ -336,11 +336,19 @@ func TestTokenRequestScope(t *testing.T) {
 
 func TestDeniedInstallationsMakeNoTokenRequest(t *testing.T) {
 	for name, mutate := range map[string]func(map[string]any){
-		"unlisted owner": func(o map[string]any) { o["account"] = map[string]any{"login": "evil", "id": 5} },
-		"wrong org ID":   func(o map[string]any) { o["account"] = map[string]any{"login": "acme", "id": 999} },
-		"suspended":      func(o map[string]any) { o["suspended_at"] = "2026-12-01T00:00:00Z" },
-		"wrong app":      func(o map[string]any) { o["app_id"] = 8 },
-		"different id":   func(o map[string]any) { o["id"] = 12 },
+		"unlisted owner": func(o map[string]any) {
+			o["account"] = map[string]any{"login": "evil", "id": 5, "type": "Organization"}
+		},
+		"wrong org ID": func(o map[string]any) {
+			o["account"] = map[string]any{"login": "acme", "id": 999, "type": "Organization"}
+		},
+		"a user under an organization's entry": func(o map[string]any) {
+			o["account"] = map[string]any{"login": "acme", "id": 101, "type": "User"}
+		},
+		"no account type": func(o map[string]any) { o["account"] = map[string]any{"login": "acme", "id": 101} },
+		"suspended":       func(o map[string]any) { o["suspended_at"] = "2026-12-01T00:00:00Z" },
+		"wrong app":       func(o map[string]any) { o["app_id"] = 8 },
+		"different id":    func(o map[string]any) { o["id"] = 12 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, u, _ := setup(t)
@@ -362,8 +370,12 @@ func TestIncompleteInstallationAnswerIsBadGateway(t *testing.T) {
 		"no account":      func(o map[string]any) { delete(o, "account") },
 		"no login":        func(o map[string]any) { o["account"] = map[string]any{"id": 101} },
 		"no account ID":   func(o map[string]any) { o["account"] = map[string]any{"login": "acme"} },
-		"zero account ID": func(o map[string]any) { o["account"] = map[string]any{"login": "acme", "id": 0} },
-		"bad login":       func(o map[string]any) { o["account"] = map[string]any{"login": "acme/other", "id": 101} },
+		"zero account ID": func(o map[string]any) {
+			o["account"] = map[string]any{"login": "acme", "id": 0, "type": "Organization"}
+		},
+		"bad login": func(o map[string]any) {
+			o["account"] = map[string]any{"login": "acme/other", "id": 101, "type": "Organization"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, u, _ := setup(t)
@@ -409,7 +421,9 @@ func TestReadTokenRefusesNonReadBeforeCalling(t *testing.T) {
 
 func TestGrantLoginIsCaseInsensitive(t *testing.T) {
 	m, u, _ := setup(t)
-	u.installation = func(o map[string]any) { o["account"] = map[string]any{"login": "ACME", "id": 101} }
+	u.installation = func(o map[string]any) {
+		o["account"] = map[string]any{"login": "ACME", "id": 101, "type": "Organization"}
+	}
 	do(m, "POST", "/app/installations/11/access_tokens", "", "")
 	before := len(u.calls())
 	do(m, "GET", "/repos/acme/one/actions/runners", "read-token", "")
@@ -421,7 +435,7 @@ func TestGrantLoginIsCaseInsensitive(t *testing.T) {
 
 func TestEmptyAllowlistServesNothing(t *testing.T) {
 	m, u, _ := setup(t)
-	m.owner, m.repo = func(string, int64) bool { return false }, func(string) bool { return false }
+	m.owner, m.repo = func(string, int64, string) bool { return false }, func(string) bool { return false }
 	for _, c := range [][2]string{{"POST", "/app/installations/11/access_tokens"}, {"GET", "/repos/acme/one/actions/runners"}, {"POST", "/repos/acme/one/actions/runners/registration-token"}} {
 		if w := do(m, c[0], c[1], "read-token", ""); w.Code != 403 {
 			t.Error(c, w.Code)

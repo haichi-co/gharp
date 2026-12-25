@@ -1,18 +1,17 @@
 package protocol
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	proof "gharp.local/admissionproof"
 )
 
 // runsOn reports whether an event's job ran on the lease's runner. Runner IDs
 // are numbered per repository, so the number means nothing unless the
 // installation and repository are the lease's own.
 func runsOn(l Lease, e gatewayEvent) bool {
-	return e.Job.RunnerID > 0 && e.Job.RunnerID == l.RunnerID && l.Receipt.Identity == e.identity()
+	return e.Job.RunnerID > 0 && e.Job.RunnerID == l.RunnerID && l.Receipt.Identity.SameRepository(e.identity())
 }
 
 // concerns reports whether a delivery may touch the journal: it names something
@@ -22,9 +21,9 @@ func (g *DurableGateway) concerns(st *state, kind string, e gatewayEvent) bool {
 	case "workflow_job":
 		id := e.identity()
 		return g.policyAllows(st, id) ||
-			st.Held != nil && st.Held.Receipt.Identity == id ||
-			st.Receipts[e.Job.ID].Receipt.Identity == id && id != (proof.Identity{}) ||
-			st.Assignments[e.Job.ID].Identity == id && id != (proof.Identity{})
+			st.Held != nil && st.Held.Receipt.Identity.SameRepository(id) ||
+			st.Receipts[e.Job.ID].Receipt.Identity.SameRepository(id) && id.RepoID > 0 ||
+			st.Assignments[e.Job.ID].Identity.SameRepository(id) && id.RepoID > 0
 	case "installation", "installation_repositories":
 		install := e.Installation.ID
 		if install <= 0 {
@@ -41,7 +40,7 @@ func (g *DurableGateway) concerns(st *state, kind string, e gatewayEvent) bool {
 			return false
 		}
 		account := e.Installation.Account
-		for _, o := range p.Orgs {
+		for _, o := range slices.Concat(p.Orgs, p.Users) {
 			if strings.EqualFold(o.Name, account.Login) && (o.ID == 0 || o.ID == account.ID) {
 				return true
 			}

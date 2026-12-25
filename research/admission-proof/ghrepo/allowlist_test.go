@@ -55,7 +55,7 @@ func TestAllowsOwnerAndName(t *testing.T) {
 		{"acme", 101, true}, {"ACME", 101, true}, {"acme", 102, false}, {"acme", 0, false},
 		{"loose", 1, true}, {"loose", 0, true}, {"solo", 77, true}, {"SOLO", 0, true}, {"evil", 101, false}, {"", 0, false},
 	} {
-		if a.AllowsOwner(c.login, c.id) != c.want {
+		if a.AllowsOwner(c.login, c.id, "Organization") != c.want {
 			t.Error("owner", c.login, c.id)
 		}
 	}
@@ -68,7 +68,7 @@ func TestAllowsOwnerAndName(t *testing.T) {
 		}
 	}
 	empty, _ := ghrepo.ParseAllowlist(strings.NewReader(`{"appId":1}`))
-	if empty.AllowsOwner("acme", 1) || empty.AllowsName("acme/one") {
+	if empty.AllowsOwner("acme", 1, "Organization") || empty.AllowsName("acme/one") {
 		t.Error("empty allowlist admits")
 	}
 }

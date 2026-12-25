@@ -2,6 +2,7 @@ package fallback
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -47,6 +48,9 @@ type fake struct {
 	unchanged int
 	body      string // sent with a failed write
 	strangers []any  // further installations of the now public App
+	// owner is the type of the account "acme", and repoOwner, when set, what
+	// its repositories say instead.
+	owner, repoOwner string
 }
 
 type fakeRepo struct {
@@ -170,7 +174,7 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 		send(200, map[string]any{"slug": "gharp-test"})
 		return
 	case path == "/app/installations":
-		all := append(append([]any{}, f.strangers...), []any{map[string]any{"id": 5, "app_id": 1, "account": map[string]any{"login": "acme", "id": 9, "type": "Organization"},
+		all := append(append([]any{}, f.strangers...), []any{map[string]any{"id": 5, "app_id": 1, "account": map[string]any{"login": "acme", "id": 9, "type": f.owner},
 			"suspended_at": nil, "permissions": map[string]string{"actions": f.write}}}...)
 		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
 		first := min(max(page-1, 0)*pageSize, len(all))
@@ -204,7 +208,7 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 			if r.private {
 				visibility = "private"
 			}
-			list = append(list, map[string]any{"id": r.id, "full_name": r.name, "private": r.private, "visibility": visibility, "owner": map[string]any{"id": 9}})
+			list = append(list, map[string]any{"id": r.id, "full_name": r.name, "private": r.private, "visibility": visibility, "owner": map[string]any{"id": 9, "type": cmp.Or(f.repoOwner, f.owner)}})
 		}
 		send(200, map[string]any{"repositories": list})
 		return
@@ -283,10 +287,16 @@ type harness struct {
 	config string
 	logs   bytes.Buffer
 	c      *Controller
+	// allowlist is what the controller is restarted with.
+	allowlist ghrepo.Allowlist
 }
 
 func newHarness(t *testing.T, config string) *harness {
-	h := &harness{t: t, dir: t.TempDir(), config: config, fake: &fake{t: t, now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), write: "write",
+	return newOwnerHarness(t, config, "Organization", ghrepo.Allowlist{AppID: 1, Repos: []ghrepo.Repo{{FullName: "acme/app"}, {FullName: "acme/open"}}})
+}
+
+func newOwnerHarness(t *testing.T, config, owner string, allowlist ghrepo.Allowlist) *harness {
+	h := &harness{t: t, dir: t.TempDir(), config: config, allowlist: allowlist, fake: &fake{t: t, owner: owner, now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), write: "write",
 		repos: []fakeRepo{{1, "acme/app", true}, {2, "acme/open", false}, {3, "acme/unlisted", true}},
 		runs:  map[int64]*fakeRun{}, fail: map[string]int{}, lose: map[string]bool{}}}
 	h.save(config)
@@ -309,7 +319,7 @@ func (h *harness) restart() {
 		h.c.Close()
 	}
 	c, err := New(Options{
-		Allowlist:  ghrepo.Allowlist{AppID: 1, Repos: []ghrepo.Repo{{FullName: "acme/app"}, {FullName: "acme/open"}}},
+		Allowlist:  h.allowlist,
 		Key:        testKey,
 		ConfigPath: filepath.Join(h.dir, "fallback.toml"),
 		StatePath:  filepath.Join(h.dir, "state.db"),

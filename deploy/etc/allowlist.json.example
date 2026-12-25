@@ -3,6 +3,9 @@
   "orgs": [
     { "name": "example-org", "id": 0 }
   ],
+  "users": [
+    { "name": "example-user", "id": 0 }
+  ],
   "repos": [
     { "fullName": "example-owner/example-repo", "id": 0 }
   ]

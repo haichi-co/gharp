@@ -42,7 +42,7 @@ type Config struct {
 	AppID int64
 	// Owner admits an installation's account; Repo admits a full name. Both
 	// come from the broker's allowlist, so one file drives both programs.
-	Owner     func(login string, id int64) bool
+	Owner     func(login string, id int64, accountType string) bool
 	Repo      func(fullName string) bool
 	Key       *rsa.PrivateKey
 	Transport http.RoundTripper
@@ -60,7 +60,7 @@ type Config struct {
 type Mediator struct {
 	app   *App
 	appID int64
-	owner func(string, int64) bool
+	owner func(string, int64, string) bool
 	repo  func(string) bool
 	now   func() time.Time
 	log   *slog.Logger
@@ -164,7 +164,7 @@ func (m *Mediator) mint(w http.ResponseWriter, r *http.Request, rawID string) {
 		message(w, http.StatusBadGateway, "gharp mediator could not obtain a read-only token")
 		return
 	}
-	if info.ID != id || info.AppID != m.appID || info.SuspendedAt != nil || !m.owner(info.Account.Login, info.Account.ID) {
+	if info.ID != id || info.AppID != m.appID || info.SuspendedAt != nil || !m.owner(info.Account.Login, info.Account.ID, info.Account.Type) {
 		m.deny(w, "access_token", "")
 		return
 	}
