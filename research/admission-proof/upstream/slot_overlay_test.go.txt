@@ -84,10 +84,21 @@ func (g *hub) answer(route string, out map[string]any) (int, map[string]any) {
 }
 
 // readOnly is GitHub as the mediator sees it.
-type readOnly struct{}
+type readOnly struct{ hub *hub }
 
-func (readOnly) RoundTrip(r *http.Request) (*http.Response, error) {
-	status, out := http.StatusOK, any(map[string]any{"status": "queued"})
+func (g readOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	// A job reads as GitHub currently has it, so the manager never launches for
+	// one that another runner already took.
+	live := "queued"
+	if _, raw, ok := strings.Cut(r.URL.Path, "/actions/jobs/"); ok {
+		id, _ := strconv.ParseInt(raw, 10, 64)
+		g.hub.mu.Lock()
+		if v, ok := g.hub.jobs[id]["status"].(string); ok {
+			live = v
+		}
+		g.hub.mu.Unlock()
+	}
+	status, out := http.StatusOK, any(map[string]any{"status": live})
 	switch {
 	case r.URL.Path == "/app/installations/30":
 		out = map[string]any{"id": 30, "app_id": 55, "account": map[string]any{"id": 10, "login": "haichi-co", "type": "Organization"}, "repository_selection": "selected", "suspended_at": nil}
@@ -102,10 +113,14 @@ func (readOnly) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // agent is a runtime that always succeeds and remembers which jobs it started.
+// Each runner it registers has its own ID, as on GitHub.
 type agent struct {
-	mu      sync.Mutex
-	starts  map[int64]int
-	pending map[protocol.Key]int64
+	mu       sync.Mutex
+	starts   map[int64]int
+	pending  map[protocol.Key]int64
+	runners  int64
+	started_ []protocol.Key
+	cleaned  map[protocol.Key]bool
 }
 
 func (*agent) Fence(_ context.Context, o protocol.Owner, _ *protocol.Lease) (protocol.FenceProof, error) {
@@ -116,15 +131,20 @@ func (a *agent) Configure(_ context.Context, l protocol.Lease, in io.Reader) (pr
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.pending[l.Key] = l.Receipt.JobID
-	return protocol.BootstrapProof{Key: l.Key, RunnerID: runnerID, ProcessExited: true, InputClosed: true, TokenRemoved: true, ListenerNotStarted: true}, nil
+	a.runners++
+	return protocol.BootstrapProof{Key: l.Key, RunnerID: runnerID + a.runners, ProcessExited: true, InputClosed: true, TokenRemoved: true, ListenerNotStarted: true}, nil
 }
 func (a *agent) Start(_ context.Context, k protocol.Key) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.starts[a.pending[k]]++
+	a.started_ = append(a.started_, k)
 	return nil
 }
-func (*agent) Cleanup(_ context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+func (a *agent) Cleanup(_ context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cleaned[l.Key] = true
 	return protocol.ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true}, nil
 }
 
@@ -213,7 +233,7 @@ func newStack(t *testing.T, o options) *stack {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	dir := t.TempDir()
-	s := &stack{t: t, ctx: ctx, agent: &agent{starts: map[int64]int{}, pending: map[protocol.Key]int64{}}, log: &lines{}, labels: map[int64][]string{}}
+	s := &stack{t: t, ctx: ctx, agent: &agent{starts: map[int64]int{}, pending: map[protocol.Key]int64{}, cleaned: map[protocol.Key]bool{}}, log: &lines{}, labels: map[int64][]string{}}
 	// The two commands the manager runs.
 	launch, shim := filepath.Join(dir, "gharp-launch"), filepath.Join(dir, "docker")
 	for target, pkg := range map[string]string{launch: "gharp-launch", shim: "gharp-docker"} {
@@ -285,7 +305,7 @@ func newStack(t *testing.T, o options) *stack {
 		must(t, err)
 	}
 	mediator, err := ghapi.New(ghapi.Config{AppID: 55, Owner: func(string, int64) bool { return true }, Repo: func(string) bool { return true },
-		Key: key, Transport: readOnly{}, SlotFree: slotFree})
+		Key: key, Transport: readOnly{s.hub}, SlotFree: slotFree})
 	must(t, err)
 	mediated := httptest.NewServer(mediator)
 	t.Cleanup(mediated.Close)
@@ -345,12 +365,12 @@ func (s *stack) send(action string, id int64, job map[string]any) {
 	}
 }
 
-func (s *stack) state(id int64, status string, runnerName string) {
+func (s *stack) state(id int64, status string, runnerName string, runner ...int64) {
 	s.hub.mu.Lock()
 	defer s.hub.mu.Unlock()
 	job := map[string]any{"status": status, "labels": s.labels[id]}
 	if runnerName != "" {
-		job["runner_id"], job["runner_name"] = runnerID, runnerName
+		job["runner_id"], job["runner_name"] = runner[0], runnerName
 	}
 	s.hub.jobs[id] = job
 }
@@ -369,13 +389,13 @@ func (s *stack) cancel(id int64) {
 // finish reports the leased job as run and done on its runner.
 func (s *stack) finish(l *protocol.Lease) {
 	id, name := l.Receipt.JobID, l.Manifest.Request.RunnerName
-	s.state(id, "completed", name)
-	answer := fixture.JobAnswer(id, 500, "completed", runnerID, name)
+	s.state(id, "completed", name, l.RunnerID)
+	answer := fixture.JobAnswer(id, 500, "completed", l.RunnerID, name)
 	answer["labels"] = s.labels[id]
 	s.hub.Lock()
 	s.hub.Runs, s.hub.Jobs = map[string][]int64{"completed": {500}}, map[int64][]any{500: {answer}}
 	s.hub.Unlock()
-	job := map[string]any{"runner_id": runnerID, "runner_name": name, "conclusion": "success"}
+	job := map[string]any{"runner_id": l.RunnerID, "runner_name": name, "conclusion": "success"}
 	s.send("in_progress", id, maps.Clone(job))
 	s.send("completed", id, job)
 }
