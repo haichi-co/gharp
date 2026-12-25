@@ -120,7 +120,8 @@ func releaseCleaned(st *agentState, next string) {
 
 // A backend can opt in to recovering a committed start. It must return from
 // Configure and Start successfully only after every launch effect has settled,
-// and return ErrRefused only when the refused call can never take effect.
+// and return ErrRefused only when the refused call can never take effect, or
+// ErrUntouched only when it made no call that could change anything.
 // CleanupAfterStart can then use either kind of evidence after revalidating the lease
 // and verifying runtime and bootstrap exit.
 type cleanupAfterStart interface {
@@ -317,11 +318,12 @@ func (a *DurableAgent) unknown(id string) {
 	})
 }
 
-// failed records a launch call that returned an error: "refused" only with the
-// backend's proof and an unexpired request, otherwise "unknown". A lost write
-// leaves the record as it was, which reopens as "unknown".
+// failed records a launch call that returned an error: "refused" with the
+// backend's proof that no Docker change was made, or with its proof of a refusal
+// and an unexpired request, otherwise "unknown". A lost write leaves the record
+// as it was, which reopens as "unknown".
 func (a *DurableAgent) failed(ctx context.Context, id string, err error) {
-	if !errors.Is(err, ErrRefused) || ctx.Err() != nil {
+	if !errors.Is(err, ErrUntouched) && (!errors.Is(err, ErrRefused) || ctx.Err() != nil) {
 		a.unknown(id)
 		return
 	}
