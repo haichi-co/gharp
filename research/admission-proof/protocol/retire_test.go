@@ -68,11 +68,11 @@ func TestGoneRetiresANameThatNeverHeldALease(t *testing.T) {
 	if err = command.Launch(ctx, f.owner, next, "next", "next"); err != nil {
 		t.Fatal("next name refused", err)
 	}
-	if len(retiredNames(t, f.store)) != 0 {
-		t.Fatal("entry kept although its job can no longer launch")
+	// The launch may yet be set aside (#108), so the entry stays while it is held.
+	if len(retiredNames(t, f.store)) != 1 {
+		t.Fatal("entry dropped although its job may launch again")
 	}
-	// A name of a job that can no longer launch needs no entry.
-	if exists, err := a.Inspect(ctx, q.RunnerName); err != nil || exists || len(retiredNames(t, f.store)) != 0 {
+	if exists, err := a.Inspect(ctx, q.RunnerName); err != nil || exists || len(retiredNames(t, f.store)) != 1 {
 		t.Fatal("spent job", exists, err)
 	}
 	if exists, err := a.Inspect(ctx, next.RunnerName); err != nil || !exists {

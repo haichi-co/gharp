@@ -31,6 +31,7 @@ var (
 
 	readScope  = map[string]string{"metadata": "read"}
 	readJobs   = map[string]string{"metadata": "read", "actions": "read"}
+	readAdmin  = map[string]string{"metadata": "read", "administration": "read"}
 	writeAdmin = map[string]string{"metadata": "read", "administration": "write"}
 )
 
@@ -449,6 +450,36 @@ func (a *Adapter) Remove(ctx context.Context, l protocol.Lease) (listed bool, er
 		return found != 0, errUnavailable
 	}
 	return found != 0, nil
+}
+
+var _ protocol.BusyChecker = (*Adapter)(nil)
+
+// RunnerBusy says whether the lease's runner is running a job. A runner GitHub
+// does not have is not. Anything unclear is an error, never "not busy".
+func (a *Adapter) RunnerBusy(ctx context.Context, l protocol.Lease) (bool, error) {
+	if l.RunnerID <= 0 {
+		return false, errUnavailable
+	}
+	repo := l.Receipt.Identity.FullName
+	token, err := a.token(ctx, l.Receipt.Identity, readAdmin)
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		ID   int64 `json:"id"`
+		Busy *bool `json:"busy"`
+	}
+	raw, err := a.app.Call(ctx, http.MethodGet, runnerPath(repo, l.RunnerID), token, nil, http.StatusOK)
+	if err == nil {
+		if ghapi.DecodeResponse(raw, &out) != nil || out.ID != l.RunnerID || out.Busy == nil {
+			return false, errUnavailable
+		}
+		return *out.Busy, nil
+	}
+	if _, err = a.app.Call(ctx, http.MethodGet, runnerPath(repo, l.RunnerID), token, nil, http.StatusNotFound); err != nil {
+		return false, errUnavailable
+	}
+	return false, nil
 }
 
 func runnerPath(repo string, id int64) string {

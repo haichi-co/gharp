@@ -22,6 +22,8 @@ OVERLAYS = {
     "mediator_overlay_test.go.txt": "internal/reconciler/gharp_mediator_test.go",
     # The whole chain with the real manager: queued jobs on one slot (#106).
     "slot_overlay_test.go.txt": "internal/gharpslot/slot_test.go",
+    # GitHub gives a runner to another waiting job (#108).
+    "crossed_overlay_test.go.txt": "internal/gharpslot/crossed_test.go",
 }
 
 

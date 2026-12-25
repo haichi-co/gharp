@@ -268,15 +268,31 @@ gharp-broker: ... launch refused or failed: job=<id> runner=<name> reason=<reaso
 gharp-broker: ... runner name retired: job=<id> runner=<name> reason=no lease was ever reserved for it
 ```
 
-A name is kept only while its job could still launch. It is dropped once the job has used its one launch or is cancelled or revoked, never by age. The list holds 1024 names. If it is full, new launches are refused (`retired runner name list is full`) rather than a name forgotten; cancelling the waiting runs on GitHub frees their entries.
+A name is kept only while its job could still launch. It is dropped once the job can no longer launch (its launch ended without making it eligible again, it ran, or it is cancelled or revoked), never by age. The list holds 1024 names. If it is full, new launches are refused (`retired runner name list is full`) rather than a name forgotten; cancelling the waiting runs on GitHub frees their entries.
 
 **Upgrading.** Replace `gharp-broker`, `gharp-ghapi`, `gharp-launch` and `gharp-docker`, add `"slot": { "listen": "127.0.0.1:8446" }` to `broker.json`, and install the new `gharp-ghapi.service`. Restart the broker before the mediator: a mediator that cannot reach the slot endpoint refuses every dispatch. The journals are kept. A row already stuck from before the upgrade clears at the manager's next reconcile.
+
+## When GitHub gives a runner to another job
+
+A runner is started for one queued job, but GitHub may give it any waiting job of the repository whose labels it carries (issue #108). gharp follows GitHub:
+
+- **The job on the runner is left to finish.** The broker binds it to the lease, whatever happened to that job's own launch and even if gharp would not have admitted its labels. The allowlisted repository is the trust boundary: the registration is repository-level, so GitHub cannot give the runner another repository's job. One runner still runs at most one job, and gharp binds a job to one runner only.
+- **The job the runner was started for is made eligible again** once the lease is released (at least the 2-minute settlement grace after the other job). The manager dispatches it again under a new runner name, at the latest about 5 minutes later. Nobody has to re-run it. A cancelled job is not made eligible.
+- **Every launch still asks GitHub first.** A job that is not queued and without a runner is refused, so a job that already ran, finished or was cancelled never runs again, even if all its webhooks were lost.
+
+The broker logs `job eligible again: job=<id> reason=its runner ran job <other>`.
+
+**No assignment learned.** If the webhooks were lost and the job scan found nothing (it completes only up to about 6 active runs in a repository), the lease ends by the 1-minute assignment timeout, or at maximum runtime if the runner was never seen idle. Its job is made eligible again up to 3 times (`reason=no assignment was learned for its runner`). After that the broker logs `job not made eligible again: job=<id> reason=...`, and the job waits for the [60-minute fallback](#fallback-jobs-that-wait-too-long), if it is on and applies to that repository, or for a manual re-run. A launch that failed for another reason (uncertain Docker effect, [refused start](#a-refused-start)) is not made eligible again, as before.
+
+**A busy runner is not timed out.** Past the assignment wait the broker asks GitHub whether the lease's runner is busy, every 10 s, and asks again directly before each attempt to remove it, until one succeeds. Only a clear "not busy" (or the runner being gone) allows the timeout; an error or an unclear answer keeps the lease. The 1-hour maximum runtime remains the limit. **Remaining window:** GitHub can give the runner a job between the "not busy" answer and the container's removal, normally a few seconds. That job is cut off and GitHub ends it as failed; re-run it.
+
+This does not protect a running job from a failed GitHub read during the poll (issue #110) or from a broker restart (issue #111).
 
 ## Job labels
 
 A job is served when its `runs-on` names `linux` or `ubuntu`, plus `self-hosted` or `gharp`, in any letter case. `trusted` is accepted and never required. Any other label refuses the job, including `ubuntu-latest`, `x64` and `host`.
 
-Every runner registers with all five: `self-hosted`, `linux`, `ubuntu`, `gharp`, `trusted`. GitHub, not gharp, then picks which queued job a runner takes, and it can give it any job whose labels are a subset of the five, including one gharp would not have started a runner for (`runs-on: [linux]` alone, say) in the same repository. The job the runner was started for then stays queued on gharp: its admission is spent and no second runner is started for it. Re-run it, or cancel it.
+Every runner registers with all five: `self-hosted`, `linux`, `ubuntu`, `gharp`, `trusted`. GitHub, not gharp, then picks which queued job a runner takes, and it can give it any job whose labels are a subset of the five, including one gharp would not have started a runner for (`runs-on: [linux]` alone, say) in the same repository. See [When GitHub gives a runner to another job](#when-github-gives-a-runner-to-another-job).
 
 The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the literal in `RUNNER_COMMAND` must all carry exactly it.
 
@@ -526,6 +542,8 @@ gharp has no private test label any more: a workflow that already says `[self-ho
 ## Rollback
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
+
+**Before installing an older broker** (from before issue #108): once any job has been made eligible again, the broker journal holds records an older broker cannot read. It exits with `broker failed: broker startup failed: store` and changes nothing. They are never dropped. Either reinstall the current broker, or follow [Upgrading from the pilot-label configuration](#job-labels) to move **both** journals aside and provision new ones (the job daemon must be empty, and replay history starts empty). Upgrading needs no step: existing journals are read as they are. Jobs whose launch was already spent before the upgrade are not revived; re-run or cancel them.
 
 **Before installing an older agent binary**, make sure no lease is held. An agent from before issue #95 cannot read a journal that holds a refused lease: it stops with `agent failed: journal unavailable or invalid`. Stop new deliveries first (below) but keep the current services running until the pilot daemon is empty and at least 2 more minutes have passed without a GitHub error, then stop them and replace the binaries. No command lists a held lease. If the older agent still stops with that error, reinstall the current binaries, start them, let them finish and try again. Do not edit, restore or reinitialize the journal.
 

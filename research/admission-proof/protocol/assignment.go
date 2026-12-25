@@ -96,10 +96,9 @@ func validateAssignments(st *state) bool {
 		return false
 	}
 	for id, a := range st.Assignments {
-		launch, exists := st.Receipts[a.LaunchJobID]
+		launch, exists := launchOf(st.Receipts[a.LaunchJobID], a.Key)
 		if !exists || launch.ActualJobID != id || a.JobID != id || id <= 0 ||
-			a.Identity != launch.Receipt.Identity || a.AppID != launch.Receipt.AppID ||
-			a.Key != launch.Key || a.RunnerID != launch.RunnerID || a.RunnerID <= 0 ||
+			a.Identity != st.Receipts[a.LaunchJobID].Receipt.Identity || a.AppID != st.Receipts[a.LaunchJobID].Receipt.AppID || a.RunnerID != launch.RunnerID || a.RunnerID <= 0 ||
 			!validKey(a.Key) || a.RunID < 0 || a.RunAttempt < 0 ||
 			!timestamp(a.First) || !timestamp(a.Latest) || a.Latest.Before(a.First) ||
 			a.First.Before(launch.StartedAt) || launch.StartedAt.IsZero() || a.Revision == 0 ||
@@ -110,7 +109,8 @@ func validateAssignments(st *state) bool {
 			return false
 		}
 		if r, ok := st.Receipts[id]; ok && id != a.LaunchJobID {
-			if r.Receipt.Identity != a.Identity || r.Receipt.AppID != a.AppID || r.Key != (Key{}) ||
+			// Its own launch, if it has had one, is over and ran something else.
+			if r.Receipt.Identity != a.Identity || r.Receipt.AppID != a.AppID || r.Key != (Key{}) && r.State != "terminal" ||
 				(r.State != "consumed" && r.State != "revoked" && r.State != "terminal") ||
 				(r.State == "consumed" && r.ConsumedBy != a.LaunchJobID) {
 				return false
@@ -124,7 +124,9 @@ func requestDrain(st *state, reason string) {
 	l := st.Held
 	l.Phase = Quarantined
 	r := st.Receipts[l.Receipt.JobID]
-	if r.Drain == "" {
+	// The first reason stays, except that a conflict or a lost scope replaces a
+	// timeout, which keepBusy may yet withdraw.
+	if r.Drain == "" || r.Drain == "assignment-timeout" && (reason == "conflict" || reason == "scope") {
 		r.Drain = reason
 	}
 	st.Receipts[l.Receipt.JobID] = r
@@ -327,7 +329,7 @@ func (g *DurableGateway) observeAndCommit(ctx context.Context, owner Owner, key 
 		case elapsed >= g.timing.MaxRuntime:
 			requestDrain(st, "runtime-timeout")
 			return nil
-		case current.actual.JobID == 0 && elapsed >= g.timing.AssignmentWait:
+		case current.actual.JobID == 0 && v.JobID == 0 && elapsed >= g.timing.AssignmentWait && !g.asksBusy():
 			requestDrain(st, "assignment-timeout")
 			return nil
 		}
@@ -388,13 +390,15 @@ func applyAssignment(st *state, current reconciliation, v JobObservation, now ti
 		return false
 	}
 	if a.JobID == 0 {
+		// GitHub picks which queued job a runner takes (#108). Any job of this
+		// repository that no runner has had is bound, whatever became of its own
+		// admission: the job is running, and refusing it would stop it.
 		if st.Assignments[v.JobID].JobID != 0 || v.ObservedAt.Before(current.demand.StartedAt) {
 			return false
 		}
 		if v.JobID != l.Receipt.JobID {
 			if r, ok := st.Receipts[v.JobID]; ok {
-				if r.Receipt.Identity != v.Identity || r.Receipt.AppID != v.AppID || r.Key != (Key{}) ||
-					(r.State != "admitted" && (r.State != "revoked" || v.Status != "completed")) {
+				if r.Receipt.Identity != v.Identity || r.Receipt.AppID != v.AppID {
 					return false
 				}
 				if r.State == "admitted" {

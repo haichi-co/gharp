@@ -1,0 +1,229 @@
+package gharpslot
+
+import (
+	"maps"
+	"slices"
+	"testing"
+	"time"
+
+	"gharp.local/admissionproof/fixture"
+	"gharp.local/admissionproof/protocol"
+)
+
+// github is GitHub's side of job assignment (#108): a runner takes any waiting
+// job whose labels it carries, not necessarily the one it was started for.
+type assigner struct {
+	s *stack
+	// choose picks among the waiting jobs, in ID order, for the n-th runner.
+	choose func(n int, launched int64, waiting []int64) int64
+	// after runs once the n-th runner's job has completed.
+	after   func(n int, launched, given int64)
+	waiting map[int64]bool
+	leased  []int64        // The job each runner was started for.
+	got     []int64        // The job each runner was given.
+	runs    map[int64]int  // How often each job was given to a runner.
+	killed  map[int64]bool // Jobs whose runner was removed while they ran.
+	answers map[int64]any
+}
+
+func newAssigner(s *stack, choose func(int, int64, []int64) int64) *assigner {
+	return &assigner{s: s, choose: choose, waiting: map[int64]bool{}, runs: map[int64]int{}, killed: map[int64]bool{}, answers: map[int64]any{}}
+}
+
+func (g *assigner) queue(ids ...int64) {
+	for _, id := range ids {
+		g.waiting[id] = true
+		g.s.queue(id)
+	}
+}
+
+func (g *assigner) cancel(id int64) {
+	delete(g.waiting, id)
+	g.s.cancel(id)
+}
+
+// publish lists a job in its run, which is where the broker's scan looks.
+func (g *assigner) publish(id int64, status string, l *protocol.Lease) {
+	name := l.Manifest.Request.RunnerName
+	g.s.state(id, status, name, l.RunnerID)
+	answer := fixture.JobAnswer(id, 500, status, l.RunnerID, name)
+	answer["labels"] = g.s.labels[id]
+	g.answers[id] = answer
+	g.s.hub.Lock()
+	defer g.s.hub.Unlock()
+	list := []any{}
+	for _, id := range slices.Sorted(maps.Keys(g.answers)) {
+		list = append(list, g.answers[id])
+	}
+	g.s.hub.Runs, g.s.hub.Jobs = map[string][]int64{"in_progress": {500}}, map[int64][]any{500: list}
+}
+
+func (g *assigner) cleaned(k protocol.Key) bool {
+	g.s.agent.mu.Lock()
+	defer g.s.agent.mu.Unlock()
+	return g.s.agent.cleaned[k]
+}
+
+// run gives each runner that starts a job, lets it run for a while and finishes
+// it, until no job waits and the slot is free, or the time is up.
+func (g *assigner) run(limit time.Duration) {
+	s := g.s
+	t := s.t
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for tick := 0; time.Now().Before(deadline); tick++ {
+		time.Sleep(100 * time.Millisecond)
+		if tick%20 == 19 {
+			s.ticks()
+		}
+		s.agent.mu.Lock()
+		var key protocol.Key
+		started := len(s.agent.started_) > len(g.leased)
+		if started {
+			key = s.agent.started_[len(g.leased)]
+		}
+		launched := s.agent.pending[key]
+		s.agent.mu.Unlock()
+		if !started {
+			if len(g.waiting) == 0 && s.held() == nil && len(s.rows()) == 0 {
+				return
+			}
+			continue
+		}
+		n := len(g.leased)
+		g.leased = append(g.leased, launched)
+		l := s.held()
+		if l == nil || l.Key != key || len(g.waiting) == 0 {
+			g.got = append(g.got, 0)
+			continue
+		}
+		id := g.choose(n, launched, slices.Sorted(maps.Keys(g.waiting)))
+		g.got = append(g.got, id)
+		delete(g.waiting, id)
+		g.runs[id]++
+		t.Logf("runner %d: started for job %d, given job %d", n+1, launched, id)
+		job := map[string]any{"runner_id": l.RunnerID, "runner_name": l.Manifest.Request.RunnerName}
+		g.publish(id, "in_progress", l)
+		s.send("in_progress", id, maps.Clone(job))
+		// The job runs across several of the broker's polls.
+		for range 15 {
+			time.Sleep(100 * time.Millisecond)
+			if g.cleaned(key) {
+				break
+			}
+		}
+		if g.cleaned(key) {
+			g.killed[id] = true
+			t.Logf("runner %d: removed while job %d was running", n+1, id)
+			continue
+		}
+		g.publish(id, "completed", l)
+		job["conclusion"] = "success"
+		s.send("completed", id, job)
+		if g.after != nil {
+			g.after(n, launched, id)
+		}
+	}
+}
+
+// allRan fails unless each job was given to exactly one runner, was left to
+// finish there and the manager saw it succeed.
+func (g *assigner) allRan(ids ...int64) {
+	t := g.s.t
+	t.Helper()
+	for _, id := range ids {
+		switch j := g.s.job(id); {
+		case g.killed[id]:
+			t.Errorf("job %d: its runner was removed while it ran", id)
+		case g.runs[id] != 1:
+			t.Errorf("job %d: given to %d runners (manager row: %s)", id, g.runs[id], j.Status)
+		case j.Status != "completed" || j.Conclusion != "success":
+			t.Errorf("job %d: manager row %s %s", id, j.Status, j.Conclusion)
+		}
+	}
+}
+
+// The live failure: four jobs queued together and a fifth cancelled, with the
+// first three runners each given a job other than their own.
+func TestProofCrossedAssignmentsRunEveryJobOnce(t *testing.T) {
+	s := newStack(t, options{gate: true})
+	var g *assigner
+	g = newAssigner(s, func(n int, launched int64, waiting []int64) int64 {
+		switch {
+		case n == 0: // Some other job, still unlaunched.
+			for _, id := range slices.Backward(waiting) {
+				if id != launched {
+					return id
+				}
+			}
+		case n == 1 || n == 2: // The job an earlier runner was started for.
+			if id := g.leased[n-1]; slices.Contains(waiting, id) {
+				return id
+			}
+		}
+		if slices.Contains(waiting, launched) {
+			return launched
+		}
+		return waiting[0]
+	})
+	g.queue(1, 2, 3, 4, 5)
+	g.cancel(5)
+	g.run(60 * time.Second)
+	g.allRan(1, 2, 3, 4)
+	s.settled()
+}
+
+// Every one of the first runners takes some other job, one of them a job gharp
+// would not admit by its labels. The broker restarts after the first one, with
+// the binding made and its job not yet eligible again, and GitHub redelivers
+// old webhooks throughout.
+func TestProofRepeatedCrossingsRestartAndRedelivery(t *testing.T) {
+	s := newStack(t, options{gate: true})
+	g := newAssigner(s, func(n int, launched int64, waiting []int64) int64 {
+		if n < 4 {
+			for _, id := range slices.Backward(waiting) {
+				if id != launched {
+					return id
+				}
+			}
+		}
+		if slices.Contains(waiting, launched) {
+			return launched
+		}
+		return waiting[0]
+	})
+	g.after = func(n int, launched, given int64) {
+		if n == 0 {
+			if s.held() == nil {
+				t.Fatal("not in the settlement wait")
+			}
+			s.stopBroker()
+			s.startBroker()
+		}
+		s.send("queued", given, map[string]any{}) // Late and duplicated.
+		if launched != 6 {
+			s.send("queued", launched, map[string]any{})
+		}
+	}
+	g.queue(1, 2, 3, 4)
+	// Only linux: every runner carries it, though gharp starts none for it.
+	s.labels[6] = []string{"linux"}
+	s.state(6, "queued", "")
+	s.deliver(6, repoName, 20, []string{"linux"})
+	g.waiting[6] = true
+	g.run(120 * time.Second)
+	g.allRan(1, 2, 3, 4)
+	if g.runs[6] != 1 || g.killed[6] {
+		t.Error("linux-only job:", g.runs[6], g.killed[6])
+	}
+	crossed := 0
+	for i, id := range g.got {
+		if id != g.leased[i] {
+			crossed++
+		}
+	}
+	if crossed < 4 || s.log.count("job eligible again") < 4 {
+		t.Error("too few crossings to prove anything", crossed, g.leased, g.got)
+	}
+	s.settled()
+}

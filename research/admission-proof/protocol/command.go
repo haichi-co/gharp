@@ -146,7 +146,7 @@ func (a *CommandAdapter) launch(ctx context.Context, o Owner, job int64, q proof
 	if err != nil {
 		return "the broker has not admitted this job", err
 	}
-	// A receipt never returns to "admitted", so no GitHub read is needed, and the
+	// Only an admitted receipt can reserve, so no GitHub read is needed, and the
 	// refusal arrives while the launcher is still watching.
 	if state != "admitted" {
 		return fmt.Sprintf("job cannot launch again: receipt is %s, job is %s", state, cmp.Or(lifecycle, "queued")), ErrReplay

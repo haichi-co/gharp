@@ -539,3 +539,35 @@ func TestRemoveRefusesUnlistedRepository(t *testing.T) {
 		t.Fatal(err, g.Calls())
 	}
 }
+
+func TestRunnerBusyNeedsAClearAnswer(t *testing.T) {
+	g := newGitHub(t)
+	a := adapter(t, g, now)
+	g.Runners = []fixture.Runner{{ID: 2, Name: "pool-1", Busy: true}, {ID: 3, Name: "pool-3"}}
+	for id, want := range map[int64]bool{2: true, 3: false, 4: false} { // 4 is absent.
+		if busy, err := a.RunnerBusy(context.Background(), lease(id, "pool-1")); err != nil || busy != want {
+			t.Fatal(id, busy, err)
+		}
+	}
+	if _, err := a.RunnerBusy(context.Background(), lease(0, "pool-1")); err == nil {
+		t.Fatal("answered without a runner ID")
+	}
+	for name, answer := range map[string]struct {
+		status int
+		body   obj
+	}{
+		"error":   {500, obj{}},
+		"no busy": {200, obj{"id": 2, "name": "pool-1"}},
+		"other":   {200, obj{"id": 9, "name": "pool-1", "busy": false}},
+	} {
+		g.Override = func(route string, _ obj) (int, obj) {
+			if route == "runner" {
+				return answer.status, answer.body
+			}
+			return 0, nil
+		}
+		if busy, err := a.RunnerBusy(context.Background(), lease(2, "pool-1")); err == nil {
+			t.Fatal(name, "answered", busy)
+		}
+	}
+}

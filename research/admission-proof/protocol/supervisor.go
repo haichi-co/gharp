@@ -61,7 +61,10 @@ type Supervisor struct {
 	// absent is when each lease's runner was first confirmed absent. It lives
 	// in memory only, so a restart restarts the grace. Guarded by cleanup.
 	absent map[Key]time.Time
-	flight *inflight
+	// removed marks leases whose cleanup succeeded, so nothing of theirs runs.
+	// Guarded by cleanup.
+	removed map[Key]bool
+	flight  *inflight
 	// Log receives one line for each refused launch and retired name. It never
 	// gets a token. Nil discards them.
 	Log func(format string, args ...any)
@@ -77,7 +80,7 @@ func NewSupervisor(store *Store, authority Authority, issuer Issuer, agent Agent
 	if store == nil || authority == nil || issuer == nil || agent == nil || now == nil || timeout <= 0 {
 		return nil, ErrStore
 	}
-	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex), flight: new(inflight), absent: map[Key]time.Time{}}, nil
+	return &Supervisor{Store: store, Authority: authority, Issuer: issuer, Agent: agent, Now: now, Timeout: timeout, cleanup: new(sync.Mutex), flight: new(inflight), absent: map[Key]time.Time{}, removed: map[Key]bool{}}, nil
 }
 
 // settled completes an exit proof whose only missing facts are the two
@@ -229,20 +232,21 @@ func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 	var last, origin time.Time
 	attempted := false
 	for {
-		poll := false
+		poll, due := false, false
 		select {
 		case <-s.Store.done:
 			return
 		case <-ticker.C:
 			poll = true
 		case <-alarm:
-			alarm = nil
+			alarm, due = nil, true
 		case <-wake:
 		}
 		wake = gate.subscribe()
 		ctx, cancel := context.WithTimeout(context.Background(), s.Timeout)
 		var phase Phase
 		var remaining time.Duration
+		overdue := false
 		err := s.Store.change(ctx, &owner, func(st *state) error {
 			l, err := held(st, key)
 			if err != nil {
@@ -261,7 +265,14 @@ func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 					origin = time.Now().Add(-max(elapsed, 0))
 				}
 				// A frozen or backward wall clock cannot extend the lease.
-				remaining = limit - max(elapsed, time.Since(origin))
+				spent := max(elapsed, time.Since(origin))
+				// Past the assignment wait a runner that may be running a job we
+				// have not learned of is kept until GitHub says it is not (#108).
+				if r.ActualJobID == 0 && spent >= limit && gate.asksBusy() {
+					overdue = spent < gate.timing.MaxRuntime
+					limit, reason = gate.timing.MaxRuntime, "runtime-timeout"
+				}
+				remaining = limit - spent
 				switch {
 				case now.Before(last) || now.Before(r.StartedAt) || now.Before(r.ScopeAt):
 					requestDrain(st, "authority")
@@ -294,12 +305,16 @@ func (s *Supervisor) watch(gate *DurableGateway, owner Owner, key Key) {
 		if phase != Running && phase != StartRequested {
 			continue
 		}
+		attempted = false
 		deadline.Reset(remaining)
 		alarm = deadline.C
-		if poll {
+		if poll || overdue && due {
 			read, stop := context.WithTimeout(context.Background(), min(remaining, s.Timeout))
 			_ = gate.Reconcile(read, owner, key, 0)
 			stop()
+			if overdue {
+				gate.timeoutIfIdle(context.Background(), owner, key)
+			}
 			// Re-read the committed phase with a fresh cleanup budget.
 			gate.notify()
 		}
@@ -446,16 +461,30 @@ func (s *Supervisor) attempt(ctx context.Context, owner Owner, expected *Key, re
 	if err != nil || l == nil {
 		return false, err
 	}
+	// A runner that timed out unassigned is asked about once more, directly
+	// before each removal attempt until one succeeds, in case GitHub has given it
+	// a job meanwhile.
+	if gate, ok := s.Authority.(*DurableGateway); ok && !s.removed[l.Key] && l.Key.Epoch == owner.Epoch && gate.asksBusy() {
+		kept, err := s.keepBusy(ctx, gate, owner, *l)
+		if err != nil || kept {
+			return false, ErrQuarantined
+		}
+	}
 	p, err := s.Agent.Cleanup(ctx, owner, *l)
 	if err != nil {
 		// A failed cleanup breaks the continuous absence the grace needs.
 		delete(s.absent, l.Key)
 		return false, ErrQuarantined
 	}
+	s.removed[l.Key] = true
 	p, pending = s.settled(ctx, owner, *l, p)
-	err = s.Store.Retire(ctx, owner, p)
+	note, err := s.Store.retire(ctx, owner, p)
 	if err == nil {
 		delete(s.absent, l.Key)
+		delete(s.removed, l.Key)
+		if note != "" {
+			s.logf("%s", note)
+		}
 	}
 	return pending, err
 }

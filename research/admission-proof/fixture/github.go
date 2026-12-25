@@ -46,6 +46,7 @@ type GitHub struct {
 type Runner struct {
 	ID   int64
 	Name string
+	Busy bool
 }
 
 // NewGitHub knows installation 30 of organization 10 with haichi-co/repo (20).
@@ -156,7 +157,7 @@ func (g *GitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 		route, status = "runner", http.StatusNotFound
 		switch {
 		case r.Method == http.MethodGet && i >= 0:
-			status, out = http.StatusOK, map[string]any{"id": id, "name": g.Runners[i].Name}
+			status, out = http.StatusOK, map[string]any{"id": id, "name": g.Runners[i].Name, "busy": g.Runners[i].Busy}
 		case r.Method == http.MethodDelete:
 			route = "runner-delete"
 			g.Deleted = append(g.Deleted, id)

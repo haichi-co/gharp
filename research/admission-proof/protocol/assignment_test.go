@@ -189,7 +189,11 @@ func (f *v2Fixture) read() (record, assignment) {
 	var a assignment
 	err := f.store.change(context.Background(), &f.owner, func(st *state) error {
 		launch = st.Receipts[4]
-		a = st.Assignments[launch.ActualJobID]
+		actual := launch.ActualJobID
+		if n := len(launch.Earlier); actual == 0 && n > 0 {
+			actual = launch.Earlier[n-1].ActualJobID // The launch was set aside (#108).
+		}
+		a = st.Assignments[actual]
 		return nil
 	})
 	if err != nil {
@@ -234,6 +238,13 @@ func (f *v2Fixture) effectsWithRetries(forwards, mints, starts, minCleanups int6
 	}
 }
 
+// ended reports that the launch under key is over: spent, or set aside because
+// it did not run its job (#108).
+func ended(r record, key Key) bool {
+	return r.State == "terminal" && r.Key == key ||
+		len(r.Earlier) > 0 && r.Earlier[len(r.Earlier)-1].Key == key
+}
+
 func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64) {
 	f.t.Helper()
 	ctx := context.Background()
@@ -262,7 +273,7 @@ func (f *v2Fixture) drain(l *Lease, reason string, forwards, mints, starts int64
 	f.supervisor.cleanup.Unlock()
 	held, err = f.store.Current(ctx)
 	r, _ = f.read()
-	if err != nil || held != nil || r.State != "terminal" || r.Receipt != l.Receipt {
+	if err != nil || held != nil || !ended(r, l.Key) || r.Receipt != l.Receipt {
 		f.t.Fatal("matching proof did not atomically retire the exact lease", err)
 	}
 	retired := f.backend.cleanups.Load()
