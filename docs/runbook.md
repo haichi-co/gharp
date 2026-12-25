@@ -305,9 +305,9 @@ gharp-broker: ... lease taken over: job=<id> request=<id> its runner is still ru
 
 If the container is stopped or gone, the lease is drained and settled as usual. If the agent cannot tell, the broker does not start (`broker startup failed: recovery`) and systemd retries every 10 s. It logs `lease kept: job=<id> the agent does not answer for the runtime` (job daemon or agent not answering, or an unexpected object on the daemon) or `... the agent cannot tell whether its runner runs`. The job keeps running meanwhile, but until the broker is up nothing enforces its maximum runtime (only GitHub's own job timeout does) and webhooks are refused.
 
-**A server reboot ends the job.** Once the pilot runtime, agent and broker are up again, the stopped container is removed and the slot frees after the usual 2-minute grace, with no manual step. This needs those services to start at boot; a reboot while the job is still being launched or cleaned up can leave the lease [stuck](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+**A server reboot ends the job.** Once the pilot runtime, agent and broker are up again, the stopped container is removed and the slot frees after the usual 2-minute grace, with no manual step. This needs the four gharp services to start at boot, which the install steps leave off: until `sudo systemctl enable gharp-agent gharp-ghapi gharp-broker gharp-manager` has run (after the reboot test), start them by hand with the commands of [Start order](#start-order-health-checks-how-to-tell-it-works). A reboot while the job is still being launched or cleaned up can leave the lease [stuck](#recovery-a-lease-stuck-after-a-restart-during-a-job).
 
-**Upgrading** (from a build before issues #110 and #111). Do it while no job runs. Replace `gharp-agent`, `gharp-broker` and `gharp-ghapi`, install the new `gharp-agent.service` and `gharp-broker.service`, then `sudo systemctl daemon-reload && sudo systemctl restart gharp-agent gharp-ghapi` (the agent's `Upholds=` starts the broker again). Replace the agent and broker together: with an older agent the new broker cannot take over a lease and does not start while one may be running. The journals are read as they are and their format is unchanged.
+**Upgrading** (from a build before issues #110 and #111). Do it while no job runs. If the installed agent predates issue #99, or the pinned image does, first follow the [image and agent step](#runner-image): publish and repin the image, install the matching agent and replace the journals. Replace `gharp-agent`, `gharp-broker` and `gharp-ghapi`, install the new `gharp-agent.service` (with the `sed` command of [step 7](#7-install-the-units-then-seed-the-manager)) and `gharp-broker.service`, then `sudo systemctl daemon-reload && sudo systemctl restart gharp-agent gharp-ghapi` (the agent's `Upholds=` starts the broker again). Replace the agent and broker together: with an older agent the new broker cannot take over a lease and does not start while one may be running. The journals are read as they are and their format is unchanged.
 
 ## Job labels
 
@@ -560,7 +560,7 @@ The agent also releases a lease whose start failed before it changed anything on
 level=WARN msg="configure failed; no docker change was made" request=<request id> step=<token | "daemon check" | inventory | "daemon not empty">
 ```
 
-The slot stays held until the daemon answers as the pinned one and is empty, then frees as above. `daemon check` and `inventory` mean the pilot daemon is down, unreadable or replaced, or the `gharp-jobs` network is missing or recreated. Repair the daemon, or for the network follow [Recreating the job network](#recreating-the-job-network), which this kind of held lease does not block. A different daemon is not accepted: restore the pinned one. `daemon not empty` means something else put a container or volume on the pilot daemon: list them (see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job)) and have the owner remove what gharp did not create. As with a refusal, the job stays queued on GitHub. If the services were restarted while the fault lasted, they may have used up their start limit: after the repair, `sudo systemctl reset-failed gharp-agent gharp-broker` and start them.
+The slot stays held until the daemon answers as the pinned one and is empty, then frees as above. `daemon check` and `inventory` mean the pilot daemon is down, unreadable or replaced, or the `gharp-jobs` network is missing or recreated. Repair the daemon, or for the network follow [Recreating the job network](#recreating-the-job-network), which this kind of held lease does not block. A different daemon is not accepted: restore the pinned one. `daemon not empty` means something else put a container or volume on the pilot daemon: list them (see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job)) and have the owner remove what gharp did not create. As with a refusal, the job stays queued on GitHub. A unit installed before issues #110 and #111 has a start limit and may have used it up while the fault lasted: after the repair, `sudo systemctl reset-failed gharp-agent gharp-broker` and start them.
 
 A failed Docker change with neither line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete.
 
@@ -588,7 +588,7 @@ Do it while no job runs or waits and the job daemon is empty (`docker ps -a -q` 
 sudo systemctl stop gharp-manager gharp-ghapi gharp-broker gharp-agent
 old=old-$(date -u +%Y%m%dT%H%M%SZ)
 for f in /var/lib/gharp-broker/broker.db /var/lib/gharp-agent/agent.db /var/lib/gharp-manager/gharp.db; do
-  for s in '' -wal -shm; do
+  for s in '' -journal -wal -shm; do
     if sudo test -e "$f$s"; then sudo mv "$f$s" "$f.$old$s"; fi
   done
 done
