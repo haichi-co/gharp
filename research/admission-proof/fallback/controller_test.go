@@ -46,6 +46,7 @@ type fake struct {
 	onFetch   func(path string)
 	unchanged int
 	body      string // sent with a failed write
+	strangers []any  // further installations of the now public App
 }
 
 type fakeRepo struct {
@@ -169,8 +170,8 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 		send(200, map[string]any{"slug": "gharp-test"})
 		return
 	case path == "/app/installations":
-		send(200, []any{map[string]any{"id": 5, "app_id": 1, "account": map[string]any{"login": "acme", "id": 9, "type": "Organization"},
-			"suspended_at": nil, "permissions": map[string]string{"actions": f.write}}})
+		send(200, append([]any{map[string]any{"id": 5, "app_id": 1, "account": map[string]any{"login": "acme", "id": 9, "type": "Organization"},
+			"suspended_at": nil, "permissions": map[string]string{"actions": f.write}}}, f.strangers...))
 		return
 	case path == "/app/installations/5/access_tokens":
 		var body struct {
@@ -714,6 +715,20 @@ func TestRefusedWritePausesTheRepository(t *testing.T) {
 	h.expect("cancel 1, cancel 1", "")
 	if n := strings.Count(h.logs.String(), "refused to cancel"); n != 1 {
 		t.Errorf("reported %d times", n)
+	}
+}
+
+// The fake refuses any request for the stranger: no token is minted for an
+// installation whose owner is not allowlisted.
+func TestForeignInstallationIsIgnored(t *testing.T) {
+	h := newHarness(t, move)
+	h.fake.strangers = []any{map[string]any{"id": 6, "app_id": 1, "account": map[string]any{"login": "stranger", "id": 8, "type": "Organization"},
+		"suspended_at": nil, "permissions": map[string]string{"actions": "write"}}}
+	h.add(1, &job{Name: "build"})
+	h.cycle(time.Hour)
+	h.settle()
+	if got := h.states(); got != "1/1 moved" {
+		t.Error(got)
 	}
 }
 

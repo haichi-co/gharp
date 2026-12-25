@@ -91,6 +91,10 @@ type DurableGateway struct {
 	timing               Timing
 	wake                 *workerSignal
 	now                  func() time.Time
+	// Log receives at most one line a minute about ignored deliveries, with no
+	// text taken from them. Nil discards it.
+	Log     func(format string, args ...any)
+	ignored ignoredDeliveries
 }
 
 type denyAdmission struct{}
@@ -161,7 +165,7 @@ func NewDurableGateway(ctx context.Context, s *Store, o Owner, c proof.Config, a
 	}
 	c.WebhookSecret = slices.Clone(c.WebhookSecret)
 	c.Labels = slices.Clone(c.Labels)
-	return &DurableGateway{s, o, c, labels, configDigest, a, timing, &workerSignal{ch: make(chan struct{})}, now}, nil
+	return &DurableGateway{store: s, owner: o, cfg: c, labels: labels, configDigest: configDigest, authority: a, timing: timing, wake: &workerSignal{ch: make(chan struct{})}, now: now}, nil
 }
 
 // Broadcast so an exiting worker cannot consume its successor's wakeup.
@@ -370,7 +374,11 @@ type gatewayEvent struct {
 		} `json:"owner"`
 	} `json:"repository"`
 	Installation struct {
-		ID int64 `json:"id"`
+		ID      int64 `json:"id"`
+		Account struct {
+			ID    int64  `json:"id"`
+			Login string `json:"login"`
+		} `json:"account"`
 	} `json:"installation"`
 	Job struct {
 		ID         int64    `json:"id"`
@@ -411,12 +419,19 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 	var revision, removals uint64
 	status := 0
 	queued := kind == "workflow_job" && e.Action == "queued"
+	foreign := false
 	err := g.store.change(ctx, &g.owner, func(st *state) error {
 		gate := st.Gateway
 		if gate == nil || gate.ConfigDigest != g.configDigest {
 			return ErrStore
 		}
 		revision, removals = gate.Revision, gate.Removals
+		// Anyone may install the App, so nothing about an installation, owner
+		// or repository that is not ours reaches the journal or GitHub.
+		if !g.concerns(st, kind, e) {
+			foreign, status = true, http.StatusOK
+			return nil
+		}
 		status = deliveryStatus(gate, delivery, hash, semantic)
 		if status != http.StatusConflict {
 			gate.Ingress[delivery] = hash
@@ -432,6 +447,9 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 	})
 	if err != nil {
 		return false, http.StatusServiceUnavailable
+	}
+	if foreign {
+		g.ignore()
 	}
 	if status != 0 {
 		return false, status
@@ -506,7 +524,7 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 					action == "completed" && actual.Phase != "completed" || action == "in_progress" && actual.Phase == "completed") {
 					return nil
 				}
-				if l := st.Held; l != nil && e.Job.RunnerID > 0 && l.RunnerID == e.Job.RunnerID &&
+				if l := st.Held; l != nil && runsOn(*l, e) &&
 					(actual.Key != l.Key || (action == "completed" && actual.Phase != "completed")) {
 					return nil
 				}
@@ -598,8 +616,8 @@ func (g *DurableGateway) lifecycle(ctx context.Context, e gatewayEvent) int {
 	status := 0
 	err := g.store.change(ctx, &g.owner, func(st *state) error {
 		l := st.Held
-		owned := l != nil && e.Job.RunnerID > 0 && e.Job.RunnerID == l.RunnerID
-		if owned && (l.Receipt.Identity != e.identity() || !e.validScope() ||
+		owned := l != nil && runsOn(*l, e)
+		if owned && (!e.validScope() ||
 			e.Job.RunnerName != "" && (l.Manifest == nil || e.Job.RunnerName != l.Manifest.Request.RunnerName)) {
 			requestDrain(st, "conflict")
 			status = http.StatusOK

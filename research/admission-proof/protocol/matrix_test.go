@@ -69,6 +69,11 @@ func TestV2ForeignAndConflicting(t *testing.T) {
 			if before != after {
 				t.Fatal("contradiction replaced assignment")
 			}
+			// The same runner ID under another identity is another runner.
+			if scope != f.id {
+				f.healthy(l, 4, 1)
+				return
+			}
 			f.drain(l, "conflict", 1, 1, 1)
 		})
 	}
