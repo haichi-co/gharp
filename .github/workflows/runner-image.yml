@@ -51,6 +51,15 @@ jobs:
             [ "$(stat -c %u:%a /gharp/entrypoint)" = 0:755 ]
             [ ! -w /gharp/entrypoint ]
           '
+          # Setup actions such as actions/setup-node install into the tool
+          # cache the image names, then run the tool from there.
+          hardened --entrypoint /bin/sh gharp-runner:ci -euc '
+            tool="$AGENT_TOOLSDIRECTORY/node/0.0.0/probe/bin"
+            mkdir -p "$tool"
+            printf "#!/bin/sh\nexit 0\n" >"$tool/node"
+            chmod 0755 "$tool/node"
+            "$tool/node"
+          '
           status=0
           hardened --entrypoint /gharp/entrypoint gharp-runner:ci || status=$?
           [ "$status" -eq 2 ]

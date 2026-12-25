@@ -81,7 +81,7 @@ Copy `dist/` and `deploy/` to the host. `dist/` is not committed.
 
 #### Runner image
 
-`deploy/runner-image` is the upstream `myoung34/github-runner` ARM64 image, pinned by digest (runner 2.338.2), plus the `/gharp/entrypoint` wrapper of the [image contract](../research/admission-proof/protocol/PROTOCOL.md#image-contract). CI (`runner-image.yml`) builds and checks it on every change and pushes nothing. To build it by hand (an amd64 machine needs QEMU for arm64):
+`deploy/runner-image` is the upstream `myoung34/github-runner` ARM64 image, pinned by digest (runner 2.338.2), plus the `/gharp/entrypoint` wrapper of the [image contract](../research/admission-proof/protocol/PROTOCOL.md#image-contract). It also moves the tool cache (`AGENT_TOOLSDIRECTORY`) from the read-only root to `/actions-runner/_work/_tool`, so setup actions such as `actions/setup-node` can install into it. The cache is downloaded anew for every job and shares the 1 GiB `_work` tmpfs with the checkout. CI (`runner-image.yml`) builds and checks it on every change and pushes nothing. To build it by hand (an amd64 machine needs QEMU for arm64):
 
 ```sh
 docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/runner-image
