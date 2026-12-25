@@ -80,6 +80,11 @@ func (a *ReconcilerAdapter) lookup(ctx context.Context, name string) (string, Ke
 			key = st.Held.Key
 			return nil
 		}
+		// An earlier launch of this job, which has ended.
+		if r.hadRunner(name) {
+			code = "gone"
+			return nil
+		}
 		// This name never held a lease.
 		if a.sup.flight.has(name) {
 			code = "present"

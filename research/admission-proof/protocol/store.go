@@ -77,6 +77,9 @@ type record struct {
 	StartedAt, ScopeAt, LifecycleAt   time.Time
 	Exit                              *ExitProof `json:",omitempty"`
 	Lifecycle, Drain                  string
+	// Earlier holds the job's launches that did not run it, after which it was
+	// made eligible again. See rearm.go.
+	Earlier []spentLaunch `json:",omitempty"`
 }
 type Lease struct {
 	Key              Key
@@ -179,6 +182,9 @@ func validate(st *state) bool {
 			(!r.ScopeAt.IsZero() && (!timestamp(r.ScopeAt) || r.Manifest == nil)) ||
 			(r.Lifecycle != "" && r.Lifecycle != "queued" && r.Lifecycle != "assigned-elsewhere" && r.Lifecycle != "completed" && r.Lifecycle != "revoked") ||
 			(r.Lifecycle == "" && !r.LifecycleAt.IsZero()) || (r.Lifecycle != "" && !timestamp(r.LifecycleAt)) {
+			return false
+		}
+		if !validEarlier(st, id, r, leases, requests) {
 			return false
 		}
 		if r.LeaseID != "" {
@@ -348,6 +354,11 @@ func (s *Store) valid(st *state) bool {
 	for _, r := range st.Receipts {
 		if r.Key != (Key{}) && r.Key.StoreID != s.id {
 			return false
+		}
+		for _, e := range r.Earlier {
+			if e.Key.StoreID != s.id {
+				return false
+			}
 		}
 	}
 	return true
@@ -543,9 +554,12 @@ func (s *Store) reserveChecked(ctx context.Context, owner Owner, jobID int64, le
 			return ErrBusy
 		}
 		for _, v := range st.Receipts {
-			if v.LeaseID == leaseID || v.RequestID == requestID {
+			if v.LeaseID == leaseID || v.RequestID == requestID || v.usedEarlier(leaseID, requestID) {
 				return ErrReplay
 			}
+		}
+		if manifest != nil && r.hadRunner(manifest.Request.RunnerName) {
+			return ErrRetired
 		}
 		l = Lease{Key: Key{s.id, owner.Epoch, leaseID, requestID}, Receipt: r.Receipt, Phase: Reserved}
 		if manifest != nil {
@@ -658,15 +672,27 @@ func (s *Store) Revoke(ctx context.Context, owner Owner, jobID int64) error {
 // Retire requires stronger evidence than an empty listing, elapsed TTL or an ack
 // to stop. ExitProof must come from an authenticated, transaction-fencing agent.
 func (s *Store) Retire(ctx context.Context, owner Owner, p ExitProof) error {
-	return s.change(ctx, &owner, func(st *state) error {
+	_, err := s.retire(ctx, owner, p)
+	return err
+}
+
+// retire releases the lease and, in the same transaction, makes its job eligible
+// again if the launch did not run it. note says what happened, for the log.
+func (s *Store) retire(ctx context.Context, owner Owner, p ExitProof) (note string, err error) {
+	err = s.change(ctx, &owner, func(st *state) error {
 		l := st.Held
 		if l == nil || l.Phase != Quarantined || p.Owner != owner || st.AckEpoch != owner.Epoch || p.LeaseID != l.Key.LeaseID || p.RequestID != l.Key.RequestID || !p.StartsSettled || !p.RuntimeExited || !p.BootstrapExited || !p.RegistrationAbsent || !p.NoFutureRegistration {
 			return ErrQuarantined
 		}
 		r := st.Receipts[l.Receipt.JobID]
 		r.State, r.Exit = "terminal", &p
+		note = rearm(st, &r)
 		st.Receipts[r.Receipt.JobID] = r
 		st.Held = nil
 		return nil
 	})
+	if err != nil {
+		return "", err
+	}
+	return note, nil
 }

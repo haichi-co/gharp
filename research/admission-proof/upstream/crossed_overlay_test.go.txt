@@ -15,7 +15,9 @@ import (
 type assigner struct {
 	s *stack
 	// choose picks among the waiting jobs, in ID order, for the n-th runner.
-	choose  func(n int, launched int64, waiting []int64) int64
+	choose func(n int, launched int64, waiting []int64) int64
+	// after runs once the n-th runner's job has completed.
+	after   func(n int, launched, given int64)
 	waiting map[int64]bool
 	leased  []int64        // The job each runner was started for.
 	got     []int64        // The job each runner was given.
@@ -118,6 +120,9 @@ func (g *assigner) run(limit time.Duration) {
 		g.publish(id, "completed", l)
 		job["conclusion"] = "success"
 		s.send("completed", id, job)
+		if g.after != nil {
+			g.after(n, launched, id)
+		}
 	}
 }
 
@@ -165,5 +170,60 @@ func TestProofCrossedAssignmentsRunEveryJobOnce(t *testing.T) {
 	g.cancel(5)
 	g.run(60 * time.Second)
 	g.allRan(1, 2, 3, 4)
+	s.settled()
+}
+
+// Every one of the first runners takes some other job, one of them a job gharp
+// would not admit by its labels. The broker restarts after the first one, with
+// the binding made and its job not yet eligible again, and GitHub redelivers
+// old webhooks throughout.
+func TestProofRepeatedCrossingsRestartAndRedelivery(t *testing.T) {
+	s := newStack(t, options{gate: true})
+	g := newAssigner(s, func(n int, launched int64, waiting []int64) int64 {
+		if n < 4 {
+			for _, id := range slices.Backward(waiting) {
+				if id != launched {
+					return id
+				}
+			}
+		}
+		if slices.Contains(waiting, launched) {
+			return launched
+		}
+		return waiting[0]
+	})
+	g.after = func(n int, launched, given int64) {
+		if n == 0 {
+			if s.held() == nil {
+				t.Fatal("not in the settlement wait")
+			}
+			s.stopBroker()
+			s.startBroker()
+		}
+		s.send("queued", given, map[string]any{}) // Late and duplicated.
+		if launched != 6 {
+			s.send("queued", launched, map[string]any{})
+		}
+	}
+	g.queue(1, 2, 3, 4)
+	// Only linux: every runner carries it, though gharp starts none for it.
+	s.labels[6] = []string{"linux"}
+	s.state(6, "queued", "")
+	s.deliver(6, repoName, 20, []string{"linux"})
+	g.waiting[6] = true
+	g.run(120 * time.Second)
+	g.allRan(1, 2, 3, 4)
+	if g.runs[6] != 1 || g.killed[6] {
+		t.Error("linux-only job:", g.runs[6], g.killed[6])
+	}
+	crossed := 0
+	for i, id := range g.got {
+		if id != g.leased[i] {
+			crossed++
+		}
+	}
+	if crossed < 4 || s.log.count("job eligible again") < 4 {
+		t.Error("too few crossings to prove anything", crossed, g.leased, g.got)
+	}
 	s.settled()
 }
