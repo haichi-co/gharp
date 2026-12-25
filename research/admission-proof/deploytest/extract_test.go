@@ -47,6 +47,7 @@ func TestExtractManagerLeavesDaemonEmpty(t *testing.T) {
 
 	docker := `#!/bin/sh
 s='` + dir + `'
+echo "$*" >>"$s/argv"
 case "$1" in
 info) echo '["name=rootless"]' ;;
 create) : >"$s/container"; : >"$s/volume"; echo cid ;;
@@ -73,6 +74,20 @@ esac
 	}
 	if _, err := os.Stat(out); err != nil {
 		t.Fatal(err)
+	}
+	// Only what the script created is removed: that container and its volumes.
+	argv, err := os.ReadFile(filepath.Join(dir, "argv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var removals []string
+	for _, call := range strings.Split(string(argv), "\n") {
+		if strings.HasPrefix(call, "rm ") || strings.HasPrefix(call, "volume ") || strings.Contains(call, "prune") {
+			removals = append(removals, call)
+		}
+	}
+	if len(removals) != 1 || removals[0] != "rm -f -v cid" {
+		t.Errorf("removals = %q", removals)
 	}
 	for _, left := range []string{"container", "volume"} {
 		if _, err := os.Stat(filepath.Join(dir, left)); !os.IsNotExist(err) {
