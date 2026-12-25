@@ -18,7 +18,7 @@ User=gharp-ghapi
 Group=gharp-ghapi
 # %d is this unit's credentials directory; the key is copied there as 0400.
 LoadCredential=app.pem:/etc/gharp/secrets/app.pem
-ExecStart=/opt/gharp/bin/gharp-ghapi -allowlist /etc/gharp/allowlist.json -listen 127.0.0.1:8081 -key-file %d/app.pem -fallback-config /etc/gharp/fallback.toml -fallback-state /var/lib/gharp-ghapi/fallback.db
+ExecStart=/opt/gharp/bin/gharp-ghapi -allowlist /etc/gharp/allowlist.json -listen 127.0.0.1:8081 -slot-url http://127.0.0.1:8446/slot -key-file %d/app.pem -fallback-config /etc/gharp/fallback.toml -fallback-state /var/lib/gharp-ghapi/fallback.db
 StateDirectory=gharp-ghapi
 StateDirectoryMode=0700
 Restart=on-failure

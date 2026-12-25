@@ -1,6 +1,7 @@
 package ghapi
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -47,6 +48,10 @@ type Config struct {
 	Transport http.RoundTripper
 	Now       func() time.Time
 	Logger    *slog.Logger
+	// SlotFree, when set, is asked before a registration token is answered.
+	// While it reports false the manager gets 503, creates no runner and leaves
+	// the job pending. No other route asks it.
+	SlotFree func(context.Context) bool
 }
 
 // Mediator serves the manager. Minted tokens are held in memory only, as
@@ -59,6 +64,7 @@ type Mediator struct {
 	repo  func(string) bool
 	now   func() time.Time
 	log   *slog.Logger
+	free  func(context.Context) bool
 
 	mu     sync.Mutex
 	minted map[[sha256.Size]byte]grant
@@ -82,7 +88,7 @@ func New(c Config) (*Mediator, error) {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
 	return &Mediator{
-		app: app, appID: c.AppID, owner: c.Owner, repo: c.Repo, now: app.now, log: c.Logger,
+		app: app, appID: c.AppID, owner: c.Owner, repo: c.Repo, now: app.now, log: c.Logger, free: c.SlotFree,
 		minted: map[[sha256.Size]byte]grant{},
 	}, nil
 }
@@ -107,7 +113,7 @@ func (m *Mediator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if match := registrationRoute.FindStringSubmatch(path); match != nil {
-			m.placeholder(w, match[1], match[2])
+			m.placeholder(w, r, match[1], match[2])
 			return
 		}
 	case r.Method == http.MethodGet:
@@ -252,10 +258,15 @@ func (m *Mediator) read(w http.ResponseWriter, r *http.Request, route, owner, na
 }
 
 // placeholder never reaches GitHub. The broker mints real registrations.
-func (m *Mediator) placeholder(w http.ResponseWriter, owner, name string) {
+func (m *Mediator) placeholder(w http.ResponseWriter, r *http.Request, owner, name string) {
 	full := owner + "/" + name
 	if !ownerName.MatchString(owner) || !validRepo(name) || !m.repo(full) {
 		m.deny(w, "registration_token", "")
+		return
+	}
+	if m.free != nil && !m.free(r.Context()) {
+		m.record("registration_token", "slot_held", full, http.StatusServiceUnavailable)
+		message(w, http.StatusServiceUnavailable, "gharp runner slot is held")
 		return
 	}
 	var b [16]byte

@@ -42,6 +42,7 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 	keyEnv := flags.String("key-env", "", "App private key variable (default "+ghapi.DefaultKeyEnv+" without -key-file)")
 	fallbackConfig := flags.String("fallback-config", "", "fallback timer config; the timer is off without it")
 	fallbackState := flags.String("fallback-state", "", "fallback timer state file (required with -fallback-config)")
+	slotURL := flags.String("slot-url", "", "the broker's slot endpoint; registration tokens are refused while the slot is held")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -63,7 +64,13 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 		return err
 	}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
-	mediator, err := ghapi.New(ghapi.Config{AppID: allowlist.AppID, Owner: allowlist.AllowsOwner, Repo: allowlist.AllowsName, Key: key, Logger: logger})
+	var slotFree func(context.Context) bool
+	if *slotURL != "" {
+		if slotFree, err = ghapi.SlotFree(*slotURL); err != nil {
+			return err
+		}
+	}
+	mediator, err := ghapi.New(ghapi.Config{AppID: allowlist.AppID, Owner: allowlist.AllowsOwner, Repo: allowlist.AllowsName, Key: key, Logger: logger, SlotFree: slotFree})
 	if err != nil {
 		return err
 	}

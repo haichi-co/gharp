@@ -191,6 +191,9 @@ func TestTemplatesAgree(t *testing.T) {
 	if want := "-allowlist " + b.Allowlist + " "; !strings.Contains(read(t, "systemd/gharp-ghapi.service"), want) {
 		t.Errorf("gharp-ghapi.service does not start with %q", want)
 	}
+	if want := " -slot-url http://" + b.Slot.Listen + "/slot "; b.Slot.Listen == "" || !strings.Contains(read(t, "systemd/gharp-ghapi.service"), want) {
+		t.Errorf("gharp-ghapi.service does not ask the broker's slot endpoint with %q", want)
+	}
 	if want := "/run/user/" + strconv.Itoa(a.Docker.UID) + "/docker.sock"; !strings.Contains(read(t, "systemd/gharp-agent.service"), want) || a.Docker.Host != "unix://"+want {
 		t.Errorf("agent unit and agent.json disagree on the socket %s", want)
 	}

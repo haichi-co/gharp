@@ -117,7 +117,28 @@ func NewCommandAdapter(s *Supervisor, namespace string) (*CommandAdapter, error)
 func (a *CommandAdapter) Launch(ctx context.Context, o Owner, q proof.LaunchRequest, leaseID, requestID string) error {
 	job, err := proof.JobIDFromName(a.namespace, q.RunnerName)
 	if err != nil || q.RunnerName != q.ContainerName {
+		// The name is not ours, so it is not repeated in the log.
+		a.supervisor.logf("launch refused: reason=runner name is not in gharp's format")
 		return ErrQuarantined
+	}
+	// From here until return, the reconciler answers "present" for this name.
+	defer a.supervisor.flight.add(q.RunnerName)()
+	err = a.launch(ctx, o, job, q, leaseID, requestID)
+	if err != nil {
+		a.supervisor.logf("launch refused or failed: job=%d runner=%s reason=%v", job, q.RunnerName, err)
+	}
+	return err
+}
+
+func (a *CommandAdapter) launch(ctx context.Context, o Owner, job int64, q proof.LaunchRequest, leaseID, requestID string) error {
+	// Refuse a retired name before asking GitHub anything, so the launcher is
+	// still watching and the manager drops its row at once.
+	retired, err := a.supervisor.Store.retired(ctx, q.RunnerName)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return ErrRetired
 	}
 	receipt, err := a.supervisor.Store.Receipt(ctx, job)
 	if err != nil {

@@ -240,16 +240,37 @@ sudo systemctl start gharp-broker      # also started by the agent's Upholds=
 sudo systemctl start gharp-manager
 # then the ingress (last, so no webhook arrives before the stack is up)
 systemctl is-active gharp-agent gharp-ghapi gharp-broker gharp-manager
-sudo ss -ltnp | grep -E '127\.0\.0\.1:(8080|8081|8443|8444|8445)|:9000'
+sudo ss -ltnp | grep -E '127\.0\.0\.1:(8080|8081|8443|8444|8445|8446)|:9000'
 curl -fsS http://127.0.0.1:9000/healthz && echo
 sudo journalctl -u gharp-broker -u gharp-agent -u gharp-ghapi -u gharp-manager --since "10 min ago" --no-pager | tail -50
 ```
 
-Expect four `active`, listeners only on `127.0.0.1` (the manager's `:9000` is reachable only from loopback because of the unit's IP filter), `/healthz` answering, and no `startup failed` line. The broker's start failures name a stage (`allowlist`, `agent certificates`, `recovery`, ...) and never a value. The repository does not document the log text for an admission or denial, so judge those by GitHub and the runner list.
+Expect four `active`, listeners only on `127.0.0.1` (the manager's `:9000` is reachable only from loopback because of the unit's IP filter), `/healthz` answering, and no `startup failed` line. The broker's start failures name a stage (`allowlist`, `agent certificates`, `recovery`, ...) and never a value. The broker logs each [refused or retired launch](#queued-jobs-and-the-one-slot); it does not log an admission, so judge those by GitHub and the runner list.
 
 **It works when:** a workflow in an allowlisted private repository with `runs-on: [gharp, linux]` starts a runner named `gharp-pilot-...`, runs, and the job finishes; the same workflow in a repository that is not listed stays queued and creates nothing (`docker ps -a` on the pilot socket stays empty); and the two protected runner services are still `active` with unchanged start times.
 
 After a job, the lease slot is not free at once: the broker deletes the lease's own runner if GitHub still lists it, then needs it absent for a continuous 2-minute grace before it retires the lease. A GitHub error or a runner found listed again restarts that grace. A second job therefore starts at the earliest about 2 minutes after the first one's container is gone, with no broker restart. A failed registration-token request frees the slot by itself (#71).
+
+## Queued jobs and the one slot
+
+The manager frees its slot as soon as a job completes; the broker holds its lease until settlement ends, at least 2 minutes later. Two things keep waiting jobs safe in that gap (issue #106).
+
+**The manager does not dispatch while the slot is held.** The mediator (`-slot-url`) asks the broker (`slot.listen`, loopback `:8446`, answering only `held` or `free`) before it answers a registration-token request. While held, or if the broker does not answer, the manager gets 503, creates no runner, leaves the job `pending` and tries again each minute. There is no retry limit. So the next job starts within about a minute of the slot freeing. The manager logs `dispatch: RegistrationToken failed` and the mediator `decision=slot_held`; both are expected. No other route asks.
+
+`curl -fsS http://127.0.0.1:8446/slot && echo` shows what the mediator sees. If jobs stay `pending` while it says `free`, check the mediator's log. If it says `held` for longer than a job runs, see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+
+**A runner that never started is dropped, and its name is retired.** A launch can still be refused after the manager has stopped watching it (after 2 seconds). The manager then holds a row for a runner that does not exist. The broker answers `gone` for a name that never held a lease, and in the same journal transaction records the name so that no later launch can use it. The manager drops the row at its next reconcile (each minute). It dispatches the job again, under a new name, after 5 minutes. A reconcile that lands before `gharp-launch` has reached the broker refuses that healthy launch in the same way, but the refusal is seen at once and the job starts at the next replay, within about a minute.
+
+The broker logs, without secrets:
+
+```text
+gharp-broker: ... launch refused or failed: job=<id> runner=<name> reason=<reason>
+gharp-broker: ... runner name retired: job=<id> runner=<name> reason=no lease was ever reserved for it
+```
+
+A name is kept only while its job could still launch. It is dropped once the job has used its one launch or is cancelled or revoked, never by age. The list holds 1024 names. If it is full, new launches are refused (`retired runner name list is full`) rather than a name forgotten; cancelling the waiting runs on GitHub frees their entries.
+
+**Upgrading.** Replace `gharp-broker`, `gharp-ghapi`, `gharp-launch` and `gharp-docker`, add `"slot": { "listen": "127.0.0.1:8446" }` to `broker.json`, and install the new `gharp-ghapi.service`. Restart the broker before the mediator: a mediator that cannot reach the slot endpoint refuses every dispatch. The journals are kept. A row already stuck from before the upgrade clears at the manager's next reconcile.
 
 ## Job labels
 
@@ -507,6 +528,8 @@ gharp has no private test label any more: a workflow that already says `[self-ho
 Nothing about the existing runners changes, so rollback is only stopping this stack.
 
 **Before installing an older agent binary**, make sure no lease is held. An agent from before issue #95 cannot read a journal that holds a refused lease: it stops with `agent failed: journal unavailable or invalid`. Stop new deliveries first (below) but keep the current services running until the pilot daemon is empty and at least 2 more minutes have passed without a GitHub error, then stop them and replace the binaries. No command lists a held lease. If the older agent still stops with that error, reinstall the current binaries, start them, let them finish and try again. Do not edit, restore or reinitialize the journal.
+
+**Before installing an older broker or mediator** (from before issue #106): remove `slot` from `broker.json` and restore the older `gharp-ghapi.service`; an older binary does not start with either. The broker journal can also hold retired runner names, which an older broker cannot read: it exits with `broker failed: broker startup failed: store` and changes nothing. The list empties once every job that has an entry has launched or been cancelled, but no command shows it. If the older broker stops with that error, either reinstall the current binaries, let waiting jobs finish or cancel them, and try again; or follow [Upgrading from the pilot-label configuration](#job-labels) to move **both** journals aside and provision new ones (the job daemon must be empty, and replay history starts empty). Never edit the journal.
 
 ```sh
 # First disable this App's webhook or stop only its dedicated ingress.

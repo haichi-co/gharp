@@ -40,6 +40,10 @@ func (a *ReconcilerAdapter) read(ctx context.Context, fn func(*state) error) err
 		return fn(st)
 	})
 }
+
+// lookup says whether the named runner is "present" or "gone". "gone" for a name
+// that never held a lease is a promise that it never will: the name is retired
+// in this same transaction, and any failure to commit is an error instead.
 func (a *ReconcilerAdapter) lookup(ctx context.Context, name string) (string, Key, error) {
 	id, err := proof.JobIDFromName(a.namespace, name)
 	if err != nil {
@@ -47,6 +51,7 @@ func (a *ReconcilerAdapter) lookup(ctx context.Context, name string) (string, Ke
 	}
 	var code string
 	var key Key
+	var retired bool
 	err = a.read(ctx, func(st *state) error {
 		r, ok := st.Receipts[id]
 		if !ok {
@@ -56,21 +61,53 @@ func (a *ReconcilerAdapter) lookup(ctx context.Context, name string) (string, Ke
 		if m == nil && st.Held != nil && st.Held.Receipt.JobID == id {
 			m = st.Held.Manifest
 		}
-		if m == nil || m.Namespace != a.namespace || m.Request.RunnerName != name {
+		// A lease without a manifest could be under any name.
+		if m == nil && r.LeaseID != "" {
 			return ErrQuarantined
 		}
-		if r.State == "terminal" {
-			code = "gone"
+		if m != nil && m.Request.RunnerName == name {
+			if m.Namespace != a.namespace {
+				return ErrQuarantined
+			}
+			if r.State == "terminal" {
+				code = "gone"
+				return nil
+			}
+			if st.Held == nil || st.Held.Receipt.JobID != id || st.Held.Manifest == nil || st.Held.Manifest.Request.RunnerName != name {
+				return ErrQuarantined
+			}
+			code = "present"
+			key = st.Held.Key
 			return nil
 		}
-		if st.Held == nil || st.Held.Receipt.JobID != id || st.Held.Manifest == nil || st.Held.Manifest.Request.RunnerName != name {
-			return ErrQuarantined
+		// This name never held a lease.
+		if a.sup.flight.has(name) {
+			code = "present"
+			return nil
 		}
-		code = "present"
-		key = st.Held.Key
+		code = "gone"
+		pruneRetired(st)
+		if _, known := st.Retired[name]; known || !launchable(st, id) {
+			return nil
+		}
+		if len(st.Retired) >= maxRetired {
+			return ErrRetiredFull
+		}
+		if st.Retired == nil {
+			st.Retired = map[string]int64{}
+		}
+		st.Retired[name] = id
+		retired = true
 		return nil
 	})
-	return code, key, err
+	if err != nil {
+		a.sup.logf("reconciler answered unavailable: job=%d runner=%s reason=%v", id, name, err)
+		return "", Key{}, err
+	}
+	if retired {
+		a.sup.logf("runner name retired: job=%d runner=%s reason=no lease was ever reserved for it", id, name)
+	}
+	return code, key, nil
 }
 func (a *ReconcilerAdapter) Inspect(ctx context.Context, name string) (bool, error) {
 	code, _, err := a.lookup(ctx, name)
@@ -107,6 +144,10 @@ func (a *ReconcilerAdapter) Remove(ctx context.Context, name string) error {
 	}
 	if code == "gone" {
 		return nil
+	}
+	if key == (Key{}) {
+		// Its launch is still being served, so there is nothing to drain yet.
+		return ErrQuarantined
 	}
 	return a.sup.drain(ctx, a.owner, &key, true)
 }

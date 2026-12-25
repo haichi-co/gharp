@@ -1,0 +1,599 @@
+// Package gharpslot drives the unmodified upstream manager (webhook handler,
+// GitHub client, scheduler, SQLite store, launcher and reconciler) against the
+// real broker and mediator through the real gharp-launch and docker shim (#106).
+// Only GitHub's answers and the runtime agent are replaced, and the driver does
+// upstream's one-minute ticks early.
+package gharpslot
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"database/sql"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	proof "gharp.local/admissionproof"
+	"gharp.local/admissionproof/broker"
+	"gharp.local/admissionproof/fixture"
+	"gharp.local/admissionproof/ghapi"
+	"gharp.local/admissionproof/ghrepo"
+	"gharp.local/admissionproof/protocol"
+	"github.com/muhac/actions-runner-pool/internal/config"
+	"github.com/muhac/actions-runner-pool/internal/github"
+	"github.com/muhac/actions-runner-pool/internal/httpapi"
+	"github.com/muhac/actions-runner-pool/internal/reconciler"
+	"github.com/muhac/actions-runner-pool/internal/runner"
+	"github.com/muhac/actions-runner-pool/internal/scheduler"
+	"github.com/muhac/actions-runner-pool/internal/store"
+)
+
+const (
+	namespace = "gharp-pilot-"
+	runnerID  = 4242
+	secret    = "synthetic-webhook-secret"
+	repoName  = "haichi-co/repo"
+)
+
+// hub is GitHub as the broker sees it. Each job has its own state, so finishing
+// one says nothing about the others.
+type hub struct {
+	*fixture.GitHub
+	mu    sync.Mutex
+	jobs  map[int64]map[string]any
+	delay time.Duration
+	// fast is set while a webhook is delivered, which has its own deadline.
+	fast atomic.Bool
+}
+
+func (g *hub) RoundTrip(r *http.Request) (*http.Response, error) {
+	// A late answer to a job read makes a refusal arrive after the launcher
+	// has stopped watching.
+	if !g.fast.Load() && strings.Contains(r.URL.Path, "/actions/jobs/") {
+		time.Sleep(g.delay)
+	}
+	return g.GitHub.RoundTrip(r)
+}
+
+func (g *hub) answer(route string, out map[string]any) (int, map[string]any) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if id, ok := out["id"].(int64); ok && route == "job" {
+		for k, v := range g.jobs[id] {
+			out[k] = v
+		}
+	}
+	return 0, nil
+}
+
+// readOnly is GitHub as the mediator sees it.
+type readOnly struct{}
+
+func (readOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	status, out := http.StatusOK, any(map[string]any{"status": "queued"})
+	switch {
+	case r.URL.Path == "/app/installations/30":
+		out = map[string]any{"id": 30, "app_id": 55, "account": map[string]any{"id": 10, "login": "haichi-co", "type": "Organization"}, "repository_selection": "selected", "suspended_at": nil}
+	case r.URL.Path == "/app/installations/30/access_tokens":
+		status = http.StatusCreated
+		out = map[string]any{"token": "read-token", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "permissions": map[string]string{"metadata": "read", "actions": "read", "administration": "read"}, "repository_selection": "selected"}
+	}
+	w := httptest.NewRecorder()
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(out)
+	return w.Result(), nil
+}
+
+// agent is a runtime that always succeeds and remembers which jobs it started.
+type agent struct {
+	mu      sync.Mutex
+	starts  map[int64]int
+	pending map[protocol.Key]int64
+}
+
+func (*agent) Fence(_ context.Context, o protocol.Owner, _ *protocol.Lease) (protocol.FenceProof, error) {
+	return protocol.FenceProof{Owner: o, OldRequestsFenced: true, NoUntrackedWork: true}, nil
+}
+func (a *agent) Configure(_ context.Context, l protocol.Lease, in io.Reader) (protocol.BootstrapProof, error) {
+	_, _ = io.Copy(io.Discard, in)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pending[l.Key] = l.Receipt.JobID
+	return protocol.BootstrapProof{Key: l.Key, RunnerID: runnerID, ProcessExited: true, InputClosed: true, TokenRemoved: true, ListenerNotStarted: true}, nil
+}
+func (a *agent) Start(_ context.Context, k protocol.Key) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.starts[a.pending[k]]++
+	return nil
+}
+func (*agent) Cleanup(_ context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	return protocol.ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true}, nil
+}
+
+func (a *agent) started() map[int64]int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return maps.Clone(a.starts)
+}
+
+type lines struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *lines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = os.Stderr.Write(p)
+	return l.text.Write(p)
+}
+func (l *lines) count(s string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Count(l.text.String(), s)
+}
+
+func address(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type options struct {
+	gate bool          // The mediator asks the broker whether the slot is held.
+	slow time.Duration // How late GitHub answers the broker's job reads.
+	// late makes gharp-launch reach the broker this long after it is started.
+	late time.Duration
+}
+
+type stack struct {
+	t      *testing.T
+	ctx    context.Context
+	b      broker.Config
+	hub    *hub
+	agent  *agent
+	broker *broker.Broker
+	st     *store.SQLite
+	db     *sql.DB
+	sch    *scheduler.Scheduler
+	rec    *reconciler.Reconciler
+	log    *lines // The broker's and the manager's output.
+	labels map[int64][]string
+}
+
+var mixed = [][]string{
+	{"self-hosted", "linux", "trusted"}, {"GhArP", "UbUnTu"}, {"self-hosted", "linux"},
+	{"gharp", "linux"}, {"SELF-HOSTED", "Ubuntu", "Trusted"}, {"gharp", "ubuntu"},
+}
+
+func (s *stack) startBroker() {
+	s.t.Helper()
+	b, err := broker.Start(s.ctx, s.b, broker.Options{GitHub: s.hub, Log: s.log, SettleGrace: 4 * time.Second, PollInterval: 200 * time.Millisecond})
+	must(s.t, err)
+	s.broker = b
+}
+
+func (s *stack) stopBroker() {
+	stop, done := context.WithTimeout(context.Background(), 30*time.Second)
+	defer done()
+	_ = s.broker.Close(stop)
+}
+
+func newStack(t *testing.T, o options) *stack {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	dir := t.TempDir()
+	s := &stack{t: t, ctx: ctx, agent: &agent{starts: map[int64]int{}, pending: map[protocol.Key]int64{}}, log: &lines{}, labels: map[int64][]string{}}
+	// The two commands the manager runs.
+	launch, shim := filepath.Join(dir, "gharp-launch"), filepath.Join(dir, "docker")
+	for target, pkg := range map[string]string{launch: "gharp-launch", shim: "gharp-docker"} {
+		out, err := exec.Command("go", "build", "-o", target, "gharp.local/admissionproof/cmd/"+pkg).CombinedOutput()
+		if err != nil {
+			t.Fatalf("build %s: %s", pkg, out)
+		}
+	}
+	if o.late > 0 {
+		wrapper := filepath.Join(dir, "late-launch")
+		script := fmt.Sprintf("#!/bin/sh\nPATH=/usr/bin:/bin sleep %.1f\nexec %q \"$@\"\n", o.late.Seconds(), launch)
+		must(t, os.WriteFile(wrapper, []byte(script), 0o700))
+		launch = wrapper
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ca := fixture.NewCA(t)
+	tlsFor := func(prefix, name, peer string) broker.TLS {
+		cert, key, root := ca.Write(t, dir, prefix, ca.Leaf(t, name))
+		return broker.TLS{Cert: cert, Key: key, CA: root, PeerName: peer}
+	}
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		must(t, os.WriteFile(p, data, 0o600))
+		return p
+	}
+
+	agentServer, err := protocol.NewAgentServer(protocol.TransportConfig{Certificate: ca.Leaf(t, "agent.test"), Roots: ca.Pool, PeerName: "supervisor.test", Timeout: 10 * time.Second}, s.agent)
+	must(t, err)
+	agentListener, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	go func() { _ = agentServer.ServeTLS(agentListener, "", "") }()
+	t.Cleanup(func() { _ = agentServer.Close() })
+
+	// The broker.
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	must(t, err)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	managerAddress := address(t)
+	image := "ghcr.io/haichi-co/runner@sha256:" + strings.Repeat("a", 64)
+	b := &s.b
+	b.Store.Path, b.Store.ID = filepath.Join(dir, "broker.db"), "broker-1"
+	b.Allowlist = write("allowlist.json", fixture.JSON(ghrepo.Allowlist{AppID: 55, Repos: []ghrepo.Repo{{FullName: repoName, ID: 20}}}))
+	b.AppKeyFile = write("app.pem", keyPEM)
+	b.WebhookSecretFile = write("webhook", []byte(secret+"\n"))
+	b.Namespace, b.Image, b.Labels = namespace, image, protocol.RunnerLabels()
+	b.Webhook.Listen, b.Webhook.Manager = address(t), "http://"+managerAddress
+	b.Command = broker.Endpoint{Listen: address(t), TLS: tlsFor("command", "broker.test", "manager.test")}
+	b.Reconciler = broker.Endpoint{Listen: address(t), TLS: tlsFor("reconciler", "broker.test", "manager.test")}
+	b.Agent.URL, b.Agent.TLS = "https://"+agentListener.Addr().String(), tlsFor("supervisor", "supervisor.test", "agent.test")
+	b.Slot.Listen = address(t)
+	s.hub = &hub{GitHub: fixture.NewGitHub(t, time.Now), jobs: map[int64]map[string]any{}, delay: o.slow}
+	s.hub.Override = s.hub.answer
+	must(t, broker.Provision(ctx, s.b))
+	s.startBroker()
+	t.Cleanup(s.stopBroker)
+
+	cert, certKey, root := ca.Write(t, dir, "manager", ca.Leaf(t, "manager.test"))
+	for prefix, endpoint := range map[string]string{"GHARP_COMMAND_": b.Command.Listen, "GHARP_RECONCILE_": b.Reconciler.Listen} {
+		for name, value := range map[string]string{"ENDPOINT": "https://" + endpoint, "CERT": cert, "KEY": certKey, "CA": root, "SERVER_NAME": "broker.test"} {
+			t.Setenv(prefix+name, value)
+		}
+	}
+
+	// The mediator, the manager's only GitHub.
+	var slotFree func(context.Context) bool
+	if o.gate {
+		slotFree, err = ghapi.SlotFree("http://" + b.Slot.Listen + "/slot")
+		must(t, err)
+	}
+	mediator, err := ghapi.New(ghapi.Config{AppID: 55, Owner: func(string, int64) bool { return true }, Repo: func(string) bool { return true },
+		Key: key, Transport: readOnly{}, SlotFree: slotFree})
+	must(t, err)
+	mediated := httptest.NewServer(mediator)
+	t.Cleanup(mediated.Close)
+
+	// The upstream manager, configured like deploy/etc/manager.env.example.
+	cfg := &config.Config{RunnerImage: image, RunnerNamePrefix: "gharp-", ContainerNamePrefix: namespace,
+		RunnerLabels: protocol.RunnerLabels(), RunnerLabelSet: map[string]struct{}{}, MaxConcurrentRunners: 1,
+		GitHubAPIBase: mediated.URL, GitHubWebBase: "https://github.com",
+		RunnerCommand: []string{launch, "{{.RepoURL}}{{/* {{.RegistrationToken}} */}}", "{{.RunnerName}}", "{{.ContainerName}}", strings.Join(protocol.RunnerLabels(), ",") + "{{/* {{.Labels}} */}}", "{{.Image}}"}}
+	for _, label := range protocol.RunnerLabels() {
+		cfg.RunnerLabelSet[label] = struct{}{}
+	}
+	dsn := "file:" + filepath.Join(dir, "manager.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	s.st, err = store.OpenSQLite(dsn)
+	must(t, err)
+	t.Cleanup(func() { _ = s.st.Close() })
+	must(t, s.st.SaveAppConfig(ctx, &store.AppConfig{AppID: 55, WebhookSecret: secret, PEM: keyPEM, BaseURL: "https://example.invalid"}))
+	must(t, s.st.UpsertInstallation(ctx, &store.Installation{ID: 30, AccountID: 10, AccountLogin: "haichi-co", AccountType: "Organization"}))
+	log := slog.New(slog.NewTextHandler(s.log, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	client := github.NewClient(cfg)
+	s.sch = scheduler.New(cfg, s.st, client, runner.NewLauncher(cfg), log)
+	managerListener, err := net.Listen("tcp", managerAddress)
+	must(t, err)
+	manager := httptest.NewUnstartedServer(httpapi.NewRouter(cfg, s.st, client, s.sch, log))
+	_ = manager.Listener.Close()
+	manager.Listener = managerListener
+	manager.Start()
+	t.Cleanup(manager.Close)
+	s.rec = reconciler.New(s.st, reconciler.NewExecDocker(), nil, log, time.Hour, namespace, "gharp-", "", nil, 0)
+	s.db, err = sql.Open("sqlite", dsn)
+	must(t, err)
+	t.Cleanup(func() { _ = s.db.Close() })
+	go func() { _ = s.sch.Run(ctx) }()
+	return s
+}
+
+func (s *stack) send(action string, id int64, job map[string]any) {
+	t := s.t
+	t.Helper()
+	job["id"], job["run_id"], job["run_attempt"], job["labels"] = id, 500, 1, s.labels[id]
+	raw := fixture.JSON(map[string]any{"action": action,
+		"repository":   map[string]any{"id": 20, "name": "repo", "full_name": repoName, "private": true, "visibility": "private", "owner": map[string]any{"id": 10, "login": "haichi-co", "type": "Organization"}},
+		"installation": map[string]any{"id": 30},
+		"workflow_job": job})
+	r, err := http.NewRequest(http.MethodPost, "http://"+s.broker.Webhook.String()+"/github/webhook", strings.NewReader(string(raw)))
+	must(t, err)
+	r.Header.Set("X-GitHub-Event", "workflow_job")
+	r.Header.Set("X-GitHub-Delivery", action+"-"+strconv.FormatInt(id, 10))
+	r.Header.Set("X-Hub-Signature-256", proof.Sign([]byte(secret), raw))
+	s.hub.fast.Store(true)
+	defer s.hub.fast.Store(false)
+	response, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(r)
+	must(t, err)
+	_ = response.Body.Close()
+	if response.StatusCode >= 300 {
+		t.Fatal(action, id, response.StatusCode)
+	}
+}
+
+func (s *stack) state(id int64, status string, runnerName string) {
+	s.hub.mu.Lock()
+	defer s.hub.mu.Unlock()
+	job := map[string]any{"status": status, "labels": s.labels[id]}
+	if runnerName != "" {
+		job["runner_id"], job["runner_name"] = runnerID, runnerName
+	}
+	s.hub.jobs[id] = job
+}
+
+func (s *stack) queue(id int64) {
+	s.labels[id] = mixed[int(id-1)%len(mixed)]
+	s.state(id, "queued", "")
+	s.send("queued", id, map[string]any{})
+}
+
+func (s *stack) cancel(id int64) {
+	s.state(id, "completed", "")
+	s.send("completed", id, map[string]any{"conclusion": "cancelled"})
+}
+
+// finish reports the leased job as run and done on its runner.
+func (s *stack) finish(l *protocol.Lease) {
+	id, name := l.Receipt.JobID, l.Manifest.Request.RunnerName
+	s.state(id, "completed", name)
+	answer := fixture.JobAnswer(id, 500, "completed", runnerID, name)
+	answer["labels"] = s.labels[id]
+	s.hub.Lock()
+	s.hub.Runs, s.hub.Jobs = map[string][]int64{"completed": {500}}, map[int64][]any{500: {answer}}
+	s.hub.Unlock()
+	job := map[string]any{"runner_id": runnerID, "runner_name": name, "conclusion": "success"}
+	s.send("in_progress", id, maps.Clone(job))
+	s.send("completed", id, job)
+}
+
+// held is the broker's lease, read from its journal.
+func (s *stack) held() *protocol.Lease {
+	journal, err := protocol.Open(s.ctx, s.b.Store.Path, s.b.Store.ID)
+	must(s.t, err)
+	defer journal.Close()
+	l, err := journal.Current(s.ctx)
+	must(s.t, err)
+	return l
+}
+
+func (s *stack) job(id int64) *store.Job {
+	j, err := s.st.GetJob(s.ctx, id)
+	must(s.t, err)
+	return j
+}
+
+func (s *stack) rows() []*store.Runner {
+	rows, err := s.st.ListActiveRunners(s.ctx)
+	must(s.t, err)
+	return rows
+}
+
+// ticks does upstream's one-minute reconcile and replay now, and its
+// five-minute age for dispatching a job again.
+func (s *stack) ticks() {
+	s.rec.Reconcile(s.ctx)
+	_, err := s.db.ExecContext(s.ctx, `UPDATE jobs SET updated_at=datetime('now','-10 minutes') WHERE status='dispatched'
+		AND NOT EXISTS (SELECT 1 FROM runners WHERE status IN ('starting','idle','busy'))`)
+	must(s.t, err)
+	pending, err := s.st.PendingJobs(s.ctx)
+	must(s.t, err)
+	for _, j := range pending {
+		s.sch.Enqueue(j.ID)
+	}
+}
+
+// drive finishes each job that starts until want of them have, and calls after
+// with the number finished so far.
+func (s *stack) drive(want int, after func(int)) {
+	t := s.t
+	t.Helper()
+	done := map[int64]bool{}
+	deadline := time.Now().Add(120 * time.Second)
+	for tick := 0; len(done) < want; tick++ {
+		if time.Now().After(deadline) {
+			for _, row := range s.rows() {
+				t.Log("active row", row.ContainerName, row.Status)
+			}
+			t.Fatalf("finished %v of %d jobs; lease=%+v", done, want, s.held())
+		}
+		time.Sleep(250 * time.Millisecond)
+		if l := s.held(); l != nil && l.Phase == protocol.Running && !done[l.Receipt.JobID] {
+			s.finish(l)
+			done[l.Receipt.JobID] = true
+			if after != nil {
+				after(len(done))
+			}
+		}
+		if tick%12 == 11 {
+			s.ticks()
+		}
+	}
+}
+
+// settled waits for the last lease and the manager's last row to go.
+func (s *stack) settled() {
+	deadline := time.Now().Add(30 * time.Second)
+	for s.held() != nil || len(s.rows()) != 0 {
+		if time.Now().After(deadline) {
+			s.t.Fatal("slot never freed", s.held(), len(s.rows()))
+		}
+		time.Sleep(200 * time.Millisecond)
+		s.rec.Reconcile(s.ctx)
+	}
+}
+
+func (s *stack) exactlyOnce(ids ...int64) {
+	s.t.Helper()
+	starts := s.agent.started()
+	if len(starts) != len(ids) {
+		s.t.Fatal("started", starts)
+	}
+	for _, id := range ids {
+		if j := s.job(id); starts[id] != 1 || j.Status != "completed" || j.Conclusion != "success" {
+			s.t.Fatalf("job %d: started %d times, %s %s", id, starts[id], j.Status, j.Conclusion)
+		}
+	}
+}
+
+// The reported failure without the mediator's gate: launches refused too late
+// for the launcher to see leave rows that the reconciler must be able to clear.
+func TestProofSlowRefusalsDoNotBlockTheSlot(t *testing.T) {
+	s := newStack(t, options{slow: 2500 * time.Millisecond})
+	for id := range int64(3) {
+		s.queue(id + 1)
+	}
+	s.drive(3, nil)
+	s.settled()
+	s.exactlyOnce(1, 2, 3)
+	if s.log.count("runner name retired") == 0 {
+		t.Fatal("no slow refusal happened, so nothing was proven")
+	}
+}
+
+// Six jobs with mixed labels and a seventh cancelled while it waits, with the
+// broker restarted during a settlement wait.
+func TestProofSixQueuedJobsEachRunOnce(t *testing.T) {
+	s := newStack(t, options{gate: true})
+	for id := range int64(7) {
+		s.queue(id + 1)
+	}
+	// Cancel a job that is not the one already being launched.
+	deadline := time.Now().Add(20 * time.Second)
+	for s.held() == nil && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	first := s.held()
+	if first == nil {
+		t.Fatal("nothing launched")
+	}
+	cancelled := first.Receipt.JobID%7 + 1
+	s.cancel(cancelled)
+	s.drive(6, func(finished int) {
+		if finished == 2 {
+			if s.held() == nil {
+				t.Fatal("not in the settlement wait")
+			}
+			s.stopBroker()
+			s.startBroker()
+		}
+	})
+	s.settled()
+	var ran []int64
+	for id := range int64(7) {
+		if id+1 != cancelled {
+			ran = append(ran, id+1)
+		}
+	}
+	s.exactlyOnce(ran...)
+	if j := s.job(cancelled); j.Status != "completed" || j.Conclusion != "cancelled" {
+		t.Fatal("cancelled job", j.Status, j.Conclusion)
+	}
+}
+
+// A slot that stays held refuses every registration token. The manager must keep
+// the job however many times, and however long, that goes on.
+func TestProofHeldSlotNeverFailsOrDropsAWaitingJob(t *testing.T) {
+	s := newStack(t, options{gate: true})
+	// GitHub cannot list runners, so the first lease never settles.
+	answer := s.hub.answer
+	var stuck atomic.Bool
+	stuck.Store(true)
+	s.hub.Override = func(route string, out map[string]any) (int, map[string]any) {
+		if route == "runners" && stuck.Load() {
+			return http.StatusInternalServerError, map[string]any{}
+		}
+		return answer(route, out)
+	}
+	s.queue(1)
+	s.drive(1, nil)
+	s.queue(2)
+	// As if the job had already waited two hours.
+	_, err := s.db.ExecContext(s.ctx, `UPDATE jobs SET received_at=datetime('now','-2 hours'), updated_at=datetime('now','-2 hours') WHERE id=2`)
+	must(t, err)
+	const attempts = 40
+	deadline := time.Now().Add(30 * time.Second)
+	for s.log.count("dispatch: RegistrationToken failed") < attempts {
+		if time.Now().After(deadline) {
+			t.Fatal("refusals", s.log.count("dispatch: RegistrationToken failed"))
+		}
+		s.ticks()
+		time.Sleep(50 * time.Millisecond)
+		if j := s.job(2); j.Status != "pending" || len(s.rows()) != 0 {
+			t.Fatal("waiting job changed", j.Status, len(s.rows()))
+		}
+	}
+	if s.log.count("503") == 0 || s.held() == nil {
+		t.Fatal("refusals were not the gate's")
+	}
+	stuck.Store(false)
+	finished := false
+	for deadline = time.Now().Add(60 * time.Second); !finished && time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		if l := s.held(); l != nil && l.Receipt.JobID == 2 && l.Phase == protocol.Running {
+			s.finish(l)
+			finished = true
+		}
+		s.ticks()
+	}
+	s.settled()
+	s.exactlyOnce(1, 2)
+}
+
+// A reconcile tick that lands before gharp-launch reaches the broker refuses a
+// healthy launch. This measures the delay with upstream's own timings, so it
+// takes over a minute and runs only when asked.
+func TestMeasureLaunchRefusedByAnEarlyInspect(t *testing.T) {
+	if os.Getenv("GHARP_MEASURE") == "" {
+		t.Skip("set GHARP_MEASURE=1")
+	}
+	s := newStack(t, options{gate: true, late: time.Second})
+	begin := time.Now()
+	s.queue(1)
+	for len(s.rows()) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	s.rec.Reconcile(s.ctx)
+	for s.held() == nil || s.held().Phase != protocol.Running {
+		if time.Since(begin) > 10*time.Minute {
+			t.Fatal("never ran")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Log("job ran after", time.Since(begin).Round(time.Second))
+	if s.log.count("runner name retired") != 1 {
+		t.Fatal("the launch was not refused")
+	}
+}
