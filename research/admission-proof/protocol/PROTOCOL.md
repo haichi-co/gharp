@@ -448,6 +448,10 @@ The writes only move from agent to broker to manager, and each can be repeated. 
 
 The old owner stays fenced by the epoch on every journal write and every agent call. A lease key older than the owner's epoch is valid only for such a lease; it grants no configure or start. The journal format is unchanged.
 
+### Failure before any Docker change (#98)
+
+Until the volume creation, `Configure` only reads: the token line, `info`, `network inspect` and the listings. A failure there, including a daemon that is unreadable, not the pinned one or not empty, returns `ErrUntouched`, and `DurableAgent` records `refused` as above, even if the request has expired, since no call is outstanding. No new journal state is needed. `Cleanup` still requires the pinned daemon and a complete empty inventory, so the lease is held until the fault is gone and then released. A failure of the volume creation or anything after it is not covered, and neither is an agent death before the record is written.
+
 ### Restart recovery (#69)
 
 The agent commits `running` only after a successful configure and start for the same key. The Docker backend waits for the launch commands and inspects the listener in `running` or `exited` state before Start returns success. On reopen the agent can use that receipt only to confirm or clean the same lease after a fresh owner fence. It commits `cleaning` before calling the backend. The backend revalidates the pinned daemon and network, removes only the lease's inspected objects, and checks for a complete empty inventory before returning the three local exit facts. The broker then handles registration settlement and the absence grace.

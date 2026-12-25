@@ -482,19 +482,30 @@ func (b *Backend) Configure(ctx context.Context, l protocol.Lease, input io.Read
 	if b.active != nil {
 		return protocol.BootstrapProof{}, protocol.ErrBusy
 	}
+	// Up to the volume creation below every call only reads, and the checks
+	// above exclude an earlier attempt, so a failure here is proof that nothing
+	// of this lease exists or can still appear (#98). Cleanup must still show an
+	// empty daemon before the slot is released.
+	untouched := func(step string) (protocol.BootstrapProof, error) {
+		b.log.Warn("configure failed; no docker change was made", "request", p.key.RequestID, "step", step)
+		return protocol.BootstrapProof{}, protocol.ErrUntouched
+	}
 	token, err := io.ReadAll(io.LimitReader(input, 4097))
 	defer wipe(token)
 	if err != nil || len(token) == 0 || len(token) > 4096 || bytes.ContainsAny(token, "\x00\r\n") {
-		return protocol.BootstrapProof{}, protocol.ErrQuarantined
+		return untouched("token")
 	}
 	line := append(append(make([]byte, 0, len(token)+1), token...), '\n')
 	defer wipe(line)
 	if err = b.verify(ctx); err != nil {
-		return protocol.BootstrapProof{}, err
+		return untouched("daemon check")
 	}
 	inv, err := b.inventory(ctx)
-	if err != nil || len(inv.all()) != 0 {
-		return protocol.BootstrapProof{}, protocol.ErrQuarantined
+	if err != nil {
+		return untouched("inventory")
+	}
+	if len(inv.all()) != 0 {
+		return untouched("daemon not empty")
 	}
 	r := &run{plan: p}
 	b.active = r
@@ -661,9 +672,9 @@ func (b *Backend) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Leas
 }
 
 // CleanupAfterStart accepts the durable agent's committed record of a start or
-// of a refused launch for this lease. Configure and Start return success only
-// after their Docker mutations complete, and ErrRefused only when the refused
-// call can never take effect. The daemon checks and exit checks are still required.
+// of a refused or untouched launch for this lease. Configure and Start return success only
+// after their Docker mutations complete, ErrRefused only when the refused
+// call can never take effect, and ErrUntouched only before any mutation. The daemon checks and exit checks are still required.
 func (b *Backend) CleanupAfterStart(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
 	return b.cleanup(ctx, o, l, true)
 }
