@@ -3,7 +3,7 @@
   "brokerStoreId": "broker-1",
   "namespace": "gharp-pilot-",
   "image": "ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3",
-  "labels": ["self-hosted", "linux", "gharp-pilot-test"],
+  "labels": ["self-hosted", "linux", "ubuntu", "gharp", "trusted"],
   "dataRoot": "/srv/gharp-pilot/data",
   "listen": "127.0.0.1:8445",
   "tls": {

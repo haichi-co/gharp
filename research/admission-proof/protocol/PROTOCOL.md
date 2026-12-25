@@ -10,7 +10,7 @@ The [#33 diagnostic](https://github.com/haichi-co/gharp/issues/33) at base `088f
 
 | Fact | Evidence | Consequence |
 | --- | --- | --- |
-| Demand D | Signed queued origin, positive App, organization, installation and repository IDs, canonical name, exact labels, pinned image and policy revision | Immutable receipt and token-free launch manifest. The runner name encodes D. Spend once under a unique store, epoch, lease and request key. |
+| Demand D | Signed queued origin, positive App, organization, installation and repository IDs, canonical name, accepted job labels, the runner label set, pinned image and policy revision | Immutable receipt and token-free launch manifest. The runner name encodes D. Spend once under a unique store, epoch, lease and request key. |
 | Runner R | Settled configure proof on that key, before listener start | Only the positive numeric runner ID establishes ownership. Check the name as corroboration. |
 | Actual job A | Fresh independent repository job read for R after committed start intent | Bind one numeric job ID permanently to this lease. Preserve confirmed run and attempt, observation times, source, phase, bounded conclusion and revision. |
 | Drain | Committed quarantine reason on the launch record | Authorizes a fenced cleanup attempt. Preserve the first reason and the slot across uncertainty. |
@@ -98,7 +98,7 @@ An organization entry admits every private repository that organization owns; a 
 
 **How to add an organization or repository:** append one entry to `orgs` or `repos` in the file (or in the environment value), then restart the broker. Remove the entry to stop serving it; a restart revokes the receipts the policy no longer allows. Nothing else changes.
 
-The allowlist does not replace the live checks, which run at every admission: the signed webhook, a private repository, an installation that is not suspended, a repository the installation token still reaches under its listed name, and a queued job carrying the pilot label. The installation's `selected` or `all` repositories mode no longer matters. **A workflow, branch protection or settings change inside a listed repository is not detected.**
+The allowlist does not replace the live checks, which run at every admission: the signed webhook, a private repository, an installation that is not suspended, a repository the installation token still reaches under its listed name, and a queued job whose labels are accepted (`linux` or `ubuntu`, plus `self-hosted` or `gharp`, optionally `trusted`, nothing else). The installation's `selected` or `all` repositories mode no longer matters. **A workflow, branch protection or settings change inside a listed repository is not detected.**
 
 ### Assignment scan limits
 
@@ -131,8 +131,7 @@ The configuration is strict JSON: unknown keys and duplicate keys, including one
  "webhookSecretFile": "/run/credentials/webhook",
  "namespace": "example-pool-",
  "image": "registry.example/runner@sha256:<64 hex>",
- "labels": ["self-hosted", "linux", "example-pilot"],
- "pilotLabel": "example-pilot",
+ "labels": ["self-hosted", "linux", "ubuntu", "gharp", "trusted"],
  "webhook": {"listen": "127.0.0.1:8080", "manager": "http://127.0.0.1:9000"},
  "command": {"listen": "127.0.0.1:8443", "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "manager.internal"}},
  "reconciler": {"listen": "127.0.0.1:8444", "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "manager.internal"}},
@@ -202,7 +201,7 @@ Tests deny each field mismatch before lease consumption or mint, permit canonica
 
 `DurableGateway` provides a separate reference webhook handler that writes policy, deliveries and receipts to the existing SQLite journal. The original memory model and its diagnostic counterexample remain available. Attach the gateway explicitly with a pinned existing store/owner and nonsecret App/namespace/image/label/pilot/freshness configuration. It starts with no policy. Policy replacement is explicit and strictly increasing; invalid or stale replacements commit a poisoned policy state, revoke known receipts and retain the high-water revision. Reopen restores the stored policy without a permissive reload. An empty policy admits nothing.
 
-The signed route/header/body checks precede admission. Queued work requires current private/selected stable repository, organization, installation, App and job identity, exact pilot labels, a fresh queued observation and durable policy membership. Policy and receipt state are checked again after the external observation. The handler atomically commits the canonical receipt and pending delivery intent before forwarding the original signed bytes. It stores only digests and typed metadata. Config mismatch, old owner, corrupt state or storage failure fails closed.
+The signed route/header/body checks precede admission. Queued work requires current private/selected stable repository, organization, installation, App and job identity, accepted job labels, a fresh queued observation and durable policy membership. Policy and receipt state are checked again after the external observation. The handler atomically commits the canonical receipt and pending delivery intent before forwarding the original signed bytes. It stores only digests and typed metadata. Config mismatch, old owner, corrupt state or storage failure fails closed.
 
 Delivery IDs are durably bound to event/body digests. Observed success suppresses duplicate forwarding across reopen. An observed non-success can be retried while the same receipt remains admitted. A process kill, panic, canceled acknowledgement or owner change can leave pending intent; it returns 503 and is never automatically replayed under the same or another delivery ID. No timeout or policy reload clears it. Operator-reviewed delivery reconciliation is not implemented. This deliberately sacrifices automatic recovery of ambiguous forwarding. Policy revision changes can also prevent an old failed admission from retrying; they never replace spent/revoked history.
 
@@ -401,7 +400,7 @@ The configuration is strict JSON (unknown and duplicate keys refused) and holds 
 ```json
 {"store": {"path": "/var/lib/gharp-agent/agent.db", "id": "agent-1"},
  "brokerStoreId": "broker-1", "namespace": "example-pool-",
- "image": "registry.example/runner@sha256:<64 hex>", "labels": ["self-hosted", "linux", "example-pilot"],
+ "image": "registry.example/runner@sha256:<64 hex>", "labels": ["self-hosted", "linux", "ubuntu", "gharp", "trusted"],
  "dataRoot": "/srv/gharp-pilot/docker",
  "listen": "127.0.0.1:8445",
  "tls": {"cert": "...", "key": "...", "ca": "...", "peerName": "supervisor.internal"},

@@ -163,7 +163,7 @@ func (c Config) validate() error {
 			return errConfig
 		}
 	}
-	if _, err := protocol.LabelDigest(c.Labels); err != nil {
+	if !protocol.IsRunnerLabels(c.Labels) {
 		return errConfig
 	}
 	// The policy checks (store IDs, namespace shape) are repeated by the journal.

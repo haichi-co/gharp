@@ -92,7 +92,7 @@ func timedGateway(t *testing.T, timing Timing) *gatewayFixture {
 	now := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
 	id := testReceipt(4).Identity
 	id.FullName = "haichi-co/repo"
-	cfg := proof.Config{AppID: 55, Namespace: "fixture-", Image: testReceipt(4).Image, PilotLabel: "pilot", Labels: []string{"self-hosted", "linux", "pilot"}, WebhookSecret: []byte("synthetic-webhook-secret"), MaxSnapshotAge: 30 * time.Second}
+	cfg := proof.Config{AppID: 55, Namespace: "fixture-", Image: testReceipt(4).Image, Labels: RunnerLabels(), WebhookSecret: []byte("synthetic-webhook-secret"), MaxSnapshotAge: 30 * time.Second}
 	authority := &gatewayAuthority{snapshot: proof.Snapshot{Identity: id, AppID: 55, AccountID: id.OrgID, OwnerType: "Organization", Visibility: "private", Selection: "selected", JobStatus: "queued", Private: true, Selected: true, JobID: 4, Labels: cfg.Labels, ObservedAt: now}}
 	f := &gatewayFixture{t: t, store: s, path: path, owner: o, cfg: cfg, authority: authority, now: now, id: id}
 	f.gateway, err = NewDurableGateway(ctx, s, o, cfg, authority, timing, func() time.Time { return f.now })
@@ -102,7 +102,7 @@ func timedGateway(t *testing.T, timing Timing) *gatewayFixture {
 	if err = f.gateway.ReplacePolicy(ctx, RepoPolicy{Repos: []Allowed{{id.FullName, id.RepoID}}}); err != nil {
 		t.Fatal(err)
 	}
-	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"haichi-co/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","pilot"]}}`)
+	f.body = []byte(`{"action":"queued","repository":{"id":20,"full_name":"haichi-co/repo","private":true,"visibility":"private","owner":{"id":10,"type":"Organization"}},"installation":{"id":30},"workflow_job":{"id":4,"labels":["self-hosted","linux","trusted"]}}`)
 	return f
 }
 func (f *gatewayFixture) send(g *DurableGateway, body []byte, kind, delivery string, next http.Handler) int {
@@ -266,7 +266,7 @@ func TestDurableGatewayRejectsSignedPolicyAndAuthorityNegatives(t *testing.T) {
 			case "public":
 				body = bytes.Replace(body, []byte(`"private":true`), []byte(`"private":false`), 1)
 			case "wrong-labels":
-				body = bytes.Replace(body, []byte(`"pilot"`), []byte(`"other"`), 1)
+				body = bytes.Replace(body, []byte(`"trusted"`), []byte(`"other"`), 1)
 			case "unapproved":
 				_ = f.gateway.ReplacePolicy(context.Background(), RepoPolicy{})
 			case "stale":
@@ -306,7 +306,7 @@ func TestDurableGatewaySupervisorCommandIntegration(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	command := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: "pilot,linux,self-hosted", Image: f.cfg.Image}
+	command := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: strings.Join(RunnerLabels(), ","), Image: f.cfg.Image}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if e := adapter.Launch(r.Context(), f.owner, command, "integrated", "integrated"); e != nil {
 			t.Fatal(e)
@@ -608,7 +608,7 @@ func TestDurableGatewayRecoveredAssemblyUsesSuccessorEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: "pilot,linux,self-hosted", Image: f.cfg.Image}
+	q := proof.LaunchRequest{RepoURL: "https://github.com/" + f.id.FullName, RunnerName: "fixture-4-1234abcd", ContainerName: "fixture-4-1234abcd", Labels: strings.Join(RunnerLabels(), ","), Image: f.cfg.Image}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := command.Launch(r.Context(), owner, q, "recovered-lease", "recovered-request"); err != nil {
 			t.Fatal(err)

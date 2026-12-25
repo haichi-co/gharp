@@ -15,6 +15,7 @@ import (
 	"gharp.local/admissionproof/agentd"
 	"gharp.local/admissionproof/broker"
 	"gharp.local/admissionproof/ghrepo"
+	"gharp.local/admissionproof/protocol"
 )
 
 const deployDir = "../../../deploy"
@@ -132,8 +133,12 @@ func TestTemplatesAgree(t *testing.T) {
 	if labels != strings.Join(a.Labels, ",") || labels != env["RUNNER_LABELS"] {
 		t.Errorf("labels differ: broker %q agent %q manager %q", labels, strings.Join(a.Labels, ","), env["RUNNER_LABELS"])
 	}
-	if !contains(b.Labels, b.PilotLabel) {
-		t.Errorf("pilotLabel %q is not one of the labels", b.PilotLabel)
+	if !protocol.IsRunnerLabels(b.Labels) {
+		t.Errorf("labels %q are not the runner set %q", b.Labels, protocol.RunnerLabels())
+	}
+	// The manager's command registers the pinned set, not the job's labels.
+	if want := `"` + labels + `{{/* {{.Labels}} */}}"`; !strings.Contains(env["RUNNER_COMMAND"], want) {
+		t.Errorf("RUNNER_COMMAND lacks %s", want)
 	}
 	if want := env["RUNNER_NAME_PREFIX"] + env["GHARP_INSTANCE_ID"] + "-"; b.Namespace != want || a.Namespace != want {
 		t.Errorf("namespace: broker %q agent %q, manager implies %q", b.Namespace, a.Namespace, want)
@@ -206,7 +211,7 @@ func TestRemovingARequiredFieldIsRefused(t *testing.T) {
 	}{
 		{"etc/agent.json.example", []string{"dataRoot", "docker.uid", "docker.host", "docker.path", "docker.network", "brokerStoreId", "namespace", "image", "labels", "listen", "store.path", "store.id", "tls.cert", "tls.key", "tls.ca", "tls.peerName"},
 			func(p string) error { _, err := agentd.LoadConfig(p); return err }},
-		{"etc/broker.json.example", []string{"store.id", "namespace", "image", "labels", "pilotLabel", "webhook.listen", "webhook.manager", "command.listen", "command.tls.peerName", "reconciler.tls.ca", "agent.url", "agent.tls.cert"},
+		{"etc/broker.json.example", []string{"store.id", "namespace", "image", "labels", "webhook.listen", "webhook.manager", "command.listen", "command.tls.peerName", "reconciler.tls.ca", "agent.url", "agent.tls.cert"},
 			func(p string) error { _, err := broker.LoadConfig(p); return err }},
 	}
 	for _, c := range cases {
@@ -237,15 +242,6 @@ func remove(m map[string]any, path []string) bool {
 	}
 	sub, ok := v.(map[string]any)
 	return ok && remove(sub, path[1:])
-}
-
-func contains(l []string, s string) bool {
-	for _, v := range l {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 func TestDeploymentScriptsExecutable(t *testing.T) {

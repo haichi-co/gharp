@@ -24,7 +24,7 @@ const (
 	dataRoot  = "/srv/gharp-pilot/docker"
 )
 
-var testLabels = []string{"pilot", "linux", "self-hosted"}
+var testLabels = protocol.RunnerLabels()
 
 type harness struct {
 	t     *testing.T
@@ -227,7 +227,7 @@ func TestLifecycleExactArgvAndTokenIsolation(t *testing.T) {
 			"--tmpfs", "/actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700"}
 	}
 	wantCfg := append(common(cfg), "--interactive", "--log-driver", "none", "--entrypoint", "/gharp/entrypoint", testImage, "configure", "--state-dir", "/runner-state",
-		"--url", "https://github.com/acme/widgets", "--name", name, "--labels", "pilot,linux,self-hosted")
+		"--url", "https://github.com/acme/widgets", "--name", name, "--labels", "self-hosted,linux,ubuntu,gharp,trusted")
 	wantRun := append(common(name), "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=1", "--log-opt", "compress=false", "--entrypoint", "/gharp/entrypoint", testImage, "listen", "--state-dir", "/runner-state")
 	wantMut := [][]string{
 		{"volume", "create", "--driver", "local", "--label", "gharp.lease=lease-request-1", "--label", "gharp.owner=gharp-agent", name},
@@ -658,8 +658,8 @@ func TestConfigureValidatesEverythingBeforeEffects(t *testing.T) {
 			l.Manifest.Request.RunnerName = l.Manifest.Request.ContainerName
 		}),
 		"runner != name":    edit(func(l *protocol.Lease) { l.Manifest.Request.RunnerName = namespace + "4-aaaaaaaa" }),
-		"label injection":   edit(func(l *protocol.Lease) { l.Manifest.Request.Labels = "pilot,linux,self-hosted;x" }),
-		"other labels":      edit(func(l *protocol.Lease) { l.Manifest.Request.Labels = "pilot,linux" }),
+		"label injection":   edit(func(l *protocol.Lease) { l.Manifest.Request.Labels = "self-hosted,linux,ubuntu,gharp,trusted;x" }),
+		"other labels":      edit(func(l *protocol.Lease) { l.Manifest.Request.Labels = "self-hosted,linux" }),
 		"other broker":      edit(func(l *protocol.Lease) { l.Key.StoreID = "evil" }),
 		"request id":        edit(func(l *protocol.Lease) { l.Key.RequestID = "a b" }),
 		"receipt image":     edit(func(l *protocol.Lease) { l.Receipt.Image = "ghcr.io/example/runner@sha256:" + strings.Repeat("c", 64) }),

@@ -45,7 +45,7 @@ var assembledKey = sync.OnceValue(func() []byte {
 
 var assembledRepo = fixture.Repo{InstallationID: 30, OwnerID: 10, ID: 20, FullName: "haichi-co/repo"}
 
-var assembledLabels = []string{"self-hosted", "linux", "trusted", "pilot-only"}
+var assembledLabels = protocol.RunnerLabels()
 
 type chain struct {
 	t       *testing.T
@@ -108,7 +108,7 @@ func newChain(t *testing.T) *chain {
 	b.Allowlist = write("allowlist.json", fixture.JSON(ghrepo.Allowlist{AppID: 55, Repos: []ghrepo.Repo{{FullName: assembledRepo.FullName, ID: ghrepo.ID(assembledRepo.ID)}}}))
 	b.AppKeyFile = write("app.pem", assembledKey())
 	b.WebhookSecretFile = write("webhook", []byte("synthetic-webhook-secret\n"))
-	b.Namespace, b.Image, b.Labels, b.PilotLabel = a.Namespace, a.Image, a.Labels, "pilot-only"
+	b.Namespace, b.Image, b.Labels = a.Namespace, a.Image, a.Labels
 	b.Webhook.Listen, b.Webhook.Manager = assembledAddress(t), manager.URL
 	tls := func(prefix, name, peer string) broker.TLS {
 		cert, key, caPath := ca.Write(t, dir, prefix, ca.Leaf(t, name))
