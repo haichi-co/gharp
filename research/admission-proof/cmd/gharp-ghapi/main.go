@@ -1,4 +1,5 @@
-// Command gharp-ghapi runs the reference GitHub API mediator.
+// Command gharp-ghapi runs the reference GitHub API mediator and, when
+// -fallback-config is set, the timer that moves overdue jobs (package fallback).
 package main
 
 import (
@@ -14,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"gharp.local/admissionproof/fallback"
 	"gharp.local/admissionproof/ghapi"
-	"gharp.local/admissionproof/ghrepo"
 )
 
 func main() {
@@ -28,12 +29,19 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, logs io.Writer) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if len(args) > 0 && args[0] == "fallback" {
+		return fallbackCommand(args[1:], os.Stdout)
+	}
 	flags := flag.NewFlagSet("gharp-ghapi", flag.ContinueOnError)
 	flags.SetOutput(logs)
 	allowlistFile := flags.String("allowlist", "", "the broker's allowlist.json (required)")
 	address := flags.String("listen", "", "127.0.0.1:port, [::1]:port or unix:/absolute/path (required)")
 	keyFile := flags.String("key-file", "", "App private key file")
 	keyEnv := flags.String("key-env", "", "App private key variable (default "+ghapi.DefaultKeyEnv+" without -key-file)")
+	fallbackConfig := flags.String("fallback-config", "", "fallback timer config; the timer is off without it")
+	fallbackState := flags.String("fallback-state", "", "fallback timer state file (required with -fallback-config)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -43,12 +51,10 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 	if *keyFile == "" && *keyEnv == "" {
 		*keyEnv = ghapi.DefaultKeyEnv
 	}
-	f, err := os.Open(*allowlistFile)
-	if err != nil {
-		return err
+	if (*fallbackConfig == "") != (*fallbackState == "") {
+		return errors.New("-fallback-config and -fallback-state go together")
 	}
-	allowlist, err := ghrepo.ParseAllowlist(f)
-	f.Close()
+	allowlist, err := readAllowlist(*allowlistFile)
 	if err != nil {
 		return err
 	}
@@ -56,13 +62,32 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 	if err != nil {
 		return err
 	}
-	mediator, err := ghapi.New(ghapi.Config{AppID: allowlist.AppID, Owner: allowlist.AllowsOwner, Repo: allowlist.AllowsName, Key: key, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	mediator, err := ghapi.New(ghapi.Config{AppID: allowlist.AppID, Owner: allowlist.AllowsOwner, Repo: allowlist.AllowsName, Key: key, Logger: logger})
 	if err != nil {
 		return err
 	}
 	listener, err := ghapi.Listen(*address)
 	if err != nil {
 		return err
+	}
+	if *fallbackConfig != "" {
+		timer, err := fallback.New(fallback.Options{Allowlist: allowlist, Key: key, ConfigPath: *fallbackConfig, StatePath: *fallbackState, Logger: logger})
+		if err != nil {
+			// The manager's reads must not depend on the timer.
+			logger.Error("fallback timer is off: it could not start", "error", err)
+		} else {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				timer.Run(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+				_ = timer.Close()
+			}()
+		}
 	}
 	server := mediator.Server()
 	stopped := make(chan struct{})

@@ -125,7 +125,7 @@ Add a row for each organization installed later (see [Add](#add-an-organization-
    | Permission | Level | Needed by |
    | --- | --- | --- |
    | Metadata | Read-only | mediator and broker (always on) |
-   | Actions | Read-only | mediator (runner and job reads), broker (job and assignment scans) |
+   | Actions | Read and write (Read-only is enough without the [fallback](#fallback-jobs-that-wait-too-long) or in dry run) | mediator (runner and job reads), broker (job and assignment scans), fallback (cancel and re-run) |
    | Administration | Read and write | broker (registration tokens); the mediator requests `read` only |
 
    No organization or account permissions.
@@ -163,6 +163,7 @@ The Doppler token is a service token for `haichi-co` / `prd`; use a read-only on
 
 ```sh
 sudo install -m 0644 deploy/etc/allowlist.json.example       /etc/gharp/allowlist.json
+sudo install -m 0644 deploy/etc/fallback.toml.example        /etc/gharp/fallback.toml
 sudo install -m 0644 deploy/etc/broker.json.example          /etc/gharp/broker.json
 sudo install -m 0644 deploy/etc/agent.json.example           /etc/gharp/agent.json
 sudo install -m 0644 deploy/etc/manager.env.example          /etc/gharp/manager.env
@@ -259,6 +260,60 @@ Every runner registers with all five: `self-hosted`, `linux`, `ubuntu`, `gharp`,
 The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the literal in `RUNNER_COMMAND` must all carry exactly it.
 
 **Upgrading from the pilot-label configuration.** Both journals pin the old labels and refuse to open with the new ones. First stop the webhook ingress or disable the App's webhook, so that no job arrives while the stack is down. Wait until no job is running or queued for gharp, the last lease has settled (at least the 2-minute grace after its job; its repository lists no `gharp-pilot-*` runner), and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Then stop the four services, remove `pilotLabel` from `broker.json`, set the labels in both JSON files and `manager.env` (copy `RUNNER_COMMAND` from the template), install the new binaries, move `broker.db` and `agent.db` aside (keep them; keep `agent.db.daemon` and `agent.db.network` in place), and run both `-provision` commands of step 6. Replay history starts empty. Start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works), re-enable the webhook or ingress, and change any `runs-on` that names `gharp-pilot-test`: those jobs are now refused.
+
+## Fallback: jobs that wait too long
+
+`gharp-ghapi` also runs a timer. Every 2 minutes it looks for queued gharp jobs in allowlisted private organization repositories; a job that has waited longer than the configured time gets its run cancelled and, by default, re-run on GitHub's runners. It works from GitHub's own lists, so jobs queued while the server was down are handled once it is back. GitHub itself fails a self-hosted job after 24 hours, so a longer outage is beyond it.
+
+### Paste this into the workflow
+
+**A workflow without this line is cancelled, re-run, queued on your runner again, and then left alone.** It gains nothing and loses its place in the queue. Set `action = "keep"` for every repository until all its workflows have the line. Use it as the `runs-on` of every job that may move:
+
+```yaml
+runs-on: ${{ github.run_attempt != 1 && github.triggering_actor == 'gharp-haichi[bot]' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+```
+
+`ubuntu-latest` is x64 and your runner is ARM64; name a GitHub ARM64 label instead if the job needs ARM64 and your plan offers one. A manual re-run goes back to your runner, and can be moved again, at most three moves per run.
+
+### Settings
+
+`/etc/gharp/fallback.toml` ([example](../deploy/etc/fallback.toml.example)) sets `wait` and `action` as a default, per organization and per repository; the most specific value wins, field by field. Edits apply at the next look, with no restart. A bad file is logged and the last valid settings stay, also across restarts. The file never grants access: that is the allowlist.
+
+| `action` | When a job has waited too long |
+| --- | --- |
+| `github` (default) | cancel the run and re-run it on GitHub's runners |
+| `cancel` | cancel the run |
+| `keep` | keep waiting |
+
+**Set `keep` for deploy and publish workflows that must never be interrupted.** A job can start in the moment between the last look and the cancel; it is then cancelled, and the run's record says `a started job was interrupted`.
+
+```sh
+sudo install -m 0644 deploy/etc/fallback.toml.example /etc/gharp/fallback.toml   # ships with dry_run = true
+/opt/gharp/bin/gharp-ghapi fallback check                        # valid? which rules?
+/opt/gharp/bin/gharp-ghapi fallback check -repo owner/name       # the rule for one repository
+sudo -u gharp-ghapi /opt/gharp/bin/gharp-ghapi fallback status   # moved runs and problems
+journalctl -u gharp-ghapi | grep -E 'fallback|dry run|overdue'
+```
+
+### Turning it on
+
+1. Install the config, the binary and the unit, then `sudo systemctl daemon-reload && sudo systemctl restart gharp-ghapi`. In dry run it needs only the read permissions and logs what it would do.
+2. Add the `runs-on` line to the workflows.
+3. In the App's settings change **Actions** from Read-only to **Read and write**, then accept the new permission on every installation (organization Settings, GitHub Apps, Review request). Until then each repository is reported once and left alone; acceptance is noticed within 15 minutes.
+4. Set `dry_run = false`.
+
+### What it does and does not do
+
+- A run is cancelled only when every unfinished job in it is gharp's and queued. A running job, an approval gate, a concurrency wait, or a queued job for another runner postpones it.
+- If no job had succeeded, the whole run is re-run. Otherwise only the jobs that did not succeed are, so a finished deploy does not happen twice; a job that comes back cancelled then is reported as `incomplete`.
+- A job with `if: always()` still runs after a cancel. On your own runner it holds the run open until the runner takes it or GitHub ends it (up to a day), and only then is the run re-run; give such jobs the `runs-on` line too.
+- After an hour without progress a move is logged as an error, shown by `fallback status` as `PROBLEM stalled`, retried hourly, and given up after about three days.
+- With a `concurrency` group, re-running an older run after a newer one has started can cancel the newer one (`cancel-in-progress`) or deploy the old commit after the new one. Use `keep` for such workflows.
+- A re-run by the App is never touched again. A workflow without the line above ends as `returned_to_self_hosted`.
+- Turning `dry_run` on stops new cancels; a move already cancelled is still finished.
+- The wait counts from when GitHub created the job, or from when gharp first saw it queued if it saw it held by an approval or a concurrency group before. A hold that began and ended while gharp was not running is counted.
+
+`run` states: `cancelling`, `cancel_sent`, `rerunning`, `verifying` while under way; then `moved`, `cancelled`, `returned_to_self_hosted`, `incomplete`, `abandoned` (with the reason) or `capped`.
 
 ## Add an organization or repository
 
