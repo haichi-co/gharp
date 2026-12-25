@@ -1,8 +1,9 @@
 // Package gharpslot drives the unmodified upstream manager (webhook handler,
 // GitHub client, scheduler, SQLite store, launcher and reconciler) against the
 // real broker and mediator through the real gharp-launch and docker shim (#106).
-// Only GitHub's answers and the runtime agent are replaced, and the driver does
-// upstream's one-minute ticks early.
+// Only GitHub's answers and the Docker daemon are replaced (the runtime agent
+// and its journal are the real ones), and the driver does upstream's one-minute
+// ticks early.
 package gharpslot
 
 import (
@@ -23,7 +24,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +32,7 @@ import (
 	"time"
 
 	proof "gharp.local/admissionproof"
+	"gharp.local/admissionproof/agentd"
 	"gharp.local/admissionproof/broker"
 	"gharp.local/admissionproof/fixture"
 	"gharp.local/admissionproof/ghapi"
@@ -132,48 +133,94 @@ func (g readOnly) RoundTrip(r *http.Request) (*http.Response, error) {
 	return w.Result(), nil
 }
 
-// agent is a runtime that always succeeds and remembers which jobs it started.
-// Each runner it registers has its own ID, as on GitHub.
+// agent records what the real runtime agent did: which jobs it started and
+// which leases it cleaned.
 type agent struct {
 	mu       sync.Mutex
+	real     *protocol.DurableAgent
 	starts   map[int64]int
 	pending  map[protocol.Key]int64
-	runners  int64
 	started_ []protocol.Key
 	cleaned  map[protocol.Key]bool
 }
 
-func (*agent) Fence(_ context.Context, o protocol.Owner, _ *protocol.Lease) (protocol.FenceProof, error) {
-	return protocol.FenceProof{Owner: o, OldRequestsFenced: true, NoUntrackedWork: true}, nil
+func (a *agent) Fence(ctx context.Context, o protocol.Owner, l *protocol.Lease) (protocol.FenceProof, error) {
+	return a.real.Fence(ctx, o, l)
 }
-func (a *agent) Configure(_ context.Context, l protocol.Lease, in io.Reader) (protocol.BootstrapProof, error) {
-	_, _ = io.Copy(io.Discard, in)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.pending[l.Key] = l.Receipt.JobID
-	a.runners++
-	return protocol.BootstrapProof{Key: l.Key, RunnerID: runnerID + a.runners, ProcessExited: true, InputClosed: true, TokenRemoved: true, ListenerNotStarted: true}, nil
+func (a *agent) Configure(ctx context.Context, l protocol.Lease, in io.Reader) (protocol.BootstrapProof, error) {
+	p, err := a.real.Configure(ctx, l, in)
+	if err == nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.pending[l.Key] = l.Receipt.JobID
+	}
+	return p, err
 }
-func (a *agent) Start(_ context.Context, k protocol.Key) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.starts[a.pending[k]]++
-	a.started_ = append(a.started_, k)
-	return nil
+func (a *agent) Start(ctx context.Context, k protocol.Key) error {
+	err := a.real.Start(ctx, k)
+	if err == nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.starts[a.pending[k]]++
+		a.started_ = append(a.started_, k)
+	}
+	return err
 }
-func (a *agent) Cleanup(_ context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.cleaned[l.Key] = true
-	return protocol.ExitProof{Owner: o, LeaseID: l.Key.LeaseID, RequestID: l.Key.RequestID, StartsSettled: true, RuntimeExited: true, BootstrapExited: true}, nil
+func (a *agent) Cleanup(ctx context.Context, o protocol.Owner, l protocol.Lease) (protocol.ExitProof, error) {
+	p, err := a.real.Cleanup(ctx, o, l)
+	if err == nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.cleaned[l.Key] = true
+	}
+	return p, err
+}
+func (a *agent) Running(ctx context.Context, o protocol.Owner, l protocol.Lease) (bool, error) {
+	return a.real.Running(ctx, o, l)
 }
 
-// Running says a started runner runs until it is cleaned up, as a real agent
-// does for a listener that survived the broker's restart.
-func (a *agent) Running(_ context.Context, _ protocol.Owner, l protocol.Lease) (bool, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return slices.Contains(a.started_, l.Key) && !a.cleaned[l.Key], nil
+// backend is the real Docker backend over a fake daemon. Each runner gets its
+// own ID, as on GitHub; the fake would give all of them the same one.
+type backend struct {
+	*agentd.Backend
+	mu      sync.Mutex
+	runners int64
+}
+
+func (b *backend) Configure(ctx context.Context, l protocol.Lease, in io.Reader) (protocol.BootstrapProof, error) {
+	p, err := b.Backend.Configure(ctx, l, in)
+	if err == nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.runners++
+		p.RunnerID = runnerID + b.runners
+	}
+	return p, err
+}
+
+// runtimeAgent opens the agent over the agentd test binary, which acts as the
+// Docker CLI when it is named docker.
+func runtimeAgent(t *testing.T, b broker.Config) *protocol.DurableAgent {
+	t.Helper()
+	dir := t.TempDir()
+	docker := filepath.Join(dir, "docker")
+	if out, err := exec.Command("go", "test", "-c", "-o", docker, "gharp.local/admissionproof/agentd").CombinedOutput(); err != nil {
+		t.Fatalf("build the fake docker: %s", out)
+	}
+	var c agentd.Config
+	c.Store.Path, c.Store.ID = filepath.Join(dir, "agent.db"), "agent-1"
+	c.BrokerStoreID, c.Namespace, c.Image, c.Labels = b.Store.ID, b.Namespace, b.Image, b.Labels
+	c.DataRoot, c.Listen = "/srv/gharp-pilot/docker", "127.0.0.1:8445"
+	c.TLS = agentd.TLS{Cert: "/c", Key: "/k", CA: "/ca", PeerName: "supervisor.test"}
+	c.Docker = agentd.Docker{Path: docker, UID: 995, Host: "unix:///run/user/995/docker.sock", Network: "gharp-jobs"}
+	file := filepath.Join(dir, "agent.json")
+	must(t, os.WriteFile(file, fixture.JSON(c), 0o600))
+	c, err := agentd.LoadConfig(file)
+	must(t, err)
+	a, err := protocol.ProvisionAgent(context.Background(), c.Store.Path, c.Store.ID, c.Policy(), &backend{Backend: agentd.NewBackend(c, nil)}, time.Now, 25*time.Second)
+	must(t, err)
+	t.Cleanup(func() { _ = a.Close() })
+	return a
 }
 
 func (a *agent) started() map[int64]int {
@@ -321,6 +368,7 @@ func newStack(t *testing.T, o options) *stack {
 	b.Slot.Listen = address(t)
 	s.hub = &hub{GitHub: fixture.NewGitHub(t, time.Now), jobs: map[int64]map[string]any{}, delay: o.slow}
 	s.hub.Override = s.hub.answer
+	s.agent.real = runtimeAgent(t, s.b)
 	must(t, broker.Provision(ctx, s.b))
 	s.startBroker()
 	t.Cleanup(s.stopBroker)

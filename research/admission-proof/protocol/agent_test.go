@@ -573,12 +573,16 @@ func TestIndependentAgentKilledIntentIsNotReplayed(t *testing.T) {
 				if _, e = a.Cleanup(ctx, Owner{f.owner.StoreID, 2}, r.Lease); e != nil || backend.cleanups.Load() != 0 {
 					t.Fatal("settled cleanup effect repeated after crash")
 				}
-				replay := r.Lease
-				replay.Key.Epoch = 2
-				replay.Key.RequestID = "reused-job"
-				replay.Key.LeaseID = "reused-job"
-				if _, e = a.Configure(ctx, replay, &observedReader{}); e != ErrReplay {
-					t.Fatal("retired job history not enforced after crash")
+				for _, reuse := range []func(*Key){
+					func(k *Key) { k.LeaseID = "new-lease" },
+					func(k *Key) { k.RequestID = "new-request" },
+				} {
+					replay := r.Lease
+					replay.Key.Epoch = 2
+					reuse(&replay.Key)
+					if _, e = a.Configure(ctx, replay, &observedReader{}); e != ErrReplay {
+						t.Fatal("retired history not enforced after crash", e)
+					}
 				}
 			}
 		})
@@ -942,15 +946,14 @@ func TestIndependentAgentRejectsCorruptCleanedAndReleased(t *testing.T) {
 	}
 }
 
-// expectReplays checks that reusing the first lease's request, lease or job ID
+// expectReplays checks that reusing the first lease's request or lease ID
 // is refused. The job case keeps the first lease's own manifest, which names its job.
 func (f *agentFixture) expectReplays(when string) {
 	f.t.Helper()
-	req, lease, job := f.second(), f.second(), f.lease
+	req, lease := f.second(), f.second()
 	req.Key.RequestID = f.lease.Key.RequestID
 	lease.Key.LeaseID = f.lease.Key.LeaseID
-	job.Key.RequestID, job.Key.LeaseID = "third-request", "third-lease"
-	for name, l := range map[string]Lease{"request": req, "lease": lease, "job": job} {
+	for name, l := range map[string]Lease{"request": req, "lease": lease} {
 		if _, e := f.agent.Configure(context.Background(), l, &observedReader{}); e != ErrReplay {
 			f.t.Fatal(name, "reuse", when, e)
 		}

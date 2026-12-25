@@ -452,6 +452,10 @@ The old owner stays fenced by the epoch on every journal write and every agent c
 
 Until the volume creation, `Configure` only reads: the token line, `info`, `network inspect` and the listings. A failure there, including a daemon that is unreadable, not the pinned one or not empty, returns `ErrUntouched`, and `DurableAgent` records `refused` as above, even if the request has expired, since no call is outstanding. No new journal state is needed. `Cleanup` still requires the pinned daemon and a complete empty inventory, so the lease is held until the fault is gone and then released. A failure of the volume creation or anything after it is not covered, and neither is an agent death before the record is written.
 
+### Launching a job again (#108)
+
+The broker may launch a job again when its runner was given another job. The agent accepts the job ID once more, under a new lease and request ID, only when every earlier record of that job is settled (`retired`, `cleaned` or `released`: nothing of it runs or can still appear). Request and lease IDs stay spent for ever, so a stale request is still refused. The agent cannot know which job a runner ran; that judgement is the broker's, which re-arms only a job GitHub still shows waiting. A journal with two records of one job cannot be opened by an older agent.
+
 ### Restart recovery (#69)
 
 The agent commits `running` only after a successful configure and start for the same key. The Docker backend waits for the launch commands and inspects the listener in `running` or `exited` state before Start returns success. On reopen the agent can use that receipt only to confirm or clean the same lease after a fresh owner fence. It commits `cleaning` before calling the backend. The backend revalidates the pinned daemon and network, removes only the lease's inspected objects, and checks for a complete empty inventory before returning the three local exit facts. The broker then handles registration settlement and the absence grace.

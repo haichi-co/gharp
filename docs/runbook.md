@@ -317,7 +317,7 @@ Every runner registers with all five: `self-hosted`, `linux`, `ubuntu`, `gharp`,
 
 The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the literal in `RUNNER_COMMAND` must all carry exactly it.
 
-**Upgrading from the pilot-label configuration.** Both journals pin the old labels and refuse to open with the new ones. First stop the webhook ingress or disable the App's webhook, so that no job arrives while the stack is down. Wait until no job is running or queued for gharp, the last lease has settled (at least the 2-minute grace after its job; its repository lists no `gharp-pilot-*` runner), and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Then stop the four services, remove `pilotLabel` from `broker.json`, set the labels in both JSON files and `manager.env` (copy `RUNNER_COMMAND` from the template), install the new binaries, move `broker.db` and `agent.db` aside (keep them; keep `agent.db.daemon` and `agent.db.network` in place), and run both `-provision` commands of step 6. Replay history starts empty. Start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works), re-enable the webhook or ingress, and change any `runs-on` that names `gharp-pilot-test`: those jobs are now refused.
+**Upgrading from the pilot-label configuration.** Both journals pin the old labels and refuse to open with the new ones. First stop the webhook ingress or disable the App's webhook, so that no job arrives while the stack is down. Wait until no job is running or queued for gharp, the last lease has settled (at least the 2-minute grace after its job; its repository lists no `gharp-pilot-*` runner), and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Then stop the four services, remove `pilotLabel` from `broker.json`, set the labels in both JSON files and `manager.env` (copy `RUNNER_COMMAND` from the template), install the new binaries and follow [Replacing the journals](#replacing-the-journals). Start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works), re-enable the webhook or ingress, and change any `runs-on` that names `gharp-pilot-test`: those jobs are now refused.
 
 ## Fallback: jobs that wait too long
 
@@ -568,17 +568,39 @@ A failed Docker change with neither line stays quarantined: a timeout, a lost co
 
 gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
 
+## Replacing the journals
+
+Move the broker journal, the agent journal and the manager's database aside **together**, never the journals alone. A new broker journal does not know the manager's rows: it answers `unavailable` for them, the row stays `starting` for ever and holds the only slot, although `/slot` says `free`.
+
+Do it while no job runs or waits and the job daemon is empty (`docker ps -a -q` and `docker volume ls -q` print nothing on the pilot socket). Stop the webhook ingress first. Replay history and the manager's job rows start empty, so queued jobs must be re-run.
+
+```sh
+sudo systemctl stop gharp-manager gharp-ghapi gharp-broker gharp-agent
+old=old-$(date -u +%Y%m%dT%H%M%SZ)
+for f in /var/lib/gharp-broker/broker.db /var/lib/gharp-agent/agent.db /var/lib/gharp-manager/gharp.db; do
+  for s in '' -wal -shm; do
+    if sudo test -e "$f$s"; then sudo mv "$f$s" "$f.$old$s"; fi
+  done
+done
+sudo -u gharp-broker /opt/gharp/bin/gharp-broker -config /etc/gharp/broker.json -provision
+sudo -u "$PILOT"     /opt/gharp/bin/gharp-agent  -config /etc/gharp/agent.json  -provision
+```
+
+Keep `agent.db.daemon` and `agent.db.network` in place. Check the two paths against `broker.json` and `agent.json`. Then seed the manager again with the commands of [step 7](#7-install-the-units-then-seed-the-manager) (start it once, stop it, run `seed-manager.py`), start the services as in [Start order](#start-order-health-checks-how-to-tell-it-works) and re-enable the ingress.
+
 ## Rollback
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
 
-**Before installing an older broker** (from before issue #108): once any job has been made eligible again, the broker journal holds records an older broker cannot read. It exits with `broker failed: broker startup failed: store` and changes nothing. They are never dropped. Either reinstall the current broker, or follow [Upgrading from the pilot-label configuration](#job-labels) to move **both** journals aside and provision new ones (the job daemon must be empty, and replay history starts empty). Upgrading needs no step: existing journals are read as they are. Jobs whose launch was already spent before the upgrade are not revived; re-run or cancel them.
+**Before installing an older broker** (from before issue #108): once any job has been made eligible again, the broker journal holds records an older broker cannot read. It exits with `broker failed: broker startup failed: store` and changes nothing. They are never dropped. Either reinstall the current broker, or follow [Replacing the journals](#replacing-the-journals). Upgrading needs no step: existing journals are read as they are. Jobs whose launch was already spent before the upgrade are not revived; re-run or cancel them.
 
 **Before installing an older broker or agent** (from before issues #110 and #111): make sure no job runs, and replace both together. No journal change needs undoing, but an older broker stops a running job when it starts, and a newer broker does not start over a lease whose job may be running with an older agent. Restore the previous unit files if you want the old start limit.
 
+**Before installing an older agent** (from before this relaunch fix): once any job has been launched a second time, the agent journal holds two records for it, which an older agent cannot read (`agent failed: journal unavailable or invalid`). Either reinstall the current agent, or follow [Replacing the journals](#replacing-the-journals).
+
 **Before installing an older agent binary**, make sure no lease is held. An agent from before issue #95 cannot read a journal that holds a refused lease: it stops with `agent failed: journal unavailable or invalid`. Stop new deliveries first (below) but keep the current services running until the pilot daemon is empty and at least 2 more minutes have passed without a GitHub error, then stop them and replace the binaries. No command lists a held lease. If the older agent still stops with that error, reinstall the current binaries, start them, let them finish and try again. Do not edit, restore or reinitialize the journal.
 
-**Before installing an older broker or mediator** (from before issue #106): remove `slot` from `broker.json` and restore the older `gharp-ghapi.service`; an older binary does not start with either. The broker journal can also hold retired runner names, which an older broker cannot read: it exits with `broker failed: broker startup failed: store` and changes nothing. The list empties once every job that has an entry has launched or been cancelled, but no command shows it. If the older broker stops with that error, either reinstall the current binaries, let waiting jobs finish or cancel them, and try again; or follow [Upgrading from the pilot-label configuration](#job-labels) to move **both** journals aside and provision new ones (the job daemon must be empty, and replay history starts empty). Never edit the journal.
+**Before installing an older broker or mediator** (from before issue #106): remove `slot` from `broker.json` and restore the older `gharp-ghapi.service`; an older binary does not start with either. The broker journal can also hold retired runner names, which an older broker cannot read: it exits with `broker failed: broker startup failed: store` and changes nothing. The list empties once every job that has an entry has launched or been cancelled, but no command shows it. If the older broker stops with that error, either reinstall the current binaries, let waiting jobs finish or cancel them, and try again; or follow [Replacing the journals](#replacing-the-journals). Never edit the journal.
 
 ```sh
 # First disable this App's webhook or stop only its dedicated ingress.
