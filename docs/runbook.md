@@ -533,7 +533,15 @@ The daemon's message is not logged. The refused job is not retried on gharp: it 
 
 The same line repeating means every job will be refused the same way. Find the cause on the pilot daemon (`journalctl --user -u gharp-pilot-docker` as the pilot account) and stop the stack until it is fixed.
 
-A failed launch call without this line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete. So does a failure before any Docker change (issue #98).
+The agent also releases a lease whose start failed before it changed anything on the job daemon (issue #98):
+
+```text
+level=WARN msg="configure failed; no docker change was made" request=<request id> step=<token | daemon check | inventory | daemon not empty>
+```
+
+The slot stays held until the daemon answers as the pinned one and is empty, then frees as above. `daemon check` and `inventory` mean the pilot daemon is down, unreadable or replaced, or the `gharp-jobs` network is missing or recreated: repair it. `daemon not empty` means something else put a container or volume on the pilot daemon: list them (see [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job)) and have the owner remove what gharp did not create. As with a refusal, the job stays queued on GitHub.
+
+A failed launch call with neither line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete.
 
 ## Coexistence with the existing OCI runners
 
