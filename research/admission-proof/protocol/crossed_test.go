@@ -337,16 +337,20 @@ func TestEarlierIsValidatedOnRead(t *testing.T) {
 
 type busyAuthority struct {
 	*assignmentAuthority
-	mu    sync.Mutex
-	busy  bool
-	err   error
-	calls int
+	mu     sync.Mutex
+	busy   bool
+	err    error
+	calls  int
+	during func()
 }
 
 func (b *busyAuthority) RunnerBusy(context.Context, Lease) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls++
+	if b.during != nil {
+		b.during()
+	}
 	return b.busy, b.err
 }
 
@@ -435,5 +439,84 @@ func TestMaxRuntimeStillEndsABusyRunner(t *testing.T) {
 	waitV2(t, func() bool { return f.backend.cleanups.Load() > 0 })
 	if reason := f.drainReason(); reason != "runtime-timeout" {
 		t.Fatal(reason)
+	}
+}
+
+// A failed cleanup removed nothing, so the next attempt asks again.
+func TestRunnerCheckedAgainAfterAFailedCleanup(t *testing.T) {
+	f := newV2Fixture(t)
+	b := &busyAuthority{assignmentAuthority: f.a}
+	f.gateway.authority = b
+	l, _ := f.launch()
+	f.backend.cleanup = func(context.Context, Owner, Lease) (ExitProof, error) {
+		b.answer(true, nil) // GitHub gives the runner, still alive, a job.
+		return ExitProof{}, errors.New("daemon unreachable")
+	}
+	if err := f.store.change(context.Background(), &f.owner, func(st *state) error {
+		requestDrain(st, "assignment-timeout")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // The attempt that fails, then the watcher's retry of it.
+		_ = f.supervisor.DrainKey(context.Background(), f.owner, l.Key)
+	}
+	held, err := f.store.Current(context.Background())
+	if err != nil || held.Phase != Running || f.backend.cleanups.Load() != 1 {
+		t.Fatal("a busy runner was removed again", err, f.backend.cleanups.Load())
+	}
+}
+
+// A conflict that arrives while GitHub is being asked is not withdrawn.
+func TestConflictDuringBusyCheckStays(t *testing.T) {
+	f := newV2Fixture(t)
+	b := &busyAuthority{assignmentAuthority: f.a, busy: true}
+	f.gateway.authority = b
+	l, _ := f.launch()
+	drain := func(reason string) {
+		if err := f.store.change(context.Background(), &f.owner, func(st *state) error {
+			requestDrain(st, reason)
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	drain("assignment-timeout")
+	b.during = func() { drain("conflict") }
+	_ = f.supervisor.DrainKey(context.Background(), f.owner, l.Key)
+	held, err := f.store.Current(context.Background())
+	if err != nil || held.Phase != Quarantined || f.drainReason() != "conflict" {
+		t.Fatal("conflict withdrawn", err, f.drainReason())
+	}
+}
+
+func TestUnlearnedRearmAtMaximumRuntime(t *testing.T) {
+	f, b, _ := busyFixture(t, 500*time.Millisecond)
+	b.answer(false, errors.New("github"))
+	f.settled.Store(true)
+	waitV2(t, func() bool { held, err := f.store.Current(context.Background()); return err == nil && held == nil })
+	if r := f.record(4); r.State != "admitted" || len(r.Earlier) != 1 || r.Earlier[0].Drain != "runtime-timeout" {
+		t.Fatal("not eligible", r.State)
+	}
+}
+
+// A name answered "gone" while the job's launch is in the lease stays refused
+// after the job is made eligible again.
+func TestGoneNameStaysRetiredAcrossRearm(t *testing.T) {
+	f := newV2Fixture(t)
+	l, _ := f.launch()
+	late := f.named(4, "deadbeef")
+	reconciler := &ReconcilerAdapter{f.supervisor, f.owner, f.cfg.Namespace}
+	if present, err := reconciler.Inspect(context.Background(), late.RunnerName); err != nil || present {
+		t.Fatal(present, err)
+	}
+	f.on(l, 5, "in_progress")
+	if err := f.supervisor.Reconcile(context.Background(), f.owner, l.Key, 5); err != nil {
+		t.Fatal(err)
+	}
+	f.release(l)
+	f.job(4, 0, "queued")
+	if _, err := f.start(late, "late"); !errors.Is(err, ErrRetired) {
+		t.Fatal("a name reported gone launched", err)
 	}
 }

@@ -68,14 +68,19 @@ func (s *Supervisor) keepBusy(ctx context.Context, g *DurableGateway, owner Owne
 	}); err != nil || !timedOut || g.idle(ctx, l) {
 		return false, err
 	}
-	return true, s.Store.change(ctx, &owner, func(st *state) error {
+	err = s.Store.change(ctx, &owner, func(st *state) error {
 		current, err := held(st, l.Key)
 		if err != nil {
 			return err
 		}
 		r := st.Receipts[l.Receipt.JobID]
+		if r.Drain != "assignment-timeout" {
+			return nil // A conflict or lost scope arrived while GitHub was asked.
+		}
 		current.Phase, r.Drain = Running, ""
 		st.Receipts[l.Receipt.JobID] = r
+		kept = true
 		return nil
 	})
+	return kept, err
 }

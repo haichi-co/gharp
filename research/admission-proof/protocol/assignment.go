@@ -124,7 +124,9 @@ func requestDrain(st *state, reason string) {
 	l := st.Held
 	l.Phase = Quarantined
 	r := st.Receipts[l.Receipt.JobID]
-	if r.Drain == "" {
+	// The first reason stays, except that a conflict or a lost scope replaces a
+	// timeout, which keepBusy may yet withdraw.
+	if r.Drain == "" || r.Drain == "assignment-timeout" && (reason == "conflict" || reason == "scope") {
 		r.Drain = reason
 	}
 	st.Receipts[l.Receipt.JobID] = r

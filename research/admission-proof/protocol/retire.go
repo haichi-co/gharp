@@ -11,9 +11,10 @@ import (
 // later, so the answer retires the name in the same journal transaction.
 //
 // An entry is dropped only once no launch under it can succeed for another
-// reason: its job's receipt has left "admitted", the job has an assignment, or
-// the allowlist has a newer revision than the receipt. All are permanent, and a
-// reservation needs none of them to be true. Every journal transaction drops
+// reason: its job's receipt can no longer be "admitted", the job has an
+// assignment, or the allowlist has a newer revision than the receipt. All are
+// permanent. A "spent" receipt is not: its lease may set the launch aside and
+// admit the job again (rearm.go), so its names are kept. Every journal transaction drops
 // such entries. They are never dropped by age. A full list refuses new
 // reservations and retirements.
 const maxRetired = 1024
@@ -23,7 +24,7 @@ func launchable(st *state, job int64) bool {
 	r, ok := st.Receipts[job]
 	// Revisions only rise, and admission for launch requires the current one.
 	stale := st.Gateway != nil && r.Receipt.PolicyRevision != st.Gateway.Revision
-	return ok && !stale && r.State == "admitted" && st.Assignments[job].JobID == 0
+	return ok && !stale && (r.State == "admitted" || r.State == "spent") && st.Assignments[job].JobID == 0
 }
 
 func pruneRetired(st *state) {

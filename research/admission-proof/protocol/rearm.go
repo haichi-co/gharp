@@ -65,8 +65,9 @@ func rearm(st *state, r *record) string {
 	}
 	why := fmt.Sprintf("its runner ran job %d", r.ActualJobID)
 	if r.ActualJobID == 0 {
-		// Only a runner that timed out unassigned; other failures stay spent.
-		if r.Drain != "assignment-timeout" {
+		// Only a runner that timed out unassigned; other failures stay spent. A
+		// runner kept as busy, or not known to be idle, ends at maximum runtime.
+		if r.Drain != "assignment-timeout" && r.Drain != "runtime-timeout" {
 			return ""
 		}
 		why = "no assignment was learned for its runner"
@@ -85,13 +86,15 @@ func rearm(st *state, r *record) string {
 	}
 	r.Earlier = append(slices.Clone(r.Earlier), spentLaunch{r.Key, *r.Manifest, r.RunnerID, r.ActualJobID, r.StartedAt, r.Drain, *r.Exit})
 	r.State = "admitted"
+	note := fmt.Sprintf("job eligible again: job=%d reason=%s", id, why)
 	if !demandQueued(*r) {
 		r.State = "revoked"
+		note = fmt.Sprintf("job not made eligible again: job=%d reason=it is no longer queued", id)
 	}
 	r.LeaseID, r.RequestID, r.Key, r.Manifest, r.BoundAtUnix = "", "", Key{}, nil, 0
 	r.RunnerID, r.ActualJobID, r.Drain, r.Exit = 0, 0, "", nil
 	r.StartedAt, r.ScopeAt = time.Time{}, time.Time{}
-	return fmt.Sprintf("job eligible again: job=%d reason=%s", id, why)
+	return note
 }
 
 // validEarlier checks a record's earlier launches and claims their IDs.
