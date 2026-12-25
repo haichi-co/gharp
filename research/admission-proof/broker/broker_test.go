@@ -62,6 +62,9 @@ var (
 	otherOrg  = fixture.Repo{InstallationID: 88, OwnerID: 99, ID: 98, FullName: "other-org/repo"}
 	newInstal = fixture.Repo{InstallationID: 31, OwnerID: 11, ID: 31, FullName: "attention-spa/repo"}
 	badOrg    = fixture.Repo{InstallationID: 32, OwnerID: 12, ID: 40, FullName: "wrong-org/repo"}
+	// Two repositories of one user account, on the list only where a test adds it.
+	personal = fixture.Repo{InstallationID: 40, OwnerID: 50, ID: 60, FullName: "some-user/repo", Personal: true}
+	sibling  = fixture.Repo{InstallationID: 40, OwnerID: 50, ID: 61, FullName: "some-user/other", Personal: true}
 )
 
 type env struct {
@@ -118,7 +121,7 @@ func newEnv(t *testing.T) *env {
 		Repos: []ghrepo.Repo{{FullName: mainRepo.FullName, ID: ghrepo.ID(mainRepo.ID)}, {FullName: control.FullName},
 			{FullName: wrongID.FullName, ID: 999}, {FullName: "haichi-co/renamed-old", ID: ghrepo.ID(renamed.ID)}}}
 	e.github = fixture.NewGitHub(t, time.Now)
-	e.github.Repos = []fixture.Repo{mainRepo, control, wrongID, renamed, unlisted, otherOrg, newInstal, badOrg}
+	e.github.Repos = []fixture.Repo{mainRepo, control, wrongID, renamed, unlisted, otherOrg, newInstal, badOrg, personal, sibling}
 
 	agentServer, err := protocol.NewAgentServer(e.peer("agent.test", "supervisor.test"), e.flaky)
 	if err != nil {
@@ -277,7 +280,7 @@ type object = map[string]any
 
 func event(action string, repo fixture.Repo, job object) object {
 	return object{"action": action,
-		"repository":   object{"id": repo.ID, "full_name": repo.FullName, "private": true, "visibility": "private", "owner": object{"id": repo.OwnerID, "type": "Organization"}},
+		"repository":   object{"id": repo.ID, "full_name": repo.FullName, "private": true, "visibility": "private", "owner": object{"id": repo.OwnerID, "type": repo.OwnerType()}},
 		"installation": object{"id": repo.InstallationID},
 		"workflow_job": job}
 }
@@ -404,15 +407,21 @@ func (e *env) reconcile(args ...string) int {
 // waits for the lease to retire.
 func (e *env) finishJob() {
 	e.t.Helper()
+	e.finishJobIn(mainRepo)
+}
+
+func (e *env) finishJobIn(repo fixture.Repo) {
+	e.t.Helper()
 	name := jobName(1)
 	answer := fixture.JobAnswer(1, 500, "in_progress", 1234, name)
+	answer["run_url"] = strings.Replace(answer["run_url"].(string), mainRepo.FullName, repo.FullName, 1)
 	e.github.Lock()
 	e.github.Job = answer
 	e.github.Runs["in_progress"], e.github.Jobs[500] = []int64{500}, []any{answer}
 	e.github.Unlock()
 	job := object{"id": 1, "labels": labels, "run_id": 500, "run_attempt": 1, "runner_id": 1234, "runner_name": name}
 	e.setRunners(fixture.Runner{ID: 777, Name: "bystander"}, fixture.Runner{ID: 1234, Name: name}, fixture.Runner{ID: 778, Name: name + "x"})
-	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", mainRepo, job))); code != http.StatusAccepted {
+	if code := e.send("workflow_job", "running", webhookSecret, fixture.JSON(event("in_progress", repo, job))); code != http.StatusAccepted {
 		e.t.Fatal("in_progress", code)
 	}
 	if runner, launch := e.bound(1); runner != 1234 || launch != 1 {
@@ -423,7 +432,7 @@ func (e *env) finishJob() {
 		e.t.Fatal("held claim not present", code)
 	}
 	job["conclusion"] = "success"
-	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", mainRepo, job))); code != http.StatusAccepted {
+	if code := e.send("workflow_job", "completed", webhookSecret, fixture.JSON(event("completed", repo, job))); code != http.StatusAccepted {
 		e.t.Fatal("completed", code)
 	}
 	e.waitRetired()

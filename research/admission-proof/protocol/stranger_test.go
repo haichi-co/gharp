@@ -90,7 +90,7 @@ func TestSameRunnerIDElsewhereKeepsTheLease(t *testing.T) {
 		policy []Allowed
 	}{
 		"stranger":                 {stranger, nil},
-		"other allowed repository": {other, []Allowed{{"haichi-co", 0}}},
+		"other allowed repository": {other, []Allowed{{Name: "haichi-co", ID: 0}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newGatewayFixture(t)

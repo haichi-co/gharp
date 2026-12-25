@@ -265,6 +265,7 @@ type InstallationInfo struct {
 	Account     struct {
 		Login string `json:"login"`
 		ID    int64  `json:"id"`
+		Type  string `json:"type"`
 	} `json:"account"`
 }
 

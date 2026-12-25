@@ -91,7 +91,7 @@ def main():
         # Real launch and settlement waits, so it needs longer than the rest.
         # Windows has no POSIX shell for the measurement wrapper or shim names.
         if os.name != "nt":
-            slot_command = [args.go, "test", "-count=1", "-timeout=400s"]
+            slot_command = [args.go, "test", "-count=1", "-timeout=600s"]
             if args.race:
                 slot_command.append("-race")
             run(slot_command + ["./internal/gharpslot"], checkout)

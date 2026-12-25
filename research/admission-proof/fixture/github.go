@@ -14,11 +14,20 @@ import (
 	"time"
 )
 
-// Repo is one repository the fake GitHub knows. Every owner is an organization
-// with its own selected-repository installation of App 55.
+// Repo is one repository the fake GitHub knows. Each owner, an organization
+// unless Personal is set, has its own selected-repository installation of App 55.
 type Repo struct {
 	InstallationID, OwnerID, ID int64
 	FullName                    string
+	Personal                    bool
+}
+
+// OwnerType is the owner's type as GitHub spells it.
+func (r Repo) OwnerType() string {
+	if r.Personal {
+		return "User"
+	}
+	return "Organization"
 }
 
 // GitHub is a fake api.github.com used as an HTTP transport. Tests change
@@ -51,7 +60,7 @@ type Runner struct {
 
 // NewGitHub knows installation 30 of organization 10 with haichi-co/repo (20).
 func NewGitHub(t testing.TB, now func() time.Time) *GitHub {
-	return &GitHub{t: t, now: now, Repos: []Repo{{30, 10, 20, "haichi-co/repo"}},
+	return &GitHub{t: t, now: now, Repos: []Repo{{InstallationID: 30, OwnerID: 10, ID: 20, FullName: "haichi-co/repo"}},
 		Runs: map[string][]int64{}, Jobs: map[int64][]any{}, Job: JobAnswer(1, 500, "queued", 0, "")}
 }
 
@@ -83,7 +92,7 @@ func (g *GitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 			repo = v
 		}
 	}
-	owner := map[string]any{"id": repo.OwnerID, "type": "Organization"}
+	owner := map[string]any{"id": repo.OwnerID, "type": repo.OwnerType()}
 	switch {
 	case repo.ID != 0 && len(parts) == 3 && parts[0] == "app":
 		route = "installation"

@@ -151,7 +151,16 @@ func (g *assigner) allRan(ids ...int64) {
 // The live failure: four jobs queued together and a fifth cancelled, with the
 // first three runners each given a job other than their own.
 func TestProofCrossedAssignmentsRunEveryJobOnce(t *testing.T) {
-	s := newStack(t, options{gate: true})
+	crossedAssignments(t, options{gate: true})
+}
+
+// The same, for a repository of a user account.
+func TestProofCrossedAssignmentsOfAPersonalRepository(t *testing.T) {
+	crossedAssignments(t, options{gate: true, personal: true})
+}
+
+func crossedAssignments(t *testing.T, o options) {
+	s := newStack(t, o)
 	var g *assigner
 	g = newAssigner(s, func(n int, launched int64, waiting []int64) int64 {
 		switch {

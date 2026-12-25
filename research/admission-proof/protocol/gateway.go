@@ -64,17 +64,29 @@ var orgName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 
 func validPolicy(p RepoPolicy) bool {
 	seen := map[string]bool{}
-	for _, entry := range p.Orgs {
+	// A login names one account, so it is listed once, as one kind.
+	account := func(entry Allowed, minID int64) bool {
 		key := "o/" + strings.ToLower(entry.Name)
-		if !orgName.MatchString(entry.Name) || entry.ID < 0 || seen[key] {
+		if !orgName.MatchString(entry.Name) || entry.ID < minID || entry.OwnerID != 0 || seen[key] {
 			return false
 		}
 		seen[key] = true
+		return true
+	}
+	for _, entry := range p.Orgs {
+		if !account(entry, 0) {
+			return false
+		}
+	}
+	for _, entry := range p.Users {
+		if !account(entry, 1) {
+			return false
+		}
 	}
 	for _, entry := range p.Repos {
 		key := "r/" + strings.ToLower(entry.Name)
 		owner, repo, _ := strings.Cut(entry.Name, "/")
-		if !fullName.MatchString(entry.Name) || !orgName.MatchString(owner) || repo == "." || repo == ".." || entry.ID < 0 || seen[key] {
+		if !fullName.MatchString(entry.Name) || !orgName.MatchString(owner) || repo == "." || repo == ".." || entry.ID < 0 || entry.OwnerID < 0 || seen[key] {
 			return false
 		}
 		seen[key] = true
@@ -232,12 +244,12 @@ func (g *DurableGateway) ReplacePolicy(ctx context.Context, p RepoPolicy) error 
 			return ErrStore
 		}
 		valid := validPolicy(p)
-		if gate.Policy != nil && valid && slices.Equal(gate.Policy.Orgs, canonical(p.Orgs)) && slices.Equal(gate.Policy.Repos, canonical(p.Repos)) {
+		if gate.Policy != nil && valid && slices.Equal(gate.Policy.Orgs, canonical(p.Orgs)) && slices.Equal(gate.Policy.Repos, canonical(p.Repos)) && slices.Equal(gate.Policy.Users, canonical(p.Users)) {
 			return nil
 		}
 		gate.Revision++
 		if valid {
-			gate.Policy = &RepoPolicy{Orgs: canonical(p.Orgs), Repos: canonical(p.Repos)}
+			gate.Policy = &RepoPolicy{Orgs: canonical(p.Orgs), Repos: canonical(p.Repos), Users: canonical(p.Users)}
 		} else {
 			gate.Policy, denied = nil, true
 		}
@@ -411,7 +423,7 @@ type gatewayEvent struct {
 }
 
 func (e gatewayEvent) identity() proof.Identity {
-	return proof.Identity{OrgID: e.Repository.Owner.ID, RepoID: e.Repository.ID, InstallationID: e.Installation.ID, FullName: e.Repository.FullName}
+	return proof.Identity{OrgID: e.Repository.Owner.ID, RepoID: e.Repository.ID, InstallationID: e.Installation.ID, FullName: e.Repository.FullName, Personal: e.Repository.Owner.Type == "User"}
 }
 
 func deliveryStatus(gate *gatewayState, id, hash, semantic string) int {
@@ -588,7 +600,8 @@ func (g *DurableGateway) prepare(ctx context.Context, kind string, e gatewayEven
 }
 
 func (e gatewayEvent) validScope() bool {
-	return e.Repository.Private && e.Repository.Visibility == "private" && e.Repository.Owner.Type == "Organization"
+	owner := e.Repository.Owner.Type
+	return e.Repository.Private && e.Repository.Visibility == "private" && (owner == "Organization" || owner == "User")
 }
 
 func hasQueue(g *gatewayState, id int64, successful bool) bool {
@@ -635,7 +648,7 @@ func (g *DurableGateway) lifecycle(ctx context.Context, e gatewayEvent) int {
 	err := g.store.change(ctx, &g.owner, func(st *state) error {
 		l := st.Held
 		owned := l != nil && runsOn(*l, e)
-		if owned && (!e.validScope() ||
+		if owned && (!e.validScope() || e.identity() != l.Receipt.Identity ||
 			e.Job.RunnerName != "" && (l.Manifest == nil || e.Job.RunnerName != l.Manifest.Request.RunnerName)) {
 			requestDrain(st, "conflict")
 			status = http.StatusOK

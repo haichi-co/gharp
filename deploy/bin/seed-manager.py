@@ -10,7 +10,9 @@ Secrets are read from files and never printed.
   seed-manager.py --db /var/lib/gharp-manager/gharp.db --base-url https://HOST \
       --app-id 123 --webhook-secret-file /run/credentials/gharp-seed-manager.service/webhook-secret \
       --pem-file /run/credentials/gharp-seed-manager.service/manager-unregistered.pem \
-      --installation INSTALLATION_ID:ACCOUNT_ID:LOGIN [--installation ...] [--force]
+      --installation INSTALLATION_ID:ACCOUNT_ID:LOGIN[:User] [--installation ...] [--force]
+
+An installation on a personal account ends in :User; the default is Organization.
 
 Run as the manager's user via the transient service in the runbook, which
 passes only the two needed credentials without changing root-only permissions.
@@ -40,7 +42,7 @@ def main():
     p.add_argument("--app-id", required=True, type=int)
     p.add_argument("--webhook-secret-file", required=True)
     p.add_argument("--pem-file", required=True, help="the unregistered PEM, never the real App key")
-    p.add_argument("--installation", action="append", default=[], metavar="ID:ACCOUNT_ID:LOGIN")
+    p.add_argument("--installation", action="append", default=[], metavar="ID:ACCOUNT_ID:LOGIN[:User]")
     p.add_argument("--force", action="store_true", help="run even if the manager unit is active")
     a = p.parse_args()
 
@@ -48,10 +50,10 @@ def main():
         sys.exit("--app-id must be positive and --base-url must be https://HOST with no trailing slash")
     installs = []
     for spec in a.installation:
-        m = re.fullmatch(r"([0-9]+):([0-9]+):([A-Za-z0-9][A-Za-z0-9-]{0,38})", spec)
+        m = re.fullmatch(r"([0-9]+):([0-9]+):([A-Za-z0-9][A-Za-z0-9-]{0,38})(?::(User|Organization))?", spec)
         if not m or int(m[1]) <= 0 or int(m[2]) <= 0:
-            sys.exit("bad --installation (want ID:ACCOUNT_ID:LOGIN): " + spec)
-        installs.append((int(m[1]), int(m[2]), m[3]))
+            sys.exit("bad --installation (want ID:ACCOUNT_ID:LOGIN[:User]): " + spec)
+        installs.append((int(m[1]), int(m[2]), m[3], m[4] or "Organization"))
     if not installs:
         sys.exit("at least one --installation is required")
 
@@ -75,11 +77,11 @@ def main():
             " VALUES (1, ?, ?, ?, ?, ?, '', ?)",
             (a.app_id, "gharp-pilot", secret, pem, "unused", a.base_url),
         )
-        for iid, account_id, login in installs:
+        for iid, account_id, login, kind in installs:
             db.execute(
                 "INSERT OR REPLACE INTO installations (id, account_id, account_login, account_type)"
-                " VALUES (?, ?, ?, 'Organization')",
-                (iid, account_id, login),
+                " VALUES (?, ?, ?, ?)",
+                (iid, account_id, login, kind),
             )
     db.close()
     print("seeded app_config and %d installation(s) in %s" % (len(installs), a.db))

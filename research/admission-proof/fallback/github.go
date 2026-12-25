@@ -157,7 +157,7 @@ func (c *client) botLogin(ctx context.Context) (string, error) {
 }
 
 // repositories lists what both the allowlist and the admission rule cover: a
-// private repository of an organization. An installation that cannot be read
+// private repository of an organization or user. An installation that cannot be read
 // keeps its last known repositories and is reported as an error beside the
 // list; a nil list means nothing could be listed at all.
 func (c *client) repositories(ctx context.Context) ([]repository, error) {
@@ -192,10 +192,10 @@ func (c *client) repositories(ctx context.Context) ([]repository, error) {
 			return nil, err
 		}
 		for _, in := range installations {
-			if in.AppID != c.allowlist.AppID || in.SuspendedAt != nil || in.Account.Type != "Organization" || !c.allowlist.AllowsOwner(in.Account.Login, in.Account.ID) {
+			if in.AppID != c.allowlist.AppID || in.SuspendedAt != nil || !c.allowlist.AllowsOwner(in.Account.Login, in.Account.ID, in.Account.Type) {
 				continue
 			}
-			found, err := c.installationRepositories(ctx, in.ID, in.Account.ID, in.Permissions["actions"] == "write", policy)
+			found, err := c.installationRepositories(ctx, in.ID, in.Account.ID, in.Account.Type, in.Permissions["actions"] == "write", policy)
 			if errors.Is(err, errLimited) {
 				return nil, err
 			}
@@ -221,7 +221,7 @@ func (c *client) repositories(ctx context.Context) ([]repository, error) {
 	return out, errors.Join(partial...)
 }
 
-func (c *client) installationRepositories(ctx context.Context, installation, account int64, canWrite bool, policy protocol.RepoPolicy) ([]repository, error) {
+func (c *client) installationRepositories(ctx context.Context, installation, account int64, accountType string, canWrite bool, policy protocol.RepoPolicy) ([]repository, error) {
 	token, err := c.token(ctx, installation)
 	if err != nil {
 		return nil, err
@@ -235,7 +235,8 @@ func (c *client) installationRepositories(ctx context.Context, installation, acc
 				Private    bool   `json:"private"`
 				Visibility string `json:"visibility"`
 				Owner      struct {
-					ID int64 `json:"id"`
+					ID   int64  `json:"id"`
+					Type string `json:"type"`
 				} `json:"owner"`
 			} `json:"repositories"`
 		}
@@ -243,8 +244,8 @@ func (c *client) installationRepositories(ctx context.Context, installation, acc
 			return nil, err
 		}
 		for _, r := range list.Repositories {
-			id := proof.Identity{OrgID: r.Owner.ID, RepoID: r.ID, InstallationID: installation, FullName: r.FullName}
-			if r.Private && r.Visibility == "private" && r.Owner.ID == account && policy.Allows(id) {
+			id := proof.Identity{OrgID: r.Owner.ID, RepoID: r.ID, InstallationID: installation, FullName: r.FullName, Personal: accountType == "User"}
+			if r.Private && r.Visibility == "private" && r.Owner.ID == account && r.Owner.Type == accountType && policy.Allows(id) {
 				out = append(out, repository{id, canWrite})
 			}
 		}

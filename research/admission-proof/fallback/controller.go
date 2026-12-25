@@ -168,7 +168,7 @@ func Warnings(c Config, allowlist ghrepo.Allowlist) []string {
 		}
 	}
 	for _, name := range c.Orgs() {
-		if !allowlist.AllowsOwner(name, 0) && !slices.ContainsFunc(allowlist.Orgs, func(o ghrepo.Org) bool { return strings.EqualFold(o.Name, name) }) {
+		if !allowlist.NamesOwner(name) {
 			out = append(out, fmt.Sprintf("orgs.%q is not on the allowlist, so it has no effect", name))
 		}
 	}

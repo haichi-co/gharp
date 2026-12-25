@@ -20,9 +20,28 @@ var (
 	ErrBusy        = errors.New("physical runtime lease retained")
 )
 
+// Identity is one repository as GitHub numbers it. OrgID is the ID of its
+// owner, which is an organization unless Personal is set.
 type Identity struct {
 	OrgID, RepoID, InstallationID int64
 	FullName                      string
+	// Personal marks a repository owned by a user account. It is left out of
+	// journals otherwise, so organization records read as they always have.
+	Personal bool `json:",omitempty"`
+}
+
+// AccountType is what GitHub must report as the owner's type.
+func (id Identity) AccountType() string {
+	if id.Personal {
+		return "User"
+	}
+	return "Organization"
+}
+
+// SameRepository compares the numbers and name and ignores the owner's type.
+func (id Identity) SameRepository(other Identity) bool {
+	id.Personal, other.Personal = false, false
+	return id == other
 }
 
 type Snapshot struct {

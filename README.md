@@ -7,7 +7,7 @@ This is an independent project, not affiliated with upstream gharp. It uses upst
 ## Target
 
 - One manager on the existing OCI ARM64 VPS (2 OCPU, 12 GB RAM).
-- One GitHub App owned by haichi-co, installed in explicitly authorized organizations.
+- One GitHub App owned by haichi-co, installed in explicitly authorized organizations and [personal accounts](docs/runbook.md#personal-accounts).
 - Initial organizations: haichi-co, attention-spa and dhdarchive.
 - One ephemeral job runner at a time globally; zero idle job runners.
 - Job labels: `linux` or `ubuntu`, plus `self-hosted` or `gharp`, in any case; `trusted` optional; anything else is refused ([runbook](docs/runbook.md#job-labels)).

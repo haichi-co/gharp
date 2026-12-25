@@ -125,7 +125,7 @@ func (c *Controller) prepare(r *http.Request, kind string, ev event, deliveryID,
 	var job *receipt
 	switch kind {
 	case "workflow_job":
-		id := Identity{ev.Repository.Owner.ID, ev.Repository.ID, ev.Installation.ID, ev.Repository.FullName}
+		id := Identity{OrgID: ev.Repository.Owner.ID, RepoID: ev.Repository.ID, InstallationID: ev.Installation.ID, FullName: ev.Repository.FullName}
 		if !validIdentity(id) || ev.WorkflowJob.ID <= 0 {
 			return false, 400
 		}

@@ -39,17 +39,22 @@ type RepoAuthority interface {
 	FindAssignments(context.Context, proof.Identity, int64, time.Time) (AssignmentScan, error)
 }
 
-// Allowed is one allowlist entry, an organization or a "owner/repo" name. A
-// nonzero ID must equal the numeric ID GitHub reports; names match without case.
+// Allowed is one allowlist entry, an account or a "owner/repo" name. A nonzero
+// ID must equal the numeric ID GitHub reports; names match without case.
 type Allowed struct {
 	Name string
 	ID   int64
+	// OwnerID is set on a repository entry only, and only for a repository of a
+	// user account: it is that account's ID. Zero means an organization's.
+	OwnerID int64 `json:",omitempty"`
 }
 
 // RepoPolicy is the allowlist, the only authority on what is served. An
-// organization entry admits every repository it owns.
+// organization or user entry admits every repository that account owns. A
+// user's ID is required. No entry crosses from one kind of account to the other.
 type RepoPolicy struct {
 	Orgs, Repos []Allowed
+	Users       []Allowed `json:",omitempty"`
 }
 
 // Allows reports whether the allowlist names the identity's organization or repository.
@@ -58,8 +63,20 @@ func (p RepoPolicy) Allows(id proof.Identity) bool {
 	match := func(e Allowed, name string, actual int64) bool {
 		return strings.EqualFold(e.Name, name) && (e.ID == 0 || e.ID == actual)
 	}
-	return slices.ContainsFunc(p.Orgs, func(e Allowed) bool { return match(e, owner, id.OrgID) }) ||
-		slices.ContainsFunc(p.Repos, func(e Allowed) bool { return match(e, id.FullName, id.RepoID) })
+	repository := func(e Allowed) bool {
+		if id.Personal != (e.OwnerID != 0) || id.Personal && e.OwnerID != id.OrgID {
+			return false
+		}
+		return match(e, id.FullName, id.RepoID)
+	}
+	account := func(e Allowed) bool { return match(e, owner, id.OrgID) }
+	accounts := p.Orgs
+	if id.Personal {
+		accounts = p.Users
+		// A user's ID is required, so an entry without one matches nothing.
+		account = func(e Allowed) bool { return e.ID != 0 && match(e, owner, id.OrgID) }
+	}
+	return slices.ContainsFunc(accounts, account) || slices.ContainsFunc(p.Repos, repository)
 }
 
 type Timing struct {
@@ -176,7 +193,7 @@ func (g *DurableGateway) scope(ctx context.Context, id proof.Identity) (ScopeSna
 		return v, ErrStore
 	}
 	if v.Identity != id || v.AppID != g.cfg.AppID || v.AccountID != id.OrgID ||
-		v.OwnerType != "Organization" || v.Visibility != "private" || !v.Selected || v.Suspended {
+		v.OwnerType != id.AccountType() || v.Visibility != "private" || !v.Selected || v.Suspended {
 		return v, ErrQuarantined
 	}
 	return v, nil

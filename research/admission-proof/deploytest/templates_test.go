@@ -112,7 +112,7 @@ func TestAllowlistTemplateIsRefusedUntilEdited(t *testing.T) {
 		edited = strings.Replace(edited, `"id": 0`, `"id": `+strconv.Itoa(n), 1)
 	}
 	a, err := ghrepo.ParseAllowlist(strings.NewReader(edited))
-	if err != nil || len(a.Orgs) == 0 || len(a.Repos) == 0 {
+	if err != nil || len(a.Orgs) == 0 || len(a.Users) == 0 || len(a.Repos) == 0 {
 		t.Fatalf("the template shape does not load once IDs are filled in: %v", err)
 	}
 }
