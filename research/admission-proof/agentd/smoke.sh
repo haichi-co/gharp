@@ -59,7 +59,6 @@ CTR=gharp-smoke-probe-$RUN
 HARDEN="--user 1001:1001 --read-only --cap-drop ALL --security-opt no-new-privileges=true --cpus 1 --memory 3g --memory-swap 3g --pids-limit 512"
 TMPFS_DIAG="/actions-runner/_diag:rw,nosuid,nodev,noexec,size=32m,uid=1001,gid=1001,mode=0700"
 TMPFS_TMP="/tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700"
-TMPFS_WORK="/actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700"
 
 cat <<PLAN
 Plan (daemon: $HOST, data root: $DATA_ROOT)
@@ -69,7 +68,7 @@ Plan (daemon: $HOST, data root: $DATA_ROOT)
   3. docker network create --internal $NET   (no egress); verify its label (gharp.smoke=$RUN) and keep its ID
   4. docker volume create $VOL               ; verify its label
   5. docker create --name $CTR --pull never --network $NET $HARDEN
-       --tmpfs $TMPFS_DIAG --tmpfs $TMPFS_TMP --tmpfs $TMPFS_WORK
+       --tmpfs $TMPFS_DIAG --tmpfs $TMPFS_TMP
        --mount type=volume,source=$VOL,target=/runner-state
        --entrypoint /bin/sh IMAGE -c <read-only probe>; verify its label; start it and read the probe
   6. docker inspect the container and compare HostConfig with the expected values
@@ -151,7 +150,7 @@ set -- $(df -k /actions-runner/_diag | tail -n 1); echo diag_kib=$2
 # shellcheck disable=SC2086
 CID_NEW=$(d create --name "$CTR" --pull never --network "$NET" $HARDEN \
 	--label gharp.smoke=$RUN \
-	--tmpfs "$TMPFS_DIAG" --tmpfs "$TMPFS_TMP" --tmpfs "$TMPFS_WORK" \
+	--tmpfs "$TMPFS_DIAG" --tmpfs "$TMPFS_TMP" \
 	--mount "type=volume,source=$VOL,target=/runner-state" \
 	--entrypoint /bin/sh "$IMAGE" -c "$PROBE") || fail "container create failed"
 matches "$CID_NEW" '^[0-9a-f]{64}$' || fail "unexpected container id"

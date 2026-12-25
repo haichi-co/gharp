@@ -16,9 +16,9 @@ RUN chown 0:0 /gharp /gharp/entrypoint \
 
 # The base image keeps the tool cache in /opt/hostedtoolcache, on the read-only
 # root, where actions/setup-node and the other setup actions cannot write. Put
-# it in the job's work directory, which is writable, executable and fresh for
-# every job.
-ENV AGENT_TOOLSDIRECTORY=/actions-runner/_work/_tool
+# it in the job's work directory in the lease's volume, which is writable,
+# executable and fresh for every job.
+ENV AGENT_TOOLSDIRECTORY=/runner-state/_work/_tool
 
 USER 1001:1001
 ENTRYPOINT ["/gharp/entrypoint"]
