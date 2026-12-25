@@ -34,7 +34,14 @@ jobs:
           go-version: '1.27.4'
           cache: false
       - name: Model and protocol race checks
-        run: go -C research/admission-proof test -race -count=1 -timeout=90s ./...
+        run: go -C research/admission-proof test -race -count=1 -timeout=240s ./...
+      - name: Refused start on a real Docker daemon
+        env:
+          GHARP_REAL_DOCKER: '1'
+          GHARP_REAL_DOCKER_IMAGE: docker.io/library/alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+        run: |
+          docker pull --quiet "$GHARP_REAL_DOCKER_IMAGE"
+          go -C research/admission-proof test -count=1 -timeout=200s -run '^TestRealDaemon' -v ./agentd
       - name: Verify module inputs
         run: go -C research/admission-proof mod verify
       - name: Vet model

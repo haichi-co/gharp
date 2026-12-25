@@ -411,6 +411,8 @@ Then, as the pilot account against the pilot socket only, remove and recreate th
 
 ## Recovery: a lease stuck after a restart during a job
 
+A lease whose launch was [refused](#a-refused-start) is recovered the same way: the agent keeps its proof across restarts and failed cleanups. An agent that dies before it records the refusal leaves the lease uncertain.
+
 When the agent reopens a lease with a committed `running` record, it has evidence that Docker completed the launch calls and that the agent inspected the listener before recording success. On startup the broker fences and drains the old lease. The agent removes only containers and volumes bearing that lease's ownership labels, then requires a fresh, complete inventory of the dedicated pilot daemon to be empty.
 
 The broker releases the slot after GitHub confirms the lease's runner is absent for the usual 2-minute grace period. A GitHub error extends the wait. Check that the repository is still allowlisted, because the broker cannot settle a lease for a removed repository.
@@ -427,6 +429,20 @@ If the lease reopened from `configuring`, `configured`, `starting`, `cleaning`, 
 
 If recovery stays blocked, stop the pilot stack and its dedicated ingress as described in Rollback. Preserve both journals and any remaining daemon objects for the owner to investigate. The journals retain the lease, delivery, and request history that prevents replays.
 
+## A refused start
+
+If the daemon refuses to create or start the job's volume or container, and the agent can prove that nothing ran, the lease is released without manual steps (issue #95). The agent logs it:
+
+```text
+level=WARN msg="start refused by the daemon; nothing ran" request=<request id> step=<volume create | create | start>
+```
+
+The daemon's message is not logged. The refused job is not retried on gharp: it stays queued on GitHub until something cancels or re-runs it. The slot frees after the usual cleanup and the 2-minute settlement grace, which applies even when no runner ever registered.
+
+The same line repeating means every job will be refused the same way. Find the cause on the pilot daemon (`journalctl --user -u gharp-pilot-docker` as the pilot account) and stop the stack until it is fixed.
+
+A failed launch call without this line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete. So does a failure before any Docker change (issue #98).
+
 ## Coexistence with the existing OCI runners
 
 gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
@@ -434,6 +450,8 @@ gharp has no private test label any more: a workflow that already says `[self-ho
 ## Rollback
 
 Nothing about the existing runners changes, so rollback is only stopping this stack.
+
+**Before installing an older agent binary**, make sure no lease is held. An agent from before issue #95 cannot read a journal that holds a refused lease: it stops with `agent failed: journal unavailable or invalid`. Stop new deliveries first (below) but keep the current services running until the pilot daemon is empty and at least 2 more minutes have passed without a GitHub error, then stop them and replace the binaries. No command lists a held lease. If the older agent still stops with that error, reinstall the current binaries, start them, let them finish and try again. Do not edit, restore or reinitialize the journal.
 
 ```sh
 # First disable this App's webhook or stop only its dedicated ingress.
@@ -452,7 +470,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 - Resource limits on the four services, the tmpfs sizes (`/tmp` 256m, `_work` 1g; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
 - The mediator does not authenticate the manager; only loopback reachability protects it. Job containers must not reach it (job network rules, #5).
 - Ghost registrations are no longer cleaned up by the manager; cleanup rests on the broker's settlement (#59).
-- Recovery after an agent or host restart can drain a lease with a committed `running` record. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
+- Recovery after an agent or host restart can drain a lease with a committed `running` record. A lease with a proven [refused start](#a-refused-start) releases by itself. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
 
 ## Open questions
 

@@ -29,6 +29,9 @@ var (
 	ErrReplay      = errors.New("receipt already consumed")
 	ErrPhase       = errors.New("invalid protocol transition")
 	ErrQuarantined = errors.New("effect outcome requires reconciliation")
+	// ErrRefused is a backend's proof that the daemon answered a launch call
+	// with an error and that nothing ran. Only the durable agent reads it.
+	ErrRefused = errors.New("start refused, nothing ran")
 )
 
 type Phase string
