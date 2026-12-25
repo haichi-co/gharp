@@ -124,9 +124,13 @@ func RecoverGatewayWith(ctx context.Context, s *Store, c proof.Config, a RepoAut
 		return nil, nil, owner, err
 	}
 	supervisor.settle, supervisor.Log = settle, settle.Log
+	// Failing here beats serving with a running lease that nothing watches.
 	held, err := s.Current(ctx)
+	if err != nil {
+		return nil, nil, owner, err
+	}
 	switch {
-	case err != nil || held == nil:
+	case held == nil:
 	case held.Phase == Running:
 		// Recover took it over.
 		supervisor.adopted = held.Key
@@ -635,8 +639,9 @@ func (g *DurableGateway) lifecycle(ctx context.Context, e gatewayEvent) int {
 				markDemand(st, e.Job.ID, "assigned-elsewhere", g.now())
 			}
 		}
-		// A lease an earlier owner left draining is not this one's to judge.
-		if l == nil || l.Key.Epoch != g.owner.Epoch && l.Phase == Quarantined {
+		// A lease drained for recovery is not this owner's to judge. One it
+		// took over and is draining still is.
+		if l == nil || l.Key.Epoch != g.owner.Epoch && st.Receipts[l.Receipt.JobID].Drain == "recovery" {
 			return nil
 		}
 

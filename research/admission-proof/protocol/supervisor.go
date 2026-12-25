@@ -207,6 +207,9 @@ func (s *Supervisor) Recover(ctx context.Context) (Owner, error) {
 	}
 	p, err := s.Agent.Fence(ctx, owner, l)
 	if err != nil {
+		if l != nil {
+			s.logf("lease kept: job=%d the agent does not answer for the runtime", l.Receipt.JobID)
+		}
 		return owner, ErrQuarantined
 	}
 	if err = s.Store.AckFence(ctx, owner, p); err != nil {

@@ -163,6 +163,31 @@ func TestTakenOverLeaseLosesScope(t *testing.T) {
 	}
 }
 
+// The completion of a taken-over job still reaches the manager when the lease
+// is already draining.
+func TestTakenOverDrainingLeaseForwardsCompletion(t *testing.T) {
+	f := timedFixture(t, quick)
+	l, _ := f.launch()
+	// Job 5 is admitted too, so the manager has a row for it, and then runs on
+	// the runner of job 4.
+	f.queueJob(5)
+	f.job(5, assignedRunner, "in_progress")
+	if err := f.gateway.Reconcile(context.Background(), f.owner, l.Key, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.restartBroker(f.a, probingAgent{f.backend, true, nil}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.quarantine(context.Background(), f.owner, l.Key, "runtime-timeout"); err != nil {
+		t.Fatal(err)
+	}
+	forwards := f.forwards.Load()
+	f.status(f.event(5, assignedRunner, "completed", "late-completion"), 202)
+	if _, a := f.read(); f.forwards.Load() != forwards+1 || a.Phase != "completed" {
+		t.Fatal("completion swallowed", a.Phase)
+	}
+}
+
 // Reads that prove nothing, over many polls, keep the runner, and the maximum
 // runtime still ends it.
 func TestOutageKeepsTheRunnerUntilMaxRuntime(t *testing.T) {

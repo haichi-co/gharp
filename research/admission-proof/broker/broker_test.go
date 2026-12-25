@@ -769,7 +769,20 @@ func TestDenyMatrix(t *testing.T) {
 			status: 200, asked: true, sameJob: true},
 		"uninstalled App": {prepare: func(e *env) { e.override("installation", 404, nil) },
 			status: 200, asked: true, sameJob: true},
-		"removed from installation at GitHub": {prepare: func(e *env) { e.override("token", 422, nil) },
+		"removed from installation at GitHub": {prepare: func(e *env) {
+			e.github.Lock()
+			defer e.github.Unlock()
+			e.github.Override = func(route string, out map[string]any) (int, map[string]any) {
+				switch route {
+				case "token":
+					e.overridden.Add(1)
+					return 422, map[string]any{}
+				case "repo-installation":
+					return 404, map[string]any{}
+				}
+				return 0, nil
+			}
+		},
 			status: 200, asked: true, sameJob: true},
 		"missing system label": {body: noLabelBody, status: 200, sameJob: true},
 		"system label gone at GitHub": {prepare: func(e *env) { e.override("job", 0, object{"labels": missingLabel}) },

@@ -81,6 +81,16 @@ func fail(route string, status int) func(string, obj) (int, obj) {
 	}
 }
 
+// both applies whichever change matches the route.
+func both(a, b func(string, obj) (int, obj)) func(string, obj) (int, obj) {
+	return func(r string, out obj) (int, obj) {
+		if status, body := a(r, out); status != 0 {
+			return status, body
+		}
+		return b(r, out)
+	}
+}
+
 // drop removes one field of one route's successful answer.
 func drop(route, key string) func(string, obj) (int, obj) {
 	return func(r string, out obj) (int, obj) {
@@ -196,7 +206,7 @@ func TestFailuresAreUnavailableAndNeverRetried(t *testing.T) {
 		"run total null":       {set("runs", "total_count", nil), scan, 2},
 		"run total omitted":    {drop("runs", "total_count"), scan, 2},
 		"not installed":        {fail("installation", 404), scope, 1},
-		"not selected":         {fail("token", 422), scope, 2},
+		"not selected":         {fail("token", 422), scope, 3},
 		"rate limited":         {fail("repository", 429), scope, 3},
 		"owner mismatch":       {set("repository", "owner", obj{"id": 11, "type": "Organization"}), scope, 3},
 		"broader token":        {set("token", "repository_selection", "all"), scope, 2},
@@ -581,7 +591,9 @@ func TestOnlyAClearAnswerLosesScope(t *testing.T) {
 	}{
 		"App uninstalled":         {fail("installation", 404), true},
 		"suspended":               {set("installation", "suspended_at", now), true},
-		"repository removed":      {fail("token", 422), true},
+		"repository removed":      {both(fail("token", 422), fail("repo-installation", 404)), true},
+		"token request spammed":   {fail("token", 422), false},
+		"unconfirmed removal":     {both(fail("token", 422), fail("repo-installation", 500)), false},
 		"installation not found":  {fail("token", 404), true},
 		"bad App credential":      {fail("installation", 401), false},
 		"rate limited":            {fail("token", 403), false},

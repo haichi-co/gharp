@@ -92,9 +92,11 @@ func (a *Adapter) token(ctx context.Context, id proof.Identity, permissions map[
 		InstallationID: id.InstallationID, OwnerID: id.OrgID,
 		Repositories: []ghapi.Repository{{ID: id.RepoID, FullName: id.FullName}},
 	}, permissions)
-	// GitHub refuses these two for an installation that is gone (404) and for a
-	// repository or permission it no longer has (422).
-	if lost(err, http.StatusNotFound, http.StatusUnprocessableEntity) || errors.Is(err, ghapi.ErrMismatch) {
+	// GitHub refuses with 404 for an installation that is gone. A 422 can also
+	// mean too many requests, so it counts only once GitHub confirms that the App
+	// is not installed on the repository.
+	if lost(err, http.StatusNotFound) || errors.Is(err, ghapi.ErrMismatch) ||
+		lost(err, http.StatusUnprocessableEntity) && a.uninstalled(ctx, id) {
 		return "", protocol.ErrScopeLost
 	}
 	if err != nil || len(token.Repositories) != 1 {
@@ -105,6 +107,17 @@ func (a *Adapter) token(ctx context.Context, id proof.Identity, permissions map[
 		return "", protocol.ErrScopeLost
 	}
 	return token.Value, nil
+}
+
+// uninstalled is true only when GitHub clearly says the App is not installed
+// on the repository.
+func (a *Adapter) uninstalled(ctx context.Context, id proof.Identity) bool {
+	jwt, err := a.app.JWT()
+	if err != nil {
+		return false
+	}
+	_, err = a.app.Call(ctx, http.MethodGet, "/repos/"+id.FullName+"/installation", jwt, nil, http.StatusOK)
+	return lost(err, http.StatusNotFound)
 }
 
 // lost reports that GitHub answered with one of these statuses.
