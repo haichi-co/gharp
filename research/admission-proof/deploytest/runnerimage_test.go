@@ -344,6 +344,12 @@ func TestRunnerImageAgreesWithTheAgent(t *testing.T) {
 	for _, m := range agentd.DefaultTmpfs() {
 		tmpfs = append(tmpfs, m.Path)
 	}
+	// Setup actions write and run tools in the cache, so it has to lie in a
+	// writable, executable mount; the base image's default is on the root.
+	cache := match(t, "Dockerfile", `(?m)^ENV AGENT_TOOLSDIRECTORY=(\S+)$`)
+	if !slices.ContainsFunc(a.Runner.Tmpfs, func(m agentd.Tmpfs) bool { return m.Exec && strings.HasPrefix(cache, m.Path+"/") }) {
+		t.Errorf("tool cache %q is not inside an executable tmpfs", cache)
+	}
 	// The runner's diagnostics and work directory, and the entrypoint's HOME.
 	if want := []string{root + "/_diag", "/tmp", root + "/_work"}; !slices.Equal(tmpfs, want) || !slices.Equal(a.Runner.Tmpfs, agentd.DefaultTmpfs()) {
 		t.Errorf("tmpfs = %q, the image expects %q", tmpfs, want)
