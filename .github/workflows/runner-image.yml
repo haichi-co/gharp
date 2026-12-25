@@ -39,7 +39,6 @@ jobs:
               --security-opt no-new-privileges=true --network none \
               --tmpfs /actions-runner/_diag:rw,nosuid,nodev,noexec,size=32m,uid=1001,gid=1001,mode=0700 \
               --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700 \
-              --tmpfs /actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700 \
               "$@"
           }
           hardened --entrypoint /bin/sh gharp-runner:ci -euc '
@@ -53,7 +52,7 @@ jobs:
           '
           # Setup actions such as actions/setup-node install into the tool
           # cache the image names, then run the tool from there.
-          hardened --entrypoint /bin/sh gharp-runner:ci -euc '
+          hardened --mount type=volume,target=/runner-state --entrypoint /bin/sh gharp-runner:ci -euc '
             tool="$AGENT_TOOLSDIRECTORY/node/0.0.0/probe/bin"
             mkdir -p "$tool"
             printf "#!/bin/sh\nexit 0\n" >"$tool/node"
@@ -99,7 +98,6 @@ jobs:
               --security-opt no-new-privileges=true \
               --tmpfs /actions-runner/_diag:rw,nosuid,nodev,noexec,size=32m,uid=1001,gid=1001,mode=0700 \
               --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700 \
-              --tmpfs /actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700 \
               --mount type=volume,source=gharp-probe-state,target=/runner-state "$@"
           }
           hardened --entrypoint /bin/sh gharp-runner:probe -c 'du -sh /actions-runner /actions-runner/externals /actions-runner/bin'
@@ -121,7 +119,7 @@ jobs:
             ACTIONS_RUNNER_INPUT_TOKEN=bogus HOME=/tmp ./config.sh \
               --unattended --ephemeral --disableupdate --no-default-labels \
               --url https://github.com/haichi-co/gharp-ci-probe-does-not-exist \
-              --name ci-probe --labels ci-probe --work /actions-runner/_work || status=$?
+              --name ci-probe --labels ci-probe --work /runner-state/_work || status=$?
             [ "$status" -ne 0 ]
           ' >"$RUNNER_TEMP/volume.log" 2>&1
           grep -q 'Http response code: NotFound' "$RUNNER_TEMP/volume.log"

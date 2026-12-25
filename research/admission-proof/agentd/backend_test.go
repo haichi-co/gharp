@@ -247,8 +247,7 @@ func TestLifecycleExactArgvAndTokenIsolation(t *testing.T) {
 			"--label", "gharp.lease=lease-request-1", "--label", "gharp.owner=gharp-agent",
 			"--mount", "type=volume,source=" + name + ",target=/runner-state",
 			"--tmpfs", "/actions-runner/_diag:rw,nosuid,nodev,noexec,size=32m,uid=1001,gid=1001,mode=0700",
-			"--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700",
-			"--tmpfs", "/actions-runner/_work:rw,nosuid,nodev,exec,size=1g,uid=1001,gid=1001,mode=0700"}
+			"--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=256m,uid=1001,gid=1001,mode=0700"}
 	}
 	wantCfg := append(common(cfg), "--interactive", "--log-driver", "none", "--entrypoint", "/gharp/entrypoint", testImage, "configure", "--state-dir", "/runner-state",
 		"--url", "https://github.com/acme/widgets", "--name", name, "--labels", "self-hosted,linux,ubuntu,gharp,trusted")

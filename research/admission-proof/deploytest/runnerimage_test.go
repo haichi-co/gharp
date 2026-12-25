@@ -129,7 +129,7 @@ func TestRunnerEntrypointConfigure(t *testing.T) {
 		}
 		argv, _ := i.log(t, "config.argv")
 		want := []string{"--unattended", "--ephemeral", "--disableupdate", "--no-default-labels",
-			"--url", runnerURL, "--name", runnerName, "--labels", runnerLabels, "--work", i.root + "/_work"}
+			"--url", runnerURL, "--name", runnerName, "--labels", runnerLabels, "--work", i.state + "/_work"}
 		if got := strings.Split(strings.TrimSuffix(argv, "\n"), "\n"); !slices.Equal(got, want) {
 			t.Errorf("config.sh argv = %q, want %q", got, want)
 		}
@@ -276,6 +276,11 @@ func TestRunnerEntrypointListen(t *testing.T) {
 	refused(i.state)
 	i.put(t, filepath.Join(i.copy, ".runner"), "{}")
 	refused("/elsewhere")
+	for _, d := range []string{"_work", "home"} {
+		if info, err := os.Stat(filepath.Join(i.state, d)); err != nil || !info.IsDir() {
+			t.Errorf("configure did not create %s in the volume: %v", d, err)
+		}
+	}
 
 	if _, errOut, code := i.run(t, "", "listen", "--state-dir", i.state); code != 0 {
 		t.Fatalf("code %d, stderr %q", code, errOut)
@@ -283,7 +288,7 @@ func TestRunnerEntrypointListen(t *testing.T) {
 	if argv, _ := i.log(t, "listener.argv"); argv != "run\n" {
 		t.Errorf("listener argv = %q", argv)
 	}
-	if home, _ := i.log(t, "listener.home"); home != "/tmp" {
+	if home, _ := i.log(t, "listener.home"); home != i.state+"/home" {
 		t.Errorf("HOME = %q", home)
 	}
 	if path, _ := i.log(t, "listener.path"); path != filepath.Join(i.copy, "bin", "Runner.Listener") {
@@ -346,14 +351,15 @@ func TestRunnerImageAgreesWithTheAgent(t *testing.T) {
 	for _, m := range agentd.DefaultTmpfs() {
 		tmpfs = append(tmpfs, m.Path)
 	}
-	// Setup actions write and run tools in the cache, so it has to lie in a
-	// writable, executable mount; the base image's default is on the root.
+	// Work and caches live in the lease's volume, which is on disk, so no
+	// tmpfs counts them against the job's memory.
+	work := match(t, "entrypoint", `(?m)^WORK_DIR="\$STATE_DIR(/\S+)"$`)
 	cache := match(t, "Dockerfile", `(?m)^ENV AGENT_TOOLSDIRECTORY=(\S+)$`)
-	if !slices.ContainsFunc(a.Runner.Tmpfs, func(m agentd.Tmpfs) bool { return m.Exec && strings.HasPrefix(cache, m.Path+"/") }) {
-		t.Errorf("tool cache %q is not inside an executable tmpfs", cache)
+	if !strings.HasPrefix(cache, state+work+"/") {
+		t.Errorf("tool cache %q is not in the work directory %q", cache, state+work)
 	}
-	// The runner's diagnostics and work directory, and the entrypoint's HOME.
-	if want := []string{root + "/_diag", "/tmp", root + "/_work"}; !slices.Equal(tmpfs, want) || !slices.Equal(a.Runner.Tmpfs, agentd.DefaultTmpfs()) {
+	// The runner's diagnostics, and temporary files.
+	if want := []string{root + "/_diag", "/tmp"}; !slices.Equal(tmpfs, want) || !slices.Equal(a.Runner.Tmpfs, agentd.DefaultTmpfs()) {
 		t.Errorf("tmpfs = %q, the image expects %q", tmpfs, want)
 	}
 }

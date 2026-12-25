@@ -10,6 +10,11 @@ STATE_DIR=/runner-state
 # read-only here, so configure copies it into the volume and both modes run it
 # from there. The bounded tmpfs mounts and the large externals stay linked.
 RUN_DIR="$STATE_DIR/runner"
+# Checkouts, dependencies, the tool cache and package-manager caches are too
+# large for memory. They go to the lease's volume, which is on the job runtime's
+# disk and is removed with the lease.
+WORK_DIR="$STATE_DIR/_work"
+HOME_DIR="$STATE_DIR/home"
 LINKED='_diag _work externals'
 
 fail() {
@@ -24,7 +29,7 @@ usage() {
 }
 
 copy() {
-	mkdir -m 0700 "$RUN_DIR" || return 1
+	mkdir -m 0700 "$RUN_DIR" "$WORK_DIR" "$HOME_DIR" || return 1
 	for entry in "$RUNNER_ROOT"/* "$RUNNER_ROOT"/.[!.]* "$RUNNER_ROOT"/..?*; do
 		[ -e "$entry" ] || [ -L "$entry" ] || continue
 		base="${entry##*/}"
@@ -81,7 +86,7 @@ configure() {
 	status=0
 	ACTIONS_RUNNER_INPUT_TOKEN="$token" HOME=/tmp "$RUN_DIR/config.sh" \
 		--unattended --ephemeral --disableupdate --no-default-labels \
-		--url "$url" --name "$name" --labels "$labels" --work "$RUNNER_ROOT/_work" \
+		--url "$url" --name "$name" --labels "$labels" --work "$WORK_DIR" \
 		</dev/null >/dev/null 2>&1 || status="$?"
 	unset token
 	[ "$status" -eq 0 ] || fail 'runner configuration failed'
@@ -104,7 +109,7 @@ listen() {
 	for f in .runner .credentials; do
 		[ -f "$RUN_DIR/$f" ] && [ -s "$RUN_DIR/$f" ] || fail 'not configured'
 	done
-	export HOME=/tmp
+	export HOME="$HOME_DIR"
 	# Not run.sh: it rewrites a helper script beside itself on every start.
 	exec "$RUN_DIR/bin/Runner.Listener" run
 }

@@ -81,7 +81,7 @@ Copy `dist/` and `deploy/` to the host. `dist/` is not committed.
 
 #### Runner image
 
-`deploy/runner-image` is the upstream `myoung34/github-runner` ARM64 image, pinned by digest (runner 2.338.2), plus the `/gharp/entrypoint` wrapper of the [image contract](../research/admission-proof/protocol/PROTOCOL.md#image-contract). It also moves the tool cache (`AGENT_TOOLSDIRECTORY`) from the read-only root to `/actions-runner/_work/_tool`, so setup actions such as `actions/setup-node` can install into it. The cache is downloaded anew for every job. It shares the 1 GiB `_work` tmpfs with the checkout, the setup action's own downloads in `_work/_temp` and `node_modules`; package-manager caches go to the 256 MiB `/tmp` (`HOME`). A large `npm install` can run out of space. The published image below predates this change: publish a new one and repin its digest before Node jobs can work. CI (`runner-image.yml`) builds and checks it on every change and pushes nothing. To build it by hand (an amd64 machine needs QEMU for arm64):
+`deploy/runner-image` is the upstream `myoung34/github-runner` ARM64 image, pinned by digest (runner 2.338.2), plus the `/gharp/entrypoint` wrapper of the [image contract](../research/admission-proof/protocol/PROTOCOL.md#image-contract). It also keeps everything large on disk, in the lease's volume: the work directory (`/runner-state/_work`, with checkouts, `node_modules` and build output), the tool cache (`AGENT_TOOLSDIRECTORY`) and the listener's `HOME` with package-manager caches (see [Job disk space](#job-disk-space)). `/tmp` stays a 256 MiB tmpfs. The agent and the image change together: an agent without the `_work` tmpfs cannot run jobs on an older image. Publish the new image, repin its digest and install the matching agent in one step; changing the digest needs new journals, as in [Upgrading](#job-labels). CI (`runner-image.yml`) builds and checks it on every change and pushes nothing. To build it by hand (an amd64 machine needs QEMU for arm64):
 
 ```sh
 docker buildx build --platform linux/arm64 --load -t gharp-runner:local deploy/runner-image
@@ -307,7 +307,7 @@ The list is fixed in code. `broker.json`, `agent.json`, `RUNNER_LABELS` and the 
 **A workflow without this line is cancelled, re-run, queued on your runner again, and then left alone.** It gains nothing and loses its place in the queue. Set `action = "keep"` for every repository until all its workflows have the line. Use it as the `runs-on` of every job that may move:
 
 ```yaml
-runs-on: ${{ github.run_attempt != 1 && github.triggering_actor == 'gharp-haichi[bot]' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+runs-on: ${{ github.run_attempt != 1 && github.triggering_actor == 'gharp-haichi[bot]' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","gharp"]') }}
 ```
 
 `ubuntu-latest` is x64 and your runner is ARM64; name a GitHub ARM64 label instead if the job needs ARM64 and your plan offers one. A manual re-run goes back to your runner, and can be moved again, at most three moves per run.
@@ -535,6 +535,12 @@ The same line repeating means every job will be refused the same way. Find the c
 
 A failed launch call without this line stays quarantined: a timeout, a lost connection, a container that ran, or a proof the agent could not complete. So does a failure before any Docker change (issue #98).
 
+## Job disk space
+
+A job writes to its own volume on the pilot filesystem, the 15 GiB image mounted at `/srv/gharp-pilot`, which also holds the runner image, the daemon's state and logs. That filesystem's free space is the job's hard disk limit, so a job cannot fill the server's disk. There is no smaller per-job quota; with one slot, one job can use all of it. The volume is removed with the lease and the next job starts with an empty one. Memory stays limited to 3 GiB.
+
+A job that fills the filesystem fails with `No space left on device`. The rootless daemon has no reserved blocks there, so removing that volume on a completely full filesystem is **unverified**: if the lease stays quarantined with the filesystem full, follow [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job). Check `df -h /srv/gharp-pilot` after a large job.
+
 ## Coexistence with the existing OCI runners
 
 gharp has no private test label any more: a workflow that already says `[self-hosted, linux]` in an allowlisted repository is served (see [Job labels](#job-labels)). Before allowlisting a repository, check which workflows and runners in it use those labels: `gh api repos/<OWNER>/<REPO>/actions/runners -q '.runners[] | {name, labels: [.labels[].name]}'`. A workflow that must stay on another self-hosted runner needs a label gharp refuses, such as `host`, on that runner and in its `runs-on`. The kit installs only `gharp-*` units, `/opt/gharp`, `/etc/gharp` and `/var/lib/gharp-*`. It never restarts, stops or edits the two protected OCI runner services or edge-wsl2; keep `systemctl is-active` on those two (names from the host inventory) in your checks. Retiring the old runner is a later step outside this runbook.
@@ -563,7 +569,7 @@ Then stop the pilot runtime as in the #11 manifest and unmount `/srv/gharp-pilot
 - **After a job the slot stays held for at least the 2-minute settlement grace** (#59, approved for the restricted pilot only; not production); a GitHub error extends it. Absence for two minutes plus a dead container is an operational judgment, not proof that no registration can complete; the residual risk is in `protocol/PROTOCOL.md`, Registration settlement. A repository removed from the allowlist cannot be settled and its lease stays quarantined.
 - Allowlist changes take effect only at a restart of `gharp-broker` and `gharp-ghapi`; a mediator restart leaves the manager's reads failing for up to about 55 minutes.
 - Stopping the agent stops the broker (`BindsTo=`); agent recovery upholds the broker (`Upholds=`, #67). Stop both to keep the broker down.
-- Resource limits on the four services, the tmpfs sizes (`/tmp` 256m, `_work` 1g; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
+- Resource limits on the four services, the tmpfs sizes (`/tmp` 256m; only `_diag` 32m was measured) and the 25-second agent call budget are starting points.
 - The mediator does not authenticate the manager; only loopback reachability protects it. Job containers must not reach it (job network rules, #5).
 - Ghost registrations are no longer cleaned up by the manager; cleanup rests on the broker's settlement (#59).
 - Recovery after an agent or host restart can drain a lease with a committed `running` record. A lease with a proven [refused start](#a-refused-start) releases by itself. Leases with uncertain Docker effects stay quarantined. See [Recovery](#recovery-a-lease-stuck-after-a-restart-during-a-job).
