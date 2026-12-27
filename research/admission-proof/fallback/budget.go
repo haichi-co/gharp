@@ -190,9 +190,8 @@ func (c *Controller) state(repo repository) budget.State {
 	return budget.Near
 }
 
-// budgetCycle reads the usage that is due and reconciles GHARP_ROUTE. complete
-// says that repos is the whole list.
-func (c *Controller) budgetCycle(ctx context.Context, repos []repository, complete bool) error {
+// budgetCycle reads the usage that is due and reconciles GHARP_ROUTE.
+func (c *Controller) budgetCycle(ctx context.Context, repos []repository) error {
 	if c.config == nil || !c.config.Budget.Enabled {
 		c.states, c.hosted = nil, nil
 		return c.store.clearBudgetNotices()

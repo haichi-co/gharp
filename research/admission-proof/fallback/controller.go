@@ -237,7 +237,7 @@ func (c *Controller) Cycle(ctx context.Context) error {
 	}
 	problems := []error{unread}
 	// Its own failures are recorded and logged; they stop nothing below.
-	problems = append(problems, c.budgetCycle(ctx, repos, unread == nil))
+	problems = append(problems, c.budgetCycle(ctx, repos))
 	for _, record := range records {
 		if !record.State.active() {
 			continue
