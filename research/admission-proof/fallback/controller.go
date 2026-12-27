@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"gharp.local/admissionproof/budget"
 	"gharp.local/admissionproof/ghapi"
 	"gharp.local/admissionproof/ghrepo"
 	"gharp.local/admissionproof/protocol"
@@ -53,6 +54,9 @@ type Options struct {
 	Now        func() time.Time
 	Logger     *slog.Logger
 	Interval   time.Duration
+	// BudgetTokenFile holds the personal account's token for its usage report.
+	// Without one that account is never read.
+	BudgetTokenFile string
 }
 
 // Controller is the timer. Cycle and Run must not be called concurrently.
@@ -69,6 +73,12 @@ type Controller struct {
 	configErr  string
 	refused    map[string]time.Time
 	said       map[string]bool
+
+	tokenFile string
+	reads     map[string]time.Time    // the last usage read tried, by account
+	states    map[string]budget.State // to act on, by account; nil when off
+	timeouts  map[string]timeout      // by repository, commit and file
+	hosted    map[string]bool         // repositories whose GHARP_ROUTE is known to be "hosted"
 }
 
 // New opens the state file and loads the last settings that were valid.
@@ -82,7 +92,7 @@ func New(o Options) (*Controller, error) {
 	if o.Interval <= 0 {
 		o.Interval = Interval
 	}
-	app, err := ghapi.NewApp(o.Allowlist.AppID, o.Key, o.Transport, o.Now)
+	gh, err := newClient(o)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +102,8 @@ func New(o Options) (*Controller, error) {
 	}
 	c := &Controller{store: store, path: o.ConfigPath, now: o.Now, log: o.Logger, interval: o.Interval,
 		refused: map[string]time.Time{}, said: map[string]bool{},
-		gh: &client{app: app, allowlist: o.Allowlist, now: o.Now, cache: map[string]*cached{}, tokens: map[int64]readToken{}}}
+		tokenFile: o.BudgetTokenFile, reads: map[string]time.Time{}, timeouts: map[string]timeout{},
+		gh: gh}
 	last, err := store.lastConfig()
 	if err != nil {
 		store.Close()
@@ -104,6 +115,18 @@ func New(o Options) (*Controller, error) {
 		}
 	}
 	return c, nil
+}
+
+func newClient(o Options) (*client, error) {
+	app, err := ghapi.NewApp(o.Allowlist.AppID, o.Key, o.Transport, o.Now)
+	if err != nil {
+		return nil, err
+	}
+	now := o.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &client{app: app, allowlist: o.Allowlist, now: now, cache: map[string]*cached{}, tokens: map[int64]readToken{}, scoped: map[string]readToken{}}, nil
 }
 
 func (c *Controller) Close() error { return c.store.Close() }
@@ -213,6 +236,8 @@ func (c *Controller) Cycle(ctx context.Context) error {
 		return err
 	}
 	problems := []error{unread}
+	// Its own failures are recorded and logged; they stop nothing below.
+	problems = append(problems, c.budgetCycle(ctx, repos))
 	for _, record := range records {
 		if !record.State.active() {
 			continue
@@ -332,8 +357,16 @@ func (c *Controller) consider(ctx context.Context, repo repository, rule Rule, r
 			}
 		}
 	}
-	late, err := c.overdue(waiting, rule.Wait)
-	if err != nil || !late || rule.Action == ActionKeep {
+	wait, never := rule.Wait, rule.Action == ActionKeep
+	if c.config.Budget.Enabled {
+		state := c.state(repo)
+		never = never || state == budget.Over
+		if !never && len(waiting) > 0 {
+			wait = c.budgetWait(ctx, repo, r, state)
+		}
+	}
+	late, err := c.overdue(waiting, wait)
+	if err != nil || !late || never {
 		return err
 	}
 	seen, moves, err := c.store.history(repo.identity.RepoID, r.ID, r.Attempt)
@@ -533,7 +566,7 @@ func (c *Controller) advance(ctx context.Context, repo repository, record Record
 		if c.config == nil || c.config.DryRun {
 			return nil
 		}
-		if _, why := eligible(jobs); why == "" && c.config.For(record.Repo).Action != ActionKeep {
+		if _, why := eligible(jobs); why == "" && c.config.For(record.Repo).Action != ActionKeep && !(c.config.Budget.Enabled && c.state(repo) == budget.Over) {
 			return c.cancel(ctx, repo, record, false)
 		}
 		if cancelled {

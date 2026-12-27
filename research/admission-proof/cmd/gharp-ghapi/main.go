@@ -34,6 +34,9 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 	if len(args) > 0 && args[0] == "fallback" {
 		return fallbackCommand(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "budget" {
+		return budgetCommand(ctx, args[1:], os.Stdout)
+	}
 	flags := flag.NewFlagSet("gharp-ghapi", flag.ContinueOnError)
 	flags.SetOutput(logs)
 	allowlistFile := flags.String("allowlist", "", "the broker's allowlist.json (required)")
@@ -42,6 +45,7 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 	keyEnv := flags.String("key-env", "", "App private key variable (default "+ghapi.DefaultKeyEnv+" without -key-file)")
 	fallbackConfig := flags.String("fallback-config", "", "fallback timer config; the timer is off without it")
 	fallbackState := flags.String("fallback-state", "", "fallback timer state file (required with -fallback-config)")
+	budgetToken := flags.String("budget-token-file", "", "the personal account's token for its usage report ([budget]); may be empty")
 	slotURL := flags.String("slot-url", "", "the broker's slot endpoint; registration tokens are refused while the slot is held")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -79,7 +83,7 @@ func run(ctx context.Context, args []string, logs io.Writer) error {
 		return err
 	}
 	if *fallbackConfig != "" {
-		timer, err := fallback.New(fallback.Options{Allowlist: allowlist, Key: key, ConfigPath: *fallbackConfig, StatePath: *fallbackState, Logger: logger})
+		timer, err := fallback.New(fallback.Options{Allowlist: allowlist, Key: key, ConfigPath: *fallbackConfig, StatePath: *fallbackState, Logger: logger, BudgetTokenFile: *budgetToken})
 		if err != nil {
 			// The manager's reads must not depend on the timer.
 			logger.Error("fallback timer is off: it could not start", "error", err)

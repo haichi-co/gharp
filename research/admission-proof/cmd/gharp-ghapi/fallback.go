@@ -68,6 +68,9 @@ func check(out io.Writer, configFile, allowlistFile, repo string) error {
 		return fmt.Errorf("%s: %w", allowlistFile, err)
 	}
 	fmt.Fprintf(out, "%s is valid (dry_run = %v)\n", configFile, config.DryRun)
+	if config.Budget.Enabled {
+		fmt.Fprintln(out, "budget is enabled: the wait values below are not used; the action values are")
+	}
 	for _, warning := range fallback.Warnings(config, allowlist) {
 		fmt.Fprintln(out, "WARNING:", warning)
 	}

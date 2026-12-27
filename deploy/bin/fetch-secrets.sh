@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Write the three secrets from Doppler (project haichi-co, config prd) to
-# root-only files under /etc/gharp/secrets. Values are redirected into files and
+# Write the three secrets, and the optional budget token, from Doppler (project
+# haichi-co, config prd) to root-only files under /etc/gharp/secrets. Values are
 # never printed. Needs the Doppler CLI and DOPPLER_TOKEN in the environment.
 #
 #   read -rs DOPPLER_TOKEN; export DOPPLER_TOKEN
@@ -32,6 +32,14 @@ get() { # DOPPLER_NAME destination
 
 get GHARP_APP_PRIVATE_KEY "$DIR/app.pem"
 get GHARP_WEBHOOK_SECRET  "$DIR/webhook-secret"
+
+# Optional: the personal account's Plan: read token for [budget]. When Doppler
+# has none, an existing file is left as it is.
+if [ -n "$(doppler secrets get GHARP_BUDGET_TOKEN --plain --project "$PROJECT" --config "$CONFIG" 2>/dev/null)" ]; then
+	get GHARP_BUDGET_TOKEN "$DIR/budget-token"
+else
+	echo "skipped: GHARP_BUDGET_TOKEN (optional) is missing or empty in $PROJECT/$CONFIG"
+fi
 
 # manager-secret.env: ADMIN_TOKEN=<value>
 tmp=$(mktemp "$DIR/.fetch.XXXXXX")

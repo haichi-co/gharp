@@ -24,8 +24,9 @@ action = "github"
 # [repos."example-org/example-deploy"]
 # action = "keep"
 
-# The monthly included GitHub Actions amount. Nothing acts on this yet. An
-# older binary rejects the section, so install the new one before adding it.
+# GitHub first, gharp from a share of the monthly included Actions amount. Read
+# "Budget" in docs/runbook.md before enabling: it replaces the wait values above.
+# An older binary rejects the section, so install the new one before adding it.
 # [budget]
 # enabled = false
 # threshold = 75     # percent of the included amount, 1 to 99
