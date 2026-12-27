@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"gharp.local/admissionproof/budget"
 )
 
 // Action is what happens to a run whose job waited too long.
@@ -29,6 +31,9 @@ const (
 	// GitHub itself fails a self-hosted job that is still queued after a day.
 	minWait = time.Minute
 	maxWait = 23 * time.Hour
+
+	// Far above any plan's included amount; a larger one is a typing mistake.
+	maxIncludedUSD = 1_000_000
 )
 
 var (
@@ -45,6 +50,7 @@ type rule struct {
 // Config is a parsed file. Organization and repository keys are lower case.
 type Config struct {
 	DryRun bool
+	Budget budget.Config
 	def    rule
 	orgs   map[string]rule
 	repos  map[string]rule
@@ -69,7 +75,7 @@ func Parse(data []byte) (Config, error) {
 		}
 		return Config{}, err
 	}
-	c := Config{orgs: map[string]rule{}, repos: map[string]rule{}}
+	c := Config{Budget: budget.Defaults(), orgs: map[string]rule{}, repos: map[string]rule{}}
 	// A file with no settings at all is more likely a truncated write than a
 	// wish for the defaults.
 	if len(doc) == 0 {
@@ -90,8 +96,10 @@ func Parse(data []byte) (Config, error) {
 			err = parseTables("orgs", doc[key], orgKey, c.orgs)
 		case "repos":
 			err = parseTables("repos", doc[key], repoKey, c.repos)
+		case "budget":
+			err = parseBudget(doc[key], &c.Budget)
 		default:
-			err = fmt.Errorf("unknown key %q (known: dry_run, default, orgs, repos)", key)
+			err = fmt.Errorf("unknown key %q (known: dry_run, default, orgs, repos, budget)", key)
 		}
 		if err != nil {
 			return Config{}, err
@@ -130,12 +138,12 @@ func parseRule(where string, value any) (rule, error) {
 		return r, fmt.Errorf("%s must be a table", where)
 	}
 	for _, key := range slices.Sorted(maps.Keys(table)) {
-		text, isText := table[key].(string)
+		text, _ := table[key].(string)
 		switch key {
 		case "wait":
-			d, err := time.ParseDuration(text)
-			if !isText || err != nil || d < minWait || d > maxWait {
-				return r, fmt.Errorf("%s.wait must be a duration from %s to %s, such as \"45m\" or \"2h\"", where, short(minWait), short(maxWait))
+			d, err := parseWait(where, table[key])
+			if err != nil {
+				return r, err
 			}
 			r.wait = d
 		case "action":
@@ -150,6 +158,95 @@ func parseRule(where string, value any) (rule, error) {
 		}
 	}
 	return r, nil
+}
+
+func parseBudget(value any, into *budget.Config) error {
+	table, ok := value.(map[string]any)
+	if !ok {
+		return errors.New("budget must be a table")
+	}
+	for _, key := range slices.Sorted(maps.Keys(table)) {
+		var err error
+		switch key {
+		case "enabled":
+			if into.Enabled, ok = table[key].(bool); !ok {
+				err = errors.New("budget.enabled must be true or false")
+			}
+		case "threshold":
+			percent, isInt := table[key].(int64)
+			if !isInt || percent < 1 || percent > 99 {
+				err = errors.New("budget.threshold must be a whole percentage from 1 to 99")
+			}
+			into.Threshold = int(percent)
+		case "wait":
+			into.Wait, err = parseWait("budget", table[key])
+		case "included_usd":
+			into.IncludedUSD, err = parseUSD("budget", table[key])
+		case "accounts":
+			err = parseAccounts(table[key], into.Accounts)
+		default:
+			err = fmt.Errorf("unknown key %q in budget (known: enabled, threshold, wait, included_usd, accounts)", key)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseAccounts(value any, into map[string]float64) error {
+	tables, ok := value.(map[string]any)
+	if !ok {
+		return errors.New("budget.accounts must be tables such as [budget.accounts.\"name\"]")
+	}
+	seen := map[string]bool{}
+	for _, key := range slices.Sorted(maps.Keys(tables)) {
+		where := fmt.Sprintf("budget.accounts.%q", key)
+		if !orgKey.MatchString(key) {
+			return fmt.Errorf("%s is not a valid name", where)
+		}
+		lower := strings.ToLower(key)
+		if seen[lower] {
+			return fmt.Errorf("%s is listed twice (names ignore letter case)", where)
+		}
+		seen[lower] = true
+		table, ok := tables[key].(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s must be a table", where)
+		}
+		for _, field := range slices.Sorted(maps.Keys(table)) {
+			if field != "included_usd" {
+				return fmt.Errorf("unknown key %q in %s (known: included_usd)", field, where)
+			}
+			usd, err := parseUSD(where, table[field])
+			if err != nil {
+				return err
+			}
+			into[lower] = usd
+		}
+	}
+	return nil
+}
+
+func parseUSD(where string, value any) (float64, error) {
+	usd, ok := value.(float64)
+	if whole, isInt := value.(int64); isInt {
+		usd, ok = float64(whole), true
+	}
+	// Written so that nan fails too.
+	if !ok || !(usd >= 0.01 && usd <= maxIncludedUSD) {
+		return 0, fmt.Errorf("%s.included_usd must be an amount in dollars from 0.01 to %d, such as 12", where, maxIncludedUSD)
+	}
+	return usd, nil
+}
+
+func parseWait(where string, value any) (time.Duration, error) {
+	text, isText := value.(string)
+	d, err := time.ParseDuration(text)
+	if !isText || err != nil || d < minWait || d > maxWait {
+		return 0, fmt.Errorf("%s.wait must be a duration from %s to %s, such as \"45m\" or \"2h\"", where, short(minWait), short(maxWait))
+	}
+	return d, nil
 }
 
 // For returns the rule for "owner/name": repository, then organization, then
