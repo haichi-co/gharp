@@ -51,6 +51,8 @@ type fake struct {
 	// owner is the type of the account "acme", and repoOwner, when set, what
 	// its repositories say instead.
 	owner, repoOwner string
+	// The budget feature's side of GitHub; see budget_test.go.
+	budget fakeBudget
 }
 
 type fakeRepo struct {
@@ -65,6 +67,8 @@ type fakeRun struct {
 	created  time.Time
 	attempts []*fakeAttempt
 	slow     bool // a cancel does not complete by itself
+	path     string
+	sha      string
 }
 
 type fakeAttempt struct {
@@ -165,6 +169,9 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 	if f.onFetch != nil {
 		f.onFetch(path)
 	}
+	if f.budget.serve(f, w, req) {
+		return
+	}
 	send := func(status int, v any) {
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(v)
@@ -175,7 +182,7 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 		return
 	case path == "/app/installations":
 		all := append(append([]any{}, f.strangers...), []any{map[string]any{"id": 5, "app_id": 1, "account": map[string]any{"login": "acme", "id": 9, "type": f.owner},
-			"suspended_at": nil, "permissions": map[string]string{"actions": f.write}}}...)
+			"suspended_at": nil, "permissions": f.budget.permissions(f.write)}}...)
 		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
 		first := min(max(page-1, 0)*pageSize, len(all))
 		send(200, all[first:min(first+pageSize, len(all))])
@@ -277,7 +284,7 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 func (f *fake) runJSON(r *fakeRun) map[string]any {
 	a := r.latest()
 	return map[string]any{"id": r.id, "run_attempt": len(r.attempts), "status": a.status, "conclusion": a.conclusion,
-		"created_at": r.created, "triggering_actor": map[string]string{"login": a.actor}}
+		"created_at": r.created, "path": r.path, "head_sha": r.sha, "triggering_actor": map[string]string{"login": a.actor}}
 }
 
 type harness struct {
@@ -296,9 +303,11 @@ func newHarness(t *testing.T, config string) *harness {
 }
 
 func newOwnerHarness(t *testing.T, config, owner string, allowlist ghrepo.Allowlist) *harness {
-	h := &harness{t: t, dir: t.TempDir(), config: config, allowlist: allowlist, fake: &fake{t: t, owner: owner, now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), write: "write",
+	dir := t.TempDir()
+	h := &harness{t: t, dir: dir, config: config, allowlist: allowlist, fake: &fake{t: t, owner: owner, now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), write: "write",
 		repos: []fakeRepo{{1, "acme/app", true}, {2, "acme/open", false}, {3, "acme/unlisted", true}},
 		runs:  map[int64]*fakeRun{}, fail: map[string]int{}, lose: map[string]bool{}}}
+	h.fake.budget = newFakeBudget()
 	h.save(config)
 	h.restart()
 	t.Cleanup(func() { h.c.Close() })
@@ -326,6 +335,8 @@ func (h *harness) restart() {
 		Transport:  h.fake,
 		Now:        func() time.Time { return h.now },
 		Logger:     slog.New(slog.NewTextHandler(&h.logs, nil)),
+
+		BudgetTokenFile: filepath.Join(h.dir, "budget-token"),
 	})
 	if err != nil {
 		h.t.Fatal(err)

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite" // the driver the broker's stores use
+
+	"gharp.local/admissionproof/budget"
 )
 
 // State is where one run attempt stands. A row is written before the request
@@ -53,7 +55,9 @@ CREATE TABLE IF NOT EXISTS runs (repo_id INTEGER, run_id INTEGER, attempt INTEGE
   jobs TEXT, rerun INTEGER, tries INTEGER, note TEXT, updated INTEGER, PRIMARY KEY (repo_id, run_id, attempt));
 CREATE TABLE IF NOT EXISTS held (job_id INTEGER PRIMARY KEY, queued_at INTEGER, seen INTEGER);
 CREATE TABLE IF NOT EXISTS notices (repo TEXT PRIMARY KEY, message TEXT, at INTEGER);
-CREATE TABLE IF NOT EXISTS config (one INTEGER PRIMARY KEY CHECK (one = 1), content BLOB);`
+CREATE TABLE IF NOT EXISTS config (one INTEGER PRIMARY KEY CHECK (one = 1), content BLOB);
+CREATE TABLE IF NOT EXISTS budget (account TEXT PRIMARY KEY, record TEXT);
+CREATE TABLE IF NOT EXISTS routes (repo TEXT PRIMARY KEY, current TEXT, wanted TEXT, seen INTEGER);`
 
 // OpenStore opens or creates the file.
 func OpenStore(path string) (*Store, error) {
@@ -199,5 +203,41 @@ func (s *Store) lastConfig() ([]byte, error) {
 
 func (s *Store) saveConfig(content []byte) error {
 	_, err := s.db.Exec(`INSERT OR REPLACE INTO config VALUES (1, ?)`, content)
+	return err
+}
+
+// budgetRecord is what is kept of one account; the zero value if nothing is.
+func (s *Store) budgetRecord(account string) (budget.Record, error) {
+	var text string
+	var record budget.Record
+	err := s.db.QueryRow(`SELECT record FROM budget WHERE account=?`, account).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return record, nil
+	}
+	if err != nil {
+		return record, err
+	}
+	return record, json.Unmarshal([]byte(text), &record)
+}
+
+func (s *Store) saveBudgetRecord(account string, record budget.Record) error {
+	text, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR REPLACE INTO budget VALUES (?,?)`, account, string(text))
+	return err
+}
+
+// saveRoute notes GHARP_ROUTE as last seen; "" means the variable is unset.
+func (s *Store) saveRoute(repo, current, wanted string, now time.Time) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO routes VALUES (?,?,?,?)`, repo, current, wanted, now.Unix())
+	return err
+}
+
+// clearBudgetNotices forgets the problems of the budget feature: their names,
+// unlike a repository's, contain a space.
+func (s *Store) clearBudgetNotices() error {
+	_, err := s.db.Exec(`DELETE FROM notices WHERE instr(repo,' ')>0`)
 	return err
 }

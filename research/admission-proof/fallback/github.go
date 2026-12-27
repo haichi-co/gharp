@@ -34,6 +34,15 @@ var (
 type repository struct {
 	identity proof.Identity
 	canWrite bool // the installation has accepted actions: write
+	// granted is what the installation has accepted, by permission name.
+	granted map[string]string
+}
+
+// may reports whether the installation has accepted the permission at least at
+// the level.
+func (r repository) may(permission, level string) bool {
+	got := r.granted[permission]
+	return got == "write" || got == level
 }
 
 type run struct {
@@ -42,6 +51,8 @@ type run struct {
 	Status          string    `json:"status"`
 	Conclusion      string    `json:"conclusion"`
 	CreatedAt       time.Time `json:"created_at"`
+	Path            string    `json:"path"` // of the workflow file
+	HeadSHA         string    `json:"head_sha"`
 	TriggeringActor struct {
 		Login string `json:"login"`
 	} `json:"triggering_actor"`
@@ -75,6 +86,7 @@ type client struct {
 
 	cache      map[string]*cached
 	tokens     map[int64]readToken
+	scoped     map[string]readToken // one repository, one permission, read
 	bot        string
 	repos      []repository
 	discovered time.Time
@@ -87,6 +99,18 @@ func limited(resp ghapi.Response) bool {
 // get fetches one document, reusing the last answer when GitHub says it has not
 // changed (which does not count against the rate limit).
 func (c *client) get(ctx context.Context, path, bearer string, dst any) error {
+	status, body, err := c.fetch(ctx, path, bearer)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK || json.Unmarshal(body, dst) != nil {
+		return errGitHub
+	}
+	return nil
+}
+
+// fetch is get without the demand that the document exists: a 304 reads as 200.
+func (c *client) fetch(ctx context.Context, path, bearer string) (int, []byte, error) {
 	old := c.cache[path]
 	etag := ""
 	if old != nil {
@@ -94,25 +118,20 @@ func (c *client) get(ctx context.Context, path, bearer string, dst any) error {
 	}
 	resp, err := c.app.Read(ctx, path, bearer, etag)
 	if err != nil {
-		return errGitHub
+		return 0, nil, errGitHub
 	}
 	switch {
 	case resp.Status == http.StatusNotModified && old != nil:
 		old.used = true
-		resp.Body = old.body
+		resp.Status, resp.Body = http.StatusOK, old.body
 	case resp.Status == http.StatusOK:
 		if resp.ETag != "" {
 			c.cache[path] = &cached{resp.ETag, resp.Body, true}
 		}
 	case limited(resp):
-		return errLimited
-	default:
-		return errGitHub
+		return 0, nil, errLimited
 	}
-	if json.Unmarshal(resp.Body, dst) != nil {
-		return errGitHub
-	}
-	return nil
+	return resp.Status, resp.Body, nil
 }
 
 // trim drops answers that the last cycle did not ask for.
@@ -195,7 +214,7 @@ func (c *client) repositories(ctx context.Context) ([]repository, error) {
 			if in.AppID != c.allowlist.AppID || in.SuspendedAt != nil || !c.allowlist.AllowsOwner(in.Account.Login, in.Account.ID, in.Account.Type) {
 				continue
 			}
-			found, err := c.installationRepositories(ctx, in.ID, in.Account.ID, in.Account.Type, in.Permissions["actions"] == "write", policy)
+			found, err := c.installationRepositories(ctx, in.ID, in.Account.ID, in.Account.Type, in.Permissions, policy)
 			if errors.Is(err, errLimited) {
 				return nil, err
 			}
@@ -221,7 +240,7 @@ func (c *client) repositories(ctx context.Context) ([]repository, error) {
 	return out, errors.Join(partial...)
 }
 
-func (c *client) installationRepositories(ctx context.Context, installation, account int64, accountType string, canWrite bool, policy protocol.RepoPolicy) ([]repository, error) {
+func (c *client) installationRepositories(ctx context.Context, installation, account int64, accountType string, granted map[string]string, policy protocol.RepoPolicy) ([]repository, error) {
 	token, err := c.token(ctx, installation)
 	if err != nil {
 		return nil, err
@@ -246,7 +265,7 @@ func (c *client) installationRepositories(ctx context.Context, installation, acc
 		for _, r := range list.Repositories {
 			id := proof.Identity{OrgID: r.Owner.ID, RepoID: r.ID, InstallationID: installation, FullName: r.FullName, Personal: accountType == "User"}
 			if r.Private && r.Visibility == "private" && r.Owner.ID == account && r.Owner.Type == accountType && policy.Allows(id) {
-				out = append(out, repository{id, canWrite})
+				out = append(out, repository{id, granted["actions"] == "write", granted})
 			}
 		}
 		if len(list.Repositories) < pageSize {

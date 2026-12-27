@@ -282,6 +282,20 @@ func TestFallbackExampleIsSafe(t *testing.T) {
 	}
 }
 
+// The unit passes the budget token, and starts while the owner has not made it.
+func TestBudgetTokenIsOptional(t *testing.T) {
+	unit := read(t, "systemd/gharp-ghapi.service")
+	for _, want := range []string{
+		"\nLoadCredential=budget-token:/etc/gharp/secrets/budget-token\n",
+		"\nSetCredential=budget-token:\\n\n",
+		" -budget-token-file %d/budget-token\n",
+	} {
+		if !strings.Contains(strings.ReplaceAll(unit, "\r\n", "\n"), want) {
+			t.Errorf("gharp-ghapi.service lacks %q", want)
+		}
+	}
+}
+
 // The published pilot image (run 51290603636) is pinned in all three templates.
 func TestTemplatesPinThePublishedRunnerImage(t *testing.T) {
 	const published = "ghcr.io/haichi-co/gharp-runner@sha256:cd963d2f2f418a0e7197e363702647bdf47662b4c6c627b00aab28fa2b242bd3"

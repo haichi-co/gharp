@@ -1,6 +1,7 @@
 # GitHub API mediator: the only holder of the App key for the manager's reads.
 # It also runs the fallback timer, whose only writes are cancelling and re-running
-# an overdue run (/etc/gharp/fallback.toml); no HTTP route reaches them.
+# an overdue run and, with [budget] enabled, setting the repository variable
+# GHARP_ROUTE (/etc/gharp/fallback.toml); no HTTP route reaches them.
 # Read-only fence: forwards reads for allowlisted repositories, refuses deletes.
 # It reads the broker's own allowlist.json once at start (#60): one edit, then
 # restart gharp-broker and gharp-ghapi.
@@ -18,7 +19,11 @@ User=gharp-ghapi
 Group=gharp-ghapi
 # %d is this unit's credentials directory; the key is copied there as 0400.
 LoadCredential=app.pem:/etc/gharp/secrets/app.pem
-ExecStart=/opt/gharp/bin/gharp-ghapi -allowlist /etc/gharp/allowlist.json -listen 127.0.0.1:8081 -slot-url http://127.0.0.1:8446/slot -key-file %d/app.pem -fallback-config /etc/gharp/fallback.toml -fallback-state /var/lib/gharp-ghapi/fallback.db
+# The personal account's usage token ([budget]). While the owner has not created
+# the file, SetCredential stands in with an empty value and the unit still starts.
+LoadCredential=budget-token:/etc/gharp/secrets/budget-token
+SetCredential=budget-token:\n
+ExecStart=/opt/gharp/bin/gharp-ghapi -allowlist /etc/gharp/allowlist.json -listen 127.0.0.1:8081 -slot-url http://127.0.0.1:8446/slot -key-file %d/app.pem -fallback-config /etc/gharp/fallback.toml -fallback-state /var/lib/gharp-ghapi/fallback.db -budget-token-file %d/budget-token
 StateDirectory=gharp-ghapi
 StateDirectoryMode=0700
 Restart=on-failure
