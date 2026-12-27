@@ -23,3 +23,14 @@ action = "github"
 # Use "keep" for deploy and publish workflows that must never be interrupted:
 # [repos."example-org/example-deploy"]
 # action = "keep"
+
+# The monthly included GitHub Actions amount. Nothing acts on this yet. An
+# older binary rejects the section, so install the new one before adding it.
+# [budget]
+# enabled = false
+# threshold = 75     # percent of the included amount, 1 to 99
+# wait = "10m"       # how long a job waits from the threshold up
+# included_usd = 12  # dollars a month
+#
+# [budget.accounts."example-org"]
+# included_usd = 18
