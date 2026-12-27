@@ -251,6 +251,16 @@ Expect four `active`, listeners only on `127.0.0.1` (the manager's `:9000` is re
 
 After a job, the lease slot is not free at once: the broker deletes the lease's own runner if GitHub still lists it, then needs it absent for a continuous 2-minute grace before it retires the lease. A GitHub error or a runner found listed again restarts that grace. A second job therefore starts at the earliest about 2 minutes after the first one's container is gone, with no broker restart. A failed registration-token request frees the slot by itself (#71).
 
+## Current status
+
+```sh
+ssh <operator>@<host> gharp-status
+```
+
+Prints once: the state (`IDLE`, `STARTING`, `RUNNING`, `SETTLING`, `BUSY` or `UNKNOWN`), the running job with its link and time, and the gharp jobs waiting in the repositories the manager knows. It writes no file; redirect the output to keep it. It reads the slot, the job containers, the manager's database (read-only) and GitHub with the operator's `gh` sign-in, and needs passwordless `sudo` to the `gharp-manager` and `gharp-pilot` accounts. A repository that sign-in cannot see is named, and only the manager's records are used for it. Exit status 1 means something could not be read.
+
+Install or update: `sudo install -m 0755 -o root -g root deploy/bin/gharp-status /usr/local/bin/gharp-status`. To remove it, delete that file.
+
 ## Queued jobs and the one slot
 
 The manager frees its slot as soon as a job completes; the broker holds its lease until settlement ends, at least 2 minutes later. Two things keep waiting jobs safe in that gap (issue #106).
