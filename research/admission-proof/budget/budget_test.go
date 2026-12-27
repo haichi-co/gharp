@@ -145,7 +145,7 @@ func TestAdvance(t *testing.T) {
 		"first read":                {Record{}, read("2030-03", Under), now, Under, Under},
 		"never read":                {Record{}, nil, now, "", Near},
 		"moves up":                  {record(Under, time.Hour), read("2030-03", Over), now, Over, Over},
-		"never down":                {record(Over, time.Hour), read("2030-03", Under), now, Over, Over},
+		"latest read wins":          {record(Over, time.Hour), read("2030-03", Under), now, Under, Under},
 		"failure keeps":             {record(Under, time.Hour), nil, now, Under, Under},
 		"not yet stale":             {record(Under, 24*time.Hour-time.Second), nil, now, Under, Under},
 		"stale":                     {record(Under, 24*time.Hour), nil, now, Under, Near},
@@ -164,6 +164,20 @@ func TestAdvance(t *testing.T) {
 		if test.reading == nil && next.Month == test.previous.Month && next != test.previous {
 			t.Errorf("%s: a failure changed the record: %+v", name, next)
 		}
+	}
+}
+
+func TestRaisedAllowanceTakesEffect(t *testing.T) {
+	config := Defaults()
+	before := config.Reading("example-org", "2030-03", 13)
+	record, act := Advance(Record{}, &before, now)
+	if act != Over {
+		t.Fatalf("13 of 12: %q", act)
+	}
+	config.IncludedUSD = 18
+	after := config.Reading("example-org", "2030-03", 13)
+	if record, act = Advance(record, &after, now.Add(time.Hour)); record.State != Under || act != Under {
+		t.Errorf("13 of 18: stored %q, act %q", record.State, act)
 	}
 }
 

@@ -80,7 +80,7 @@ func Month(t time.Time) string { return t.UTC().Format("2006-01") }
 // never read. State, Used and Included mean nothing while ReadAt is zero.
 type Record struct {
 	Month    string    `json:"month"`
-	State    State     `json:"state"` // the highest read this month
+	State    State     `json:"state"` // as last read
 	Used     float64   `json:"used"`  // as last read
 	Included float64   `json:"included"`
 	ReadAt   time.Time `json:"read_at"` // the last successful read
@@ -89,8 +89,9 @@ type Record struct {
 var rank = map[State]int{Under: 1, Near: 2, Over: 3}
 
 // Advance folds one read into the record and returns the state to act on. A
-// nil reading is a failed read. The state only moves up within a month. Without
-// a successful read this month, or with one older than 24 hours, the state to
+// nil reading is a failed read, which changes nothing within a month. Every
+// successful read sets the state, so a corrected allowance or threshold takes
+// effect at once. Without a successful read this month, or with one older than 24 hours, the state to
 // act on is at least near; that assumption is not stored.
 func Advance(previous Record, reading *Reading, now time.Time) (Record, State) {
 	month := Month(now)
@@ -100,9 +101,7 @@ func Advance(previous Record, reading *Reading, now time.Time) (Record, State) {
 	}
 	// A report of another month says nothing about this one.
 	if reading != nil && reading.Month == month {
-		if rank[reading.State] > rank[next.State] {
-			next.State = reading.State
-		}
+		next.State = reading.State
 		next.Used, next.Included, next.ReadAt = reading.Used, reading.Included, now.UTC()
 	}
 	act := next.State
