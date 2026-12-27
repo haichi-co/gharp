@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Print what gharp is doing right now, once, and exit. Read-only.
+
+Run on the gharp host as a sudo-capable operator whose `gh` is signed in.
+Writes no file. Exit status: 0 complete, 1 something could not be checked.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+SLOT_URL = "http://127.0.0.1:8446/slot"
+MANAGER_DB = "/var/lib/gharp-manager/gharp.db"
+DOCKER = "/opt/gharp-pilot/29.10.1/bin/docker"
+DOCKER_HOST = "unix:///run/user/995/docker.sock"
+PREFIX = "gharp-pilot-"
+LABELS = {"self-hosted", "linux", "ubuntu", "gharp", "trusted"}
+
+# Runs as gharp-manager so that SQLite never creates a file under another owner.
+# Without a -wal file the database is closed, and immutable creates nothing.
+READ_DB = """
+import json, os, sqlite3, sys
+path = sys.argv[1]
+mode = "mode=ro" if os.path.exists(path + "-wal") else "mode=ro&immutable=1"
+db = sqlite3.connect("file:%s?%s" % (path, mode), uri=True, timeout=5)
+db.row_factory = sqlite3.Row
+def rows(sql): return [dict(r) for r in db.execute(sql)]
+print(json.dumps({
+    "repos": [r["repo"] for r in rows(
+        "select repo from installation_repos union select repo from runners where status != 'finished'")],
+    "jobs": rows("select id, repo, job_name, workflow_name, run_id, status, runner_name, "
+                 "updated_at from jobs where status != 'completed'"),
+    "runners": rows("select runner_name, repo, status from runners where status != 'finished'"),
+}))
+"""
+
+
+class Unreachable(Exception):
+    pass
+
+
+class NoAccess(Exception):
+    pass
+
+
+def run(args, env=None):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, env=env, cwd="/")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unreachable(type(e).__name__) from None
+    if p.returncode:
+        lines = p.stderr.strip().splitlines()
+        raise Unreachable(lines[-1] if lines else "exit %d" % p.returncode)
+    return p.stdout
+
+
+def read_slot():
+    try:
+        with urllib.request.urlopen(SLOT_URL, timeout=5) as r:
+            answer = r.read(16).decode().strip()
+    except (OSError, ValueError) as e:
+        raise Unreachable(str(e)) from None
+    if answer not in ("held", "free"):
+        raise Unreachable("unexpected answer")
+    return answer
+
+
+def read_containers():
+    out = run(["sudo", "-n", "-u", "gharp-pilot", DOCKER, "--host", DOCKER_HOST,
+               "ps", "--format", "{{.Names}}"])
+    return [n for n in out.split() if n.startswith(PREFIX)]
+
+
+def read_db():
+    return json.loads(run(["sudo", "-n", "-u", "gharp-manager", "python3", "-I", "-B",
+                           "-c", READ_DB, MANAGER_DB]))
+
+
+def github(path):
+    env = dict(os.environ, GH_NO_UPDATE_NOTIFIER="1", GH_PROMPT_DISABLED="1",
+               GH_TELEMETRY="false", DO_NOT_TRACK="1")
+    try:
+        return json.loads(run(["gh", "api", path], env=env))
+    except Unreachable as e:
+        if "HTTP 404" in str(e):
+            raise NoAccess(path) from None
+        raise
+
+
+def is_gharp_job(labels):
+    have = {label.lower() for label in labels}
+    return (have <= LABELS and bool(have & {"linux", "ubuntu"})
+            and bool(have & {"self-hosted", "gharp"}))
+
+
+def repo_jobs(repo):
+    """Unfinished jobs of one repository that are gharp's."""
+    runs = {}
+    for status in ("in_progress", "queued"):
+        for r in github("repos/%s/actions/runs?status=%s&per_page=100" % (repo, status))["workflow_runs"]:
+            runs[r["id"]] = r
+    jobs = []
+    for run_id in runs:
+        for j in github("repos/%s/actions/runs/%d/jobs?per_page=100" % (repo, run_id))["jobs"]:
+            running = j["status"] == "in_progress" and (j.get("runner_name") or "").startswith(PREFIX)
+            if running or j["status"] == "queued" and is_gharp_job(j["labels"]):
+                jobs.append({"repo": repo, "workflow": j.get("workflow_name") or "",
+                             "job": j["name"], "url": j["html_url"], "running": running,
+                             "runner": j.get("runner_name") or "",
+                             "since": j.get("started_at") if running else j.get("created_at")})
+    return jobs
+
+
+def read_github(repos):
+    """Returns (jobs, repositories without access, first other error)."""
+    def one(repo):
+        try:
+            return repo, repo_jobs(repo), None
+        except (NoAccess, Unreachable, KeyError, ValueError) as e:
+            return repo, [], e
+
+    jobs, hidden, error = [], [], None
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for repo, found, problem in pool.map(one, sorted(repos)):
+            jobs += found
+            if isinstance(problem, NoAccess):
+                hidden.append(repo)
+            elif problem is not None:
+                error = error or str(problem) or type(problem).__name__
+    return jobs, hidden, error
+
+
+def recorded_jobs(db, hidden):
+    """The manager's records, for repositories GitHub does not show us."""
+    jobs = []
+    for j in db["jobs"]:
+        if j["repo"] not in hidden:
+            continue
+        running = j["status"] == "in_progress" and j["runner_name"].startswith(PREFIX)
+        jobs.append({"repo": j["repo"], "workflow": j["workflow_name"], "job": j["job_name"],
+                     "url": "https://github.com/%s/actions/runs/%d/job/%d" % (j["repo"], j["run_id"], j["id"]),
+                     "running": running, "runner": j["runner_name"],
+                     "since": j["updated_at"].replace(" ", "T") + "Z", "recorded": True})
+    return jobs
+
+
+def age(since, now):
+    try:
+        then = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        seconds = max(0, int((now - then).total_seconds()))
+    except (AttributeError, TypeError, ValueError):
+        return "unknown time"
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return "%dh %02dm" % (hours, minutes)
+    return "%dm %02ds" % (minutes, seconds) if minutes else "%ds" % seconds
+
+
+def describe(job, verb, now):
+    name = " / ".join(x for x in (job["workflow"], job["job"]) if x)
+    note = "  (from gharp's records, not checked on GitHub)" if job.get("recorded") else ""
+    return ["  %s  %s" % (job["repo"], name), "  %s %s%s" % (verb, age(job["since"], now), note),
+            "  %s" % job["url"]]
+
+
+def report(state, now):
+    """Turns what was read into (text, exit status). A value of None means not read."""
+    slot, containers, db = state["slot"], state["containers"], state["db"]
+    jobs, hidden, errors = state["jobs"], state["hidden"], state["errors"]
+    running = [j for j in jobs if j["running"]]
+    waiting = sorted((j for j in jobs if not j["running"]), key=lambda j: j["since"] or "")
+    starting = db is not None and any(r["status"] == "starting" for r in db["runners"])
+
+    body = []
+    if running:
+        headline = "RUNNING"
+        for j in running:
+            body += describe(j, "running for", now) + ["  runner %s" % j["runner"]]
+    elif containers:
+        headline = "BUSY: a runner is up, but its job could not be identified"
+        body = ["  runner %s" % name for name in containers]
+    elif containers is None or slot is None:
+        headline = "UNKNOWN: the server could not be fully read"
+    elif slot == "held" and starting:
+        headline = "STARTING: a runner is being launched"
+    elif slot == "held":
+        headline = "SETTLING: no job is running; the slot frees about 2 minutes after the last one"
+    elif errors.get("GitHub") or db is None:
+        headline = "UNKNOWN: the slot is free, but the jobs could not be checked"
+    else:
+        headline = "IDLE: no job is running"
+
+    lines = [headline] + body + [""]
+    complete = not errors
+    if waiting:
+        lines.append("Waiting (%d):" % len(waiting))
+        for j in waiting:
+            lines += describe(j, "queued for", now)
+    elif db is None or errors.get("GitHub"):
+        lines.append("Waiting: unknown")
+    else:
+        lines.append("Waiting: nothing" + (" seen" if hidden else ""))
+
+    lines.append("")
+    lines.append("slot %s" % (slot or "unknown"))
+    if hidden:
+        lines.append("No GitHub access to: %s (only gharp's records used)" % ", ".join(hidden))
+    for source, error in errors.items():
+        lines.append("Could not read %s: %s" % (source, error))
+    return "\n".join(lines) + "\n", 0 if complete else 1
+
+
+def collect():
+    errors = {}
+
+    def attempt(source, read):
+        try:
+            return read()
+        except (Unreachable, ValueError) as e:
+            errors[source] = str(e)
+            return None
+
+    slot = attempt("the slot", read_slot)
+    containers = attempt("the job containers", read_containers)
+    db = attempt("gharp's records", read_db)
+    jobs, hidden = [], []
+    if db is not None:
+        jobs, hidden, error = read_github(db["repos"])
+        if error:
+            errors["GitHub"] = error
+        jobs += recorded_jobs(db, set(hidden))
+    return {"slot": slot, "containers": containers, "db": db, "jobs": jobs,
+            "hidden": hidden, "errors": errors}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        print(__doc__.strip())
+        sys.exit(0 if sys.argv[1] in ("-h", "--help") else 2)
+    text, status = report(collect(), datetime.now(timezone.utc))
+    sys.stdout.write(text)
+    sys.exit(status)

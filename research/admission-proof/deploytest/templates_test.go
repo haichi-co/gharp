@@ -253,7 +253,7 @@ func TestDeploymentScriptsExecutable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no Unix executable mode")
 	}
-	for _, name := range []string{"extract-manager.sh", "fetch-secrets.sh", "gen-tls.sh", "gen-unregistered-pem.sh", "seed-manager.py"} {
+	for _, name := range []string{"extract-manager.sh", "fetch-secrets.sh", "gen-tls.sh", "gen-unregistered-pem.sh", "seed-manager.py", "gharp-status"} {
 		info, err := os.Stat(filepath.Join(deployDir, "bin", name))
 		if err != nil {
 			t.Fatal(err)

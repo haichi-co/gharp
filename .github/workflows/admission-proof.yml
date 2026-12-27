@@ -55,6 +55,8 @@ jobs:
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C research/admission-proof build -o "$RUNNER_TEMP/gharp-agent-linux-arm64" ./cmd/gharp-agent
       - name: Pinned upstream integration and race checks
         run: python3 research/admission-proof/upstream/run.py --race
+      - name: Status command tests
+        run: python3 -B -m unittest discover -s deploy/tests -v
       - name: Check the job runtime's egress rules and units
         run: |
           command -v nft >/dev/null || sudo apt-get install -y nftables
