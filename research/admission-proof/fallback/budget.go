@@ -194,11 +194,11 @@ func (c *Controller) state(repo repository) budget.State {
 // says that repos is the whole list.
 func (c *Controller) budgetCycle(ctx context.Context, repos []repository, complete bool) error {
 	if c.config == nil || !c.config.Budget.Enabled {
-		c.states = nil
+		c.states, c.hosted = nil, nil
 		return c.store.clearBudgetNotices()
 	}
 	states := map[string]budget.State{}
-	c.states = states
+	c.states, c.hosted = states, map[string]bool{}
 	var failed []error
 	for _, a := range accounts(repos) {
 		record, err := c.store.budgetRecord(a.key)
@@ -250,6 +250,7 @@ func (c *Controller) reconcile(ctx context.Context, repo repository, want string
 		return err
 	}
 	if exists && current == want {
+		c.hosted[name] = want == "hosted"
 		return c.store.clearNotice(notice, "")
 	}
 	if c.config.DryRun {
@@ -271,6 +272,7 @@ func (c *Controller) reconcile(ctx context.Context, repo repository, want string
 	case err == nil && (resp.Status == http.StatusCreated || resp.Status == http.StatusNoContent):
 		c.log.Info("budget: GHARP_ROUTE set", "repo", name, "from", shown(current, exists), "to", want)
 		delete(c.refused, notice)
+		c.hosted[name] = want == "hosted"
 		if err = c.store.saveRoute(name, want, want, c.now()); err != nil {
 			return err
 		}
@@ -285,13 +287,15 @@ func (c *Controller) reconcile(ctx context.Context, repo repository, want string
 }
 
 // budgetWait is how long a run's job may wait while the account is under or
-// near: the workflow's own GHARP_TIMEOUT, else nothing under and the
-// configured wait near.
+// near: the workflow's own GHARP_TIMEOUT, else the configured wait. It is
+// nothing only when the account is under and the repository's GHARP_ROUTE is
+// known to send new runs to GitHub; without that, the default runs-on line puts
+// every job on gharp, and moving each at once would cancel every run.
 func (c *Controller) budgetWait(ctx context.Context, repo repository, r run, state budget.State) time.Duration {
 	if own := c.workflowTimeout(ctx, repo, r); own.set {
 		return time.Duration(own.minutes) * time.Minute
 	}
-	if state == budget.Under {
+	if state == budget.Under && c.hosted[repo.identity.FullName] {
 		return 0
 	}
 	return c.config.Budget.Wait

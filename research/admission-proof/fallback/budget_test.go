@@ -354,6 +354,9 @@ func TestMissingPermissionStopsOnlyItsFeature(t *testing.T) {
 			h := newHarness(t, budgetOn)
 			h.fake.budget.granted["actions_variables"] = level
 			h.workflowRun(1, "")
+			h.cycle(0)
+			h.expect("", "") // no "hosted" to rely on: not moved at once
+			h.cycle(10 * time.Minute)
 			h.settle()
 			h.writes()
 			h.expect("cancel 1, rerun 1", "1/1 moved")

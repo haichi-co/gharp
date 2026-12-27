@@ -392,7 +392,7 @@ With `[budget] enabled = true` the same timer reads, at most hourly (and at once
 
 | Usage | State | `GHARP_ROUTE` | A job waiting for gharp |
 | --- | --- | --- | --- |
-| under the threshold (75%) | `under` | `hosted` | moves at the next look |
+| under the threshold (75%) | `under` | `hosted` | moves at the next look (after `budget.wait` while `GHARP_ROUTE` is not known to be `hosted`) |
 | from the threshold | `near` | `self` | moves after `budget.wait` (10 minutes) |
 | the included amount or more | `over` | `self` | never moves |
 

@@ -78,6 +78,7 @@ type Controller struct {
 	reads     map[string]time.Time    // the last usage read tried, by account
 	states    map[string]budget.State // to act on, by account; nil when off
 	timeouts  map[string]timeout      // by repository, commit and file
+	hosted    map[string]bool         // repositories whose GHARP_ROUTE is known to be "hosted"
 }
 
 // New opens the state file and loads the last settings that were valid.
