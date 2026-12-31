@@ -64,19 +64,49 @@ type chain struct {
 
 func assembledName(job int64) string { return namespace + strconv.FormatInt(job, 10) + "-abcdef01" }
 
-// assembledAddress picks below the ephemeral range, so an outgoing connection
-// cannot take the port between the probe and the bind.
-func assembledAddress(t *testing.T) string {
+// reserveAssembledAddress holds a low TCP port during fixture construction,
+// so another endpoint in this chain cannot pick the same address. Services
+// still bind their own listeners; releasing a reservation immediately before
+// startup narrows, but cannot eliminate, the external close-to-bind race.
+func reserveAssembledAddress(t *testing.T, next func() string) net.Listener {
 	t.Helper()
 	for range 100 {
-		address := "127.0.0.1:" + strconv.Itoa(20000+mrand.IntN(10000))
-		if l, err := net.Listen("tcp", address); err == nil {
-			_ = l.Close()
-			return address
+		if l, err := net.Listen("tcp", next()); err == nil {
+			t.Cleanup(func() { _ = l.Close() })
+			return l
 		}
 	}
 	t.Fatal("no free port")
-	return ""
+	return nil
+}
+
+func assembledAddress(t *testing.T) net.Listener {
+	t.Helper()
+	return reserveAssembledAddress(t, func() string {
+		return "127.0.0.1:" + strconv.Itoa(20000+mrand.IntN(10000))
+	})
+}
+
+func releaseAssembledAddress(t *testing.T, l net.Listener) {
+	t.Helper()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAssembledAddressReservations(t *testing.T) {
+	first := reserveAssembledAddress(t, func() string { return "127.0.0.1:0" })
+	attempts := 0
+	second := reserveAssembledAddress(t, func() string {
+		attempts++
+		if attempts == 1 {
+			return first.Addr().String()
+		}
+		return "127.0.0.1:0"
+	})
+	if attempts != 2 || first.Addr().String() == second.Addr().String() {
+		t.Fatalf("duplicate address was not rejected: %d attempts, %v and %v", attempts, first.Addr(), second.Addr())
+	}
 }
 
 func newChain(t *testing.T) *chain {
@@ -100,7 +130,8 @@ func newChainOn(t *testing.T, h *harness, docker dockerRunner) *chain {
 	}
 	// One policy for both sides: namespace, image, labels and the broker's
 	// store ID. The TLS peer names are crossed: each side expects the other's.
-	agentAddress := assembledAddress(t)
+	agentReservation := assembledAddress(t)
+	agentAddress := agentReservation.Addr().String()
 	a := h.cfg
 	a.Store.Path, a.Store.ID = filepath.Join(dir, "agent.db"), "agent-1"
 	a.BrokerStoreID, a.Labels, a.Listen = "broker-1", assembledLabels, agentAddress
@@ -116,13 +147,16 @@ func newChainOn(t *testing.T, h *harness, docker dockerRunner) *chain {
 	b.AppKeyFile = write("app.pem", assembledKey())
 	b.WebhookSecretFile = write("webhook", []byte("synthetic-webhook-secret\n"))
 	b.Namespace, b.Image, b.Labels = a.Namespace, a.Image, a.Labels
-	b.Webhook.Listen, b.Webhook.Manager = assembledAddress(t), manager.URL
+	webhookReservation := assembledAddress(t)
+	b.Webhook.Listen, b.Webhook.Manager = webhookReservation.Addr().String(), manager.URL
 	tls := func(prefix, name, peer string) broker.TLS {
 		cert, key, caPath := ca.Write(t, dir, prefix, ca.Leaf(t, name))
 		return broker.TLS{Cert: cert, Key: key, CA: caPath, PeerName: peer}
 	}
-	b.Command = broker.Endpoint{Listen: assembledAddress(t), TLS: tls("command", "broker.test", "manager.test")}
-	b.Reconciler = broker.Endpoint{Listen: assembledAddress(t), TLS: tls("reconciler", "broker.test", "manager.test")}
+	commandReservation := assembledAddress(t)
+	b.Command = broker.Endpoint{Listen: commandReservation.Addr().String(), TLS: tls("command", "broker.test", "manager.test")}
+	reconcilerReservation := assembledAddress(t)
+	b.Reconciler = broker.Endpoint{Listen: reconcilerReservation.Addr().String(), TLS: tls("reconciler", "broker.test", "manager.test")}
 	b.Agent.URL, b.Agent.TLS = "https://"+agentAddress, tls("supervisor", "supervisor.test", "agent.test")
 	cert, key, caPath := ca.Write(t, dir, "manager", ca.Leaf(t, "manager.test"))
 	for name, value := range map[string]string{"ENDPOINT": "https://" + b.Command.Listen, "CERT": cert, "KEY": key, "CA": caPath, "SERVER_NAME": "broker.test", "TIMEOUT": "1m"} {
@@ -136,7 +170,11 @@ func newChainOn(t *testing.T, h *harness, docker dockerRunner) *chain {
 	}
 	t.Cleanup(c.stopBroker)
 	t.Cleanup(c.stopAgent)
+	releaseAssembledAddress(t, agentReservation)
 	c.startAgent()
+	for _, l := range []net.Listener{webhookReservation, commandReservation, reconcilerReservation} {
+		releaseAssembledAddress(t, l)
+	}
 	c.startBroker()
 	return c
 }
