@@ -409,6 +409,8 @@ The used amount is the gross amount of Actions minutes outside public repositori
 
 A failed usage read keeps the last state; after 24 hours without one, or if this month was never read, the account is treated as `near`.
 
+Immediately before writing or deleting `GHARP_ROUTE`, gharp reads current repository metadata with the newly minted repository-scoped write token. It skips the mutation if identity or explicit private visibility cannot be confirmed, and reports the reason. This limits stale-discovery writes but GitHub does not provide an atomic visibility-and-variable operation: a concurrent visibility change can still race the write. This check covers variable mutations, not cancellation or re-run recovery.
+
 ### The `runs-on` line
 
 **Before enabling, every gharp job in every served repository must have this line (or the one under [Paste this into the workflow](#paste-this-into-the-workflow)), or the repository must have `action = "keep"`.** A wait of 0 moves jobs at once: a job without the line is cancelled, queued on gharp again and left there, and with `action = "cancel"` it is just cancelled.

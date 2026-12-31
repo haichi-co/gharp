@@ -26,13 +26,16 @@ const (
 )
 
 type fakeBudget struct {
-	granted   map[string]string // beyond actions
-	used      float64           // of the invented 12 dollars
-	broken    bool              // the usage report answers 500
-	variables map[string]string // by repository
-	workflows map[string]string // by file path
-	writes    []string          // variable writes
-	asked     []string          // every request and token permission
+	granted       map[string]string // beyond actions
+	used          float64           // of the invented 12 dollars
+	broken        bool              // the usage report answers 500
+	variables     map[string]string // by repository
+	workflows     map[string]string // by file path
+	writes        []string          // variable writes
+	asked         []string          // every request and token permission
+	guardStatus   int               // optional route metadata failure
+	guardMetadata map[string]any    // optional route metadata override
+	guardRaw      string            // optional malformed route metadata response
 }
 
 func newFakeBudget() fakeBudget {
@@ -121,7 +124,39 @@ func (b *fakeBudget) serve(f *fake, w *httptest.ResponseRecorder, req *http.Requ
 	repo := parts[1] + "/" + parts[2]
 	switch {
 	case len(parts) == 3:
-		return send(200, map[string]any{"private": repo != "acme/open"})
+		if auth == "actions_variables:write" {
+			b.asked = append(b.asked, "route guard "+repo)
+			if req.Header.Get("If-None-Match") != "" {
+				f.t.Fatal("route guard used cached metadata")
+			}
+			if b.guardStatus != 0 {
+				return send(b.guardStatus, nil)
+			}
+			if b.guardRaw != "" {
+				w.WriteHeader(200)
+				_, _ = w.Write([]byte(b.guardRaw))
+				return true
+			}
+			if b.guardMetadata != nil {
+				return send(200, b.guardMetadata)
+			}
+		}
+		for _, r := range f.repos {
+			if r.name == repo {
+				visibility := "public"
+				if r.private {
+					visibility = "private"
+				}
+				return send(200, map[string]any{"private": r.private, "visibility": visibility, "id": r.id, "full_name": r.name,
+					"owner": map[string]any{"id": 9, "type": f.owner}})
+			}
+		}
+		// A public repository can appear in the budget report even when not
+		// installed (the personal-account fixture has only acme/app).
+		if repo == "acme/open" {
+			return send(200, map[string]any{"private": false, "visibility": "public"})
+		}
+		return send(404, nil)
 	case len(parts) > 4 && parts[3] == "contents":
 		need("contents:read")
 		file := strings.Join(parts[4:], "/")
@@ -566,4 +601,99 @@ func TestHeldRunReRunByHandIsLeftAlone(t *testing.T) {
 	h.fake.rerun(r, "person", false, true)
 	h.settle()
 	h.expect("", "1/1 abandoned")
+}
+
+func TestPublicTransitionDoesNotWriteVariable(t *testing.T) {
+	h := newHarness(t, budgetOn)
+	h.cycle(0)
+	h.writes("POST acme/app hosted")
+	// The same ID and installation persist; the repo becomes public, and its
+	// owner sets their own routing variable before the 15m discovery refresh.
+	h.fake.repos[0].private = false
+	h.fake.budget.variables["acme/app"] = "self"
+	h.cycle(Interval)
+	h.writes("POST acme/app hosted")
+	if got := h.fake.budget.variables["acme/app"]; got != "self" {
+		t.Fatalf("public repository variable overwritten: %q", got)
+	}
+}
+
+func TestRouteWriteRequiresFreshPrivateMetadata(t *testing.T) {
+	correct := func() map[string]any {
+		return map[string]any{"id": int64(1), "full_name": "acme/app", "private": true,
+			"visibility": "private", "owner": map[string]any{"id": 9}}
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+		change func(map[string]any)
+	}{
+		{"public", 0, func(m map[string]any) { m["private"] = false; m["visibility"] = "public" }},
+		{"internal", 0, func(m map[string]any) { m["visibility"] = "internal" }},
+		{"missing visibility", 0, func(m map[string]any) { delete(m, "visibility") }},
+		{"missing private", 0, func(m map[string]any) { delete(m, "private") }},
+		{"different ID", 0, func(m map[string]any) { m["id"] = 2 }},
+		{"different name", 0, func(m map[string]any) { m["full_name"] = "acme/other" }},
+		{"different owner", 0, func(m map[string]any) { m["owner"] = map[string]any{"id": 10} }},
+		{"denied", 403, nil}, {"missing", 404, nil}, {"failed", 500, nil}, {"rate limited", 429, nil}, {"not modified", 304, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, budgetOn)
+			h.fake.budget.guardStatus = tc.status
+			h.fake.budget.guardMetadata = correct()
+			if tc.change != nil {
+				tc.change(h.fake.budget.guardMetadata)
+			}
+			h.cycle(0)
+			h.writes()
+			if h.count("route guard acme/app") != 1 || !strings.Contains(h.logs.String(), "private visibility not verified") {
+				t.Fatal(h.fake.budget.asked, h.logs.String())
+			}
+			h.fake.budget.guardStatus = 0
+			h.fake.budget.guardMetadata = correct()
+			h.cycle(Interval)
+			h.writes("POST acme/app hosted")
+			h.settle()
+			if h.count("route guard acme/app") != 2 {
+				t.Fatal("guard repeated with no drift", h.fake.budget.asked)
+			}
+		})
+	}
+}
+
+func TestUndoChecksPrivateMetadataAfterDiscovery(t *testing.T) {
+	h := newHarness(t, "[budget]\nenabled = false\n")
+	h.fake.budget.variables["acme/app"] = "hosted"
+	h.fake.onFetch = func(path string) {
+		if path == "/repos/acme/app" {
+			h.fake.repos[0].private = false
+		}
+	}
+	var out bytes.Buffer
+	if err := BudgetUndo(context.Background(), h.options(), &out); err == nil ||
+		!strings.Contains(out.String(), "private visibility not verified") {
+		t.Fatal(err, out.String())
+	}
+	h.writes()
+	if h.fake.budget.variables["acme/app"] != "hosted" {
+		t.Fatal("public route deleted")
+	}
+}
+
+func TestRouteGuardRejectsAmbiguousMetadata(t *testing.T) {
+	for _, raw := range []string{
+		`{"id":1,"full_name":"acme/app","private":false,"PRIVATE":true,"visibility":"private","owner":{"id":9}}`,
+		`{"id":1,"full_name":"acme/app","private":true,"visibility":"public","Visibility":"private","owner":{"id":9}}`,
+		`{"id":1,"full_name":"acme/app","private":true,"visibility":"private","owner":{"id":10,"id":9}}`,
+		`{"id":1,"full_name":"acme/app","private":null,"visibility":"private","owner":{"id":9}}`,
+		`{broken`,
+	} {
+		h := newHarness(t, budgetOn)
+		h.fake.budget.guardRaw = raw
+		h.cycle(0)
+		h.writes()
+		if h.count("route guard acme/app") != 1 {
+			t.Fatal(h.fake.budget.asked)
+		}
+	}
 }
