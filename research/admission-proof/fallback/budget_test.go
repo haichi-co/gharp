@@ -518,3 +518,52 @@ func TestParseTimeout(t *testing.T) {
 		t.Error(maxTimeout)
 	}
 }
+
+// A run cancelled below the included amount must not be re-run on GitHub's
+// runners after the account has reached it.
+func TestRerunIsHeldWhileOver(t *testing.T) {
+	h := newHarness(t, budgetOn)
+	h.fake.budget.used = 9
+	r := h.add(1, &job{Name: "build"})
+	r.slow = true
+	h.cycle(0)
+	h.cycle(10 * time.Minute)
+	h.expect("cancel 1", "1/1 cancel_sent")
+
+	h.fake.budget.used = 12
+	h.cycle(time.Hour)
+	complete(r.latest())
+	h.restart()
+	for range giveUpTries + 2 {
+		h.cycle(Interval)
+	}
+	h.expect("cancel 1", "1/1 rerunning")
+	var out bytes.Buffer
+	if err := Report(&out, h.c.store); err != nil || strings.Count(out.String(), heldBack) != 1 || !strings.Contains(out.String(), "PROBLEM held") {
+		t.Error(out.String(), err)
+	}
+
+	// The amount is raised, or the month changes: re-run once.
+	h.fake.budget.used = 0
+	h.cycle(time.Hour)
+	h.settle()
+	h.expect("cancel 1, rerun 1", "1/1 moved")
+	records, _ := h.c.store.Records()
+	if records[0].Note != "" {
+		t.Errorf("note = %q", records[0].Note)
+	}
+}
+
+// Someone re-runs the held run by hand: it is theirs from then on.
+func TestHeldRunReRunByHandIsLeftAlone(t *testing.T) {
+	h := newHarness(t, budgetOn)
+	h.fake.budget.used = 12
+	r := h.add(1, &job{Name: "build"})
+	complete(r.latest())
+	h.put(StateRerunning)
+	h.cycle(0)
+	h.expect("", "1/1 rerunning")
+	h.fake.rerun(r, "person", false, true)
+	h.settle()
+	h.expect("", "1/1 abandoned")
+}

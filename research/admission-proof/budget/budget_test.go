@@ -189,3 +189,22 @@ func TestRecordSurvivesJSON(t *testing.T) {
 		t.Errorf("%s: %+v, want %+v", raw, got, want)
 	}
 }
+
+// Sandboxes share the included compute amount, whatever the repository.
+func TestSandboxComputeCounts(t *testing.T) {
+	items, err := ParseReport([]byte(`{"usageItems":[
+ {"product":"actions","sku":"actions_linux","unitType":"Minutes","grossAmount":8},
+ {"product":"sandbox","sku":"sandbox_linux","unitType":"Seconds","grossAmount":3,"repositoryName":"public-b"},
+ {"product":"Sandbox","sku":"Sandbox memory","unitType":"GiB-seconds","grossAmount":2},
+ {"product":"sandbox","sku":"sandbox_snapshot","unitType":"GigabyteHours","grossAmount":50}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := Used(context.Background(), "example-org", items, nil)
+	if err != nil || used != 13 {
+		t.Fatalf("used %v, %v", used, err)
+	}
+	if _, err = ParseReport([]byte(`{"usageItems":[{"product":"sandbox","sku":"sandbox_linux","unitType":"Seconds"}]}`)); err == nil {
+		t.Error("a sandbox item without an amount was accepted")
+	}
+}
