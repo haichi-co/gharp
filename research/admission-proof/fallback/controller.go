@@ -566,7 +566,7 @@ func (c *Controller) advance(ctx context.Context, repo repository, record Record
 		if c.config == nil || c.config.DryRun {
 			return nil
 		}
-		if _, why := eligible(jobs); why == "" && c.config.For(record.Repo).Action != ActionKeep && !(c.config.Budget.Enabled && c.state(repo) == budget.Over) {
+		if _, why := eligible(jobs); why == "" && c.config.For(record.Repo).Action != ActionKeep && !c.overBudget(repo) {
 			return c.cancel(ctx, repo, record, false)
 		}
 		if cancelled {
@@ -592,6 +592,14 @@ func (c *Controller) advance(ctx context.Context, repo repository, record Record
 		return c.rerun(ctx, repo, record, jobs)
 	}
 	return nil
+}
+
+// heldBack notes a cancelled run whose re-run waits for included usage.
+const heldBack = "cancelled, but the included Actions amount is used up: re-run it by hand to use gharp, or it is re-run on GitHub's runners once usage allows"
+
+// overBudget says whether the budget forbids spending on GitHub's runners.
+func (c *Controller) overBudget(repo repository) bool {
+	return c.config != nil && c.config.Budget.Enabled && c.state(repo) == budget.Over
 }
 
 // cancelled follows a completed cancellation with the re-run, if one is wanted.
@@ -620,7 +628,19 @@ func (c *Controller) cancelled(ctx context.Context, repo repository, record Reco
 
 // rerun sends the re-run. With a succeeded job only the others are re-run, so
 // that a finished deploy or publish does not happen twice.
+//
+// While the included amount is used up it is held back: the App's re-run goes to
+// GitHub's runners and would spend past it. That is no stall, so it neither
+// counts as a try nor gives up.
 func (c *Controller) rerun(ctx context.Context, repo repository, record Record, jobs []job) error {
+	if c.overBudget(repo) {
+		if !strings.Contains(record.Note, heldBack) {
+			record.Note = strings.TrimPrefix(record.Note+"; "+heldBack, "; ")
+			c.log.Warn("fallback: "+heldBack, "repo", record.Repo, "run", record.RunID)
+		}
+		return c.store.put(record)
+	}
+	record.Note = strings.TrimSuffix(strings.TrimSuffix(record.Note, heldBack), "; ")
 	if ready, err := c.writable(repo); err != nil {
 		return err
 	} else if !ready {
@@ -713,6 +733,8 @@ func Report(w io.Writer, s *Store) error {
 	for _, r := range records {
 		if r.State.active() && r.Tries >= maxTries {
 			fmt.Fprint(w, "PROBLEM stalled: ")
+		} else if r.State == StateRerunning && strings.Contains(r.Note, heldBack) {
+			fmt.Fprint(w, "PROBLEM held: ")
 		}
 		fmt.Fprintf(w, "%s  %s run %d attempt %d  %s  %s\n", r.Updated.Format(time.RFC3339), r.Repo, r.RunID, r.Attempt, r.State, r.Note)
 	}

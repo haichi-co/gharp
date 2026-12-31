@@ -41,6 +41,7 @@ type Account struct {
 // Item is one line of the detailed usage report, with the fields used here.
 type Item struct {
 	Product     string   `json:"product"`
+	SKU         string   `json:"sku"`
 	UnitType    string   `json:"unitType"`
 	GrossAmount *float64 `json:"grossAmount"`
 	Repository  string   `json:"repositoryName"`
@@ -63,14 +64,21 @@ func ParseReport(body []byte) ([]Item, error) {
 	return *report.Items, nil
 }
 
-// counts reports whether the item is Actions compute, not storage or another
-// product.
+// counts reports whether the item draws on the included compute amount, which
+// Actions minutes and Copilot's cloud sandboxes share.
 func (i Item) counts() bool {
-	return strings.EqualFold(i.Product, "actions") && strings.EqualFold(i.UnitType, "minutes")
+	return strings.EqualFold(i.Product, "actions") && strings.EqualFold(i.UnitType, "minutes") || i.sandbox()
 }
 
-// Used adds up the gross amount of the account's Actions minutes outside public
-// repositories. A repository that is not found is counted; any other failed
+// sandbox reports whether the item is sandbox compute or memory, in whatever
+// unit. Snapshots are storage. An unknown sandbox SKU counts: too high a sum
+// only sends jobs to gharp early.
+func (i Item) sandbox() bool {
+	return strings.EqualFold(i.Product, "sandbox") && !strings.Contains(strings.ToLower(i.SKU), "snapshot")
+}
+
+// Used adds up the gross amount of the account's sandboxes, and of its Actions
+// minutes outside public repositories. A repository that is not found is counted; any other failed
 // lookup fails the whole sum.
 func Used(ctx context.Context, login string, items []Item, visibility Visibility) (float64, error) {
 	public := map[string]bool{}
@@ -79,7 +87,7 @@ func Used(ctx context.Context, login string, items []Item, visibility Visibility
 		if !item.counts() || item.GrossAmount == nil {
 			continue
 		}
-		if item.Repository != "" {
+		if item.Repository != "" && !item.sandbox() {
 			name := item.Repository
 			if !strings.Contains(name, "/") {
 				name = login + "/" + name

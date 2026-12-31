@@ -403,7 +403,11 @@ env:
   GHARP_TIMEOUT: "20"
 ```
 
-`action = "keep"` still wins, and a running job is never cancelled. The `wait` values of `[default]`, `[orgs]` and `[repos]` are not used while the feature is enabled. A failed usage read keeps the last state; after 24 hours without one, or if this month was never read, the account is treated as `near`.
+`action = "keep"` still wins, and a running job is never cancelled. The `wait` values of `[default]`, `[orgs]` and `[repos]` are not used while the feature is enabled. A run that was cancelled just before its account reached `over` is not re-run on GitHub's runners: `fallback status` shows it as `PROBLEM held`. Re-run it by hand to use gharp, or it is re-run when usage allows, at the latest after the monthly reset.
+
+The used amount is the gross amount of Actions minutes outside public repositories plus Copilot cloud sandbox compute and memory, which [share the included amount](https://docs.github.com/en/billing/concepts/product-billing/github-actions). Larger runners used in public repositories are billed but not counted here.
+
+A failed usage read keeps the last state; after 24 hours without one, or if this month was never read, the account is treated as `near`.
 
 ### The `runs-on` line
 
