@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -23,9 +24,13 @@ var (
 // RouteVariable is the one repository variable gharp writes.
 const RouteVariable = "GHARP_ROUTE"
 
-// ErrNotSent means a write failed before the request left: no token was
-// obtained. Any other error from a write leaves its effect unknown.
+// ErrNotSent means a write failed before the mutation request left. Any other
+// error from a write leaves its effect unknown.
 var ErrNotSent = errors.New("request not sent")
+
+// ErrRouteTargetUnverified means metadata did not establish that the exact
+// selected repository is still private. The variable mutation was not sent.
+var ErrRouteTargetUnverified = fmt.Errorf("%w: route repository identity or private visibility not verified", ErrNotSent)
 
 // Response is GitHub's answer to one request, whatever its status.
 type Response struct {
@@ -92,7 +97,39 @@ func (a *App) write(ctx context.Context, in Installation, permissions map[string
 	if err != nil {
 		return Response{}, ErrNotSent
 	}
-	return a.exchange(ctx, method, "/repos/"+owner+"/"+name+suffix, token.Value, "", body)
+	path := "/repos/" + owner + "/" + name
+	// A selected token proves the identity/permission at mint, not visibility.
+	// For route writes, recheck the current repository with that same token; do
+	// not trust the discovery cache. GitHub has no atomic visibility/write API.
+	if permissions["actions_variables"] == "write" {
+		if !a.privateRouteTarget(ctx, in, path, token.Value) {
+			return Response{}, ErrRouteTargetUnverified
+		}
+	}
+	return a.exchange(ctx, method, path+suffix, token.Value, "", body)
+}
+
+// privateRouteTarget is a no-cache check immediately before a route mutation.
+// A missing field or any uncertain status fails closed.
+func (a *App) privateRouteTarget(ctx context.Context, in Installation, path, bearer string) bool {
+	resp, err := a.Read(ctx, path, bearer, "")
+	if err != nil || resp.Status != http.StatusOK {
+		return false
+	}
+	var repo struct {
+		ID         int64  `json:"id"`
+		FullName   string `json:"full_name"`
+		Private    bool   `json:"private"`
+		Visibility string `json:"visibility"`
+		Owner      struct {
+			ID int64 `json:"id"`
+		} `json:"owner"`
+	}
+	return DecodeResponse(resp.Body, &repo, "id", "full_name", "private", "visibility", "owner") == nil &&
+		repo.ID > 0 && repo.Owner.ID > 0 &&
+		repo.ID == in.Repositories[0].ID && repo.Owner.ID == in.OwnerID &&
+		strings.EqualFold(repo.FullName, in.Repositories[0].FullName) &&
+		repo.Private && repo.Visibility == "private"
 }
 
 func (a *App) exchange(ctx context.Context, method, pathAndQuery, bearer, etag string, body []byte) (Response, error) {

@@ -266,6 +266,8 @@ func (c *Controller) reconcile(ctx context.Context, repo repository, want string
 	}
 	resp, err := c.gh.app.SetRoute(ctx, c.gh.installation(repo), want, exists)
 	switch {
+	case errors.Is(err, ghapi.ErrRouteTargetUnverified):
+		return c.denied(notice, "repository identity or private visibility not verified; GHARP_ROUTE unchanged")
 	case err != nil && !errors.Is(err, ghapi.ErrNotSent):
 		return errGitHub // the next cycle reads what became of it
 	case err == nil && (resp.Status == http.StatusCreated || resp.Status == http.StatusNoContent):
