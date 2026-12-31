@@ -26,16 +26,20 @@ const (
 )
 
 type fakeBudget struct {
-	granted       map[string]string // beyond actions
-	used          float64           // of the invented 12 dollars
-	broken        bool              // the usage report answers 500
-	variables     map[string]string // by repository
-	workflows     map[string]string // by file path
-	writes        []string          // variable writes
-	asked         []string          // every request and token permission
-	guardStatus   int               // optional route metadata failure
-	guardMetadata map[string]any    // optional route metadata override
-	guardRaw      string            // optional malformed route metadata response
+	granted                 map[string]string // beyond actions
+	used                    float64           // of the invented 12 dollars
+	broken                  bool              // the usage report answers 500
+	variables               map[string]string // by repository
+	workflows               map[string]string // by file path
+	writes                  []string          // variable writes
+	asked                   []string          // every request and token permission
+	guardStatus             int               // optional route metadata failure
+	guardMetadata           map[string]any    // optional route metadata override
+	guardRaw                string            // optional malformed route metadata response
+	actionGuardStatus       int
+	actionGuardMetadata     map[string]any
+	actionGuardRaw          string
+	actionGuardTransportErr bool
 }
 
 func newFakeBudget() fakeBudget {
@@ -124,6 +128,23 @@ func (b *fakeBudget) serve(f *fake, w *httptest.ResponseRecorder, req *http.Requ
 	repo := parts[1] + "/" + parts[2]
 	switch {
 	case len(parts) == 3:
+		if auth == "t-write" {
+			b.asked = append(b.asked, "action guard "+repo)
+			if req.Header.Get("If-None-Match") != "" {
+				f.t.Fatal("action guard used cached metadata")
+			}
+			if b.actionGuardStatus != 0 {
+				return send(b.actionGuardStatus, map[string]any{"message": b.actionGuardRaw})
+			}
+			if b.actionGuardRaw != "" {
+				w.WriteHeader(200)
+				_, _ = w.Write([]byte(b.actionGuardRaw))
+				return true
+			}
+			if b.actionGuardMetadata != nil {
+				return send(200, b.actionGuardMetadata)
+			}
+		}
 		if auth == "actions_variables:write" {
 			b.asked = append(b.asked, "route guard "+repo)
 			if req.Header.Get("If-None-Match") != "" {
@@ -282,11 +303,14 @@ func TestBudgetDryRunWritesNothing(t *testing.T) {
 	}
 }
 
-func TestBudgetOffAsksNothingNew(t *testing.T) {
+func TestBudgetOffAsksOnlyActionGuard(t *testing.T) {
 	h := newHarness(t, move)
 	h.workflowRun(1, "env:\n  GHARP_TIMEOUT: 1\n")
 	h.cycle(59 * time.Minute)
 	h.expect("", "")
+	if n := h.count("action guard acme/app"); n != 0 {
+		t.Errorf("action metadata checked before mutation was due: %d", n)
+	}
 	h.cycle(time.Minute)
 	h.settle()
 	h.expect("cancel 1, rerun 1", "1/1 moved")
@@ -295,8 +319,19 @@ func TestBudgetOffAsksNothingNew(t *testing.T) {
 			t.Errorf("%d requests for %q: %q", n, part, h.fake.budget.asked)
 		}
 	}
-	if slices.Contains(h.fake.budget.asked, "GET /repos/acme/app") {
-		t.Error("visibility read")
+	// The only repository metadata GETs are the freshly scoped action guards,
+	// independent of budget mode. No budget visibility scan was introduced.
+	if n := h.count("action guard acme/app"); n != 2 {
+		t.Errorf("expected one metadata guard per mutation, got %d", n)
+	}
+	reads := 0
+	for _, req := range h.fake.budget.asked {
+		if req == "GET /repos/acme/app" {
+			reads++
+		}
+	}
+	if reads != 2 {
+		t.Errorf("unexpected repository metadata reads: %d", reads)
 	}
 }
 

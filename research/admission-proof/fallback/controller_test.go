@@ -51,6 +51,7 @@ type fake struct {
 	// owner is the type of the account "acme", and repoOwner, when set, what
 	// its repositories say instead.
 	owner, repoOwner string
+	discoveryStatus  int // optional installation repository read failure
 	// The budget feature's side of GitHub; see budget_test.go.
 	budget fakeBudget
 }
@@ -136,6 +137,9 @@ func (f *fake) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Host != "api.github.com" {
 		f.t.Fatalf("request to %s", req.URL.Host)
 	}
+	if f.budget.actionGuardTransportErr && req.Method == http.MethodGet && req.URL.Path == "/repos/acme/app" && req.Header.Get("Authorization") == "Bearer t-write" {
+		return nil, fmt.Errorf("metadata transport failed")
+	}
 	f.serve(w, req)
 	if req.Method == http.MethodGet && w.Code == 200 {
 		tag := fmt.Sprintf("%q", fmt.Sprintf("%x", sha256.Sum256(w.Body.Bytes())))
@@ -209,6 +213,10 @@ func (f *fake) serve(w *httptest.ResponseRecorder, req *http.Request) {
 		send(201, out)
 		return
 	case path == "/installation/repositories":
+		if f.discoveryStatus != 0 {
+			send(f.discoveryStatus, nil)
+			return
+		}
 		var list []any
 		for _, r := range f.repos {
 			visibility := "public"

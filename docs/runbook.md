@@ -409,7 +409,7 @@ The used amount is the gross amount of Actions minutes outside public repositori
 
 A failed usage read keeps the last state; after 24 hours without one, or if this month was never read, the account is treated as `near`.
 
-Immediately before writing or deleting `GHARP_ROUTE`, gharp reads current repository metadata with the newly minted repository-scoped write token. It skips the mutation if identity or explicit private visibility cannot be confirmed, and reports the reason. This limits stale-discovery writes but GitHub does not provide an atomic visibility-and-variable operation: a concurrent visibility change can still race the write. This check covers variable mutations, not cancellation or re-run recovery.
+Immediately before writing/deleting `GHARP_ROUTE` or cancelling/re-running a workflow, gharp reads current repository metadata with the newly minted, separately scoped write token. It skips the mutation if identity or explicit private visibility cannot be confirmed, and reports the reason without treating a metadata denial as an Actions write denial. A metadata refusal for a run mutation pauses further run writes for the repository for 15 minutes; rate limits stop the current cycle. A first unsent cancellation leaves no move record; recovery retains the earlier attempt and continues observing it, because a previous request may have taken effect. Complete discovery still abandons a move when the repository is no longer served. GitHub has no atomic visibility-and-write operation: a concurrent visibility change can still race the mutation. The run check does not remove the separate job-start race.
 
 ### The `runs-on` line
 
