@@ -564,6 +564,57 @@ func TestV2WorkerDeadlines(t *testing.T) {
 	}
 }
 
+// A failed refresh must neither drain a bound job early nor disable the
+// independent runtime deadline or a later definitive loss of scope (#110).
+func TestV2OutageKeepsDeadlineAndScopeRevocation(t *testing.T) {
+	for _, mode := range []string{"runtime", "policy", "installation"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newV2Fixture(t)
+			l, _ := f.launch()
+			f.bind(l, 5)
+			ctx := context.Background()
+			f.a.mu.Lock()
+			f.a.scopeErr, f.a.jobErr = errors.New("fixture 502"), errors.New("fixture 502")
+			f.a.mu.Unlock()
+
+			// Several failed reads, including halfway through the maximum
+			// runtime, must leave the exact running assignment intact.
+			for i := 0; i < 3; i++ {
+				if i == 1 {
+					f.advance(fixtureTiming.MaxRuntime / 2)
+				}
+				if err := f.supervisor.Reconcile(ctx, f.owner, l.Key, 0); err != ErrStore {
+					t.Fatalf("ambiguous outage read: %v", err)
+				}
+				f.healthy(l, 5, 1)
+			}
+
+			reason := "scope"
+			switch mode {
+			case "runtime":
+				// Keep GitHub failing. Wake the real deadline watcher at
+				// the absolute limit, not a successful authority read.
+				f.advance(fixtureTiming.MaxRuntime / 2)
+				f.gateway.notify()
+				reason = "runtime-timeout"
+			case "policy":
+				if err := f.gateway.ReplacePolicy(ctx, RepoPolicy{}); err != nil {
+					t.Fatal(err)
+				}
+			case "installation":
+				// A later clear loss is not another ambiguous outage.
+				f.a.mu.Lock()
+				f.a.scopeErr = ErrScopeLost
+				f.a.mu.Unlock()
+				if err := f.supervisor.Reconcile(ctx, f.owner, l.Key, 0); err != ErrQuarantined {
+					t.Fatalf("definitive scope loss: %v", err)
+				}
+			}
+			f.drain(l, reason, 1, 1, 1)
+		})
+	}
+}
+
 func TestV2ForwardAlreadyInFlight(t *testing.T) {
 	f := newV2Fixture(t)
 	l, _ := f.launch()
