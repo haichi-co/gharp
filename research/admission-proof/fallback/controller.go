@@ -68,11 +68,12 @@ type Controller struct {
 	log      *slog.Logger
 	interval time.Duration
 
-	config     *Config // the last file that parsed; nil until one has
-	configSeen []byte
-	configErr  string
-	refused    map[string]time.Time
-	said       map[string]bool
+	config      *Config // the last file that parsed; nil until one has
+	configSeen  []byte
+	configErr   string
+	refused     map[string]time.Time
+	targetPause map[int64]time.Time // a separate pause after a metadata refusal
+	said        map[string]bool
 
 	tokenFile string
 	reads     map[string]time.Time    // the last usage read tried, by account
@@ -101,7 +102,7 @@ func New(o Options) (*Controller, error) {
 		return nil, err
 	}
 	c := &Controller{store: store, path: o.ConfigPath, now: o.Now, log: o.Logger, interval: o.Interval,
-		refused: map[string]time.Time{}, said: map[string]bool{},
+		refused: map[string]time.Time{}, targetPause: map[int64]time.Time{}, said: map[string]bool{},
 		tokenFile: o.BudgetTokenFile, reads: map[string]time.Time{}, timeouts: map[string]timeout{},
 		gh: gh}
 	last, err := store.lastConfig()
@@ -219,6 +220,12 @@ func (c *Controller) once(level slog.Level, message string, repo repository, r r
 // Cycle continues every unfinished move, then looks for new overdue jobs.
 func (c *Controller) Cycle(ctx context.Context) error {
 	c.reload()
+	now := c.now()
+	for id, until := range c.targetPause {
+		if !now.Before(until) {
+			delete(c.targetPause, id)
+		}
+	}
 	repos, unread := c.gh.repositories(ctx)
 	if repos == nil {
 		return unread
@@ -248,7 +255,11 @@ func (c *Controller) Cycle(ctx context.Context) error {
 				continue
 			}
 			// Never act outside the allowlist or after an uninstall.
-			problems = append(problems, c.finish(record, StateAbandoned, "the repository is no longer served"))
+			note := fmt.Sprintf("the repository is no longer served (previous state: %s)", record.State)
+			if record.Note != "" {
+				note += "; " + record.Note
+			}
+			problems = append(problems, c.finish(record, StateAbandoned, note))
 			continue
 		}
 		if err = c.advance(ctx, repo, record); errors.Is(err, errLimited) {
@@ -396,6 +407,9 @@ func (c *Controller) consider(ctx context.Context, repo repository, rule Rule, r
 		c.once(slog.LevelInfo, "dry run: would act on an overdue run", repo, r, "action", rule.Action, "jobs", strings.Join(record.Jobs, ", "))
 		return nil
 	}
+	if c.targetPaused(repo.identity.RepoID) {
+		return nil
+	}
 	if ready, err := c.writable(repo); err != nil || !ready {
 		return err
 	}
@@ -474,6 +488,34 @@ func (c *Controller) stall(record Record, note string) error {
 	return c.store.put(record)
 }
 
+func (c *Controller) targetPaused(repoID int64) bool {
+	return c.now().Before(c.targetPause[repoID])
+}
+
+// targetRefused handles a metadata failure before the mutation was sent. A
+// previous attempt may still have taken effect, so keep the recovery record
+// and continue observing it without counting this as an unsuccessful send.
+func (c *Controller) targetRefused(record Record, err error, first bool) error {
+	var storeErr error
+	if first {
+		storeErr = c.store.delete(record)
+	}
+	if errors.Is(err, ghapi.ErrActionTargetLimited) {
+		return errors.Join(errLimited, storeErr)
+	}
+	c.targetPause[record.RepoID] = c.now().Add(discoveryAge)
+	return errors.Join(c.denied(record.Repo, err.Error()), storeErr)
+}
+
+// An observed earlier effect can complete recovery without another accepted
+// API response. Clear only the action-target notice, not the write pause or
+// other repo notices, and only if no other action is still pending.
+func (c *Controller) clearObservedActionRefusal(record Record) error {
+	return errors.Join(
+		c.store.clearNoticeAfterAction(record, ghapi.ErrActionTargetUnverified.Error()),
+		c.store.clearNoticeAfterAction(record, ghapi.ErrActionTargetNonPrivate.Error()))
+}
+
 // backingOff says whether a stalled move skips its write this cycle.
 func backingOff(record Record) bool { return record.Tries >= maxTries && record.Tries%maxTries != 0 }
 
@@ -482,11 +524,16 @@ func backingOff(record Record) bool { return record.Tries >= maxTries && record.
 // lost answer means nothing was cancelled, and the record must not survive to
 // claim a later cancellation by someone else.
 func (c *Controller) cancel(ctx context.Context, repo repository, record Record, first bool) error {
+	if !first && c.targetPaused(record.RepoID) {
+		return nil
+	}
 	if !first && backingOff(record) {
 		return c.stall(record, "the cancel is not accepted")
 	}
 	resp, err := c.gh.app.CancelRun(ctx, c.gh.installation(repo), record.RunID)
 	switch {
+	case errors.Is(err, ghapi.ErrActionTargetUnverified):
+		return c.targetRefused(record, err, first)
 	case errors.Is(err, ghapi.ErrNotSent) && first:
 		return errors.Join(errGitHub, c.store.delete(record))
 	case err != nil:
@@ -617,7 +664,13 @@ func (c *Controller) cancelled(ctx context.Context, repo repository, record Reco
 		c.log.Warn("fallback: "+record.Note, "repo", record.Repo, "run", record.RunID)
 	}
 	if record.Action == ActionCancel {
-		return c.finish(record, StateCancelled, record.Note)
+		if err := c.finish(record, StateCancelled, record.Note); err != nil {
+			return err
+		}
+		if record.State == StateCancelling {
+			return c.clearObservedActionRefusal(record)
+		}
+		return nil
 	}
 	record.State, record.Tries, record.Updated = StateRerunning, 0, c.now()
 	if err := c.store.put(record); err != nil {
@@ -640,6 +693,9 @@ func (c *Controller) rerun(ctx context.Context, repo repository, record Record, 
 		}
 		return c.store.put(record)
 	}
+	if c.targetPaused(record.RepoID) {
+		return nil
+	}
 	record.Note = strings.TrimSuffix(strings.TrimSuffix(record.Note, heldBack), "; ")
 	if ready, err := c.writable(repo); err != nil {
 		return err
@@ -652,11 +708,16 @@ func (c *Controller) rerun(ctx context.Context, repo repository, record Record, 
 	failedOnly := slices.ContainsFunc(jobs, func(j job) bool { return j.Conclusion == "success" })
 	resp, err := c.gh.app.RerunRun(ctx, c.gh.installation(repo), record.RunID, failedOnly)
 	switch {
+	case errors.Is(err, ghapi.ErrActionTargetUnverified):
+		return c.targetRefused(record, err, false)
 	case err != nil:
 		return c.stall(record, "cancelled, but the re-run could not be sent")
 	case resp.Status == http.StatusCreated:
 		record.Rerun = true
-		return c.move(record, StateVerifying, record.Note)
+		// Record the accepted attempt even if clearing a notice fails.
+		return errors.Join(c.move(record, StateVerifying, record.Note),
+			c.store.clearNotice(record.Repo, ghapi.ErrActionTargetUnverified.Error()),
+			c.store.clearNotice(record.Repo, ghapi.ErrActionTargetNonPrivate.Error()))
 	case limited(resp):
 		return errLimited
 	default:
@@ -670,6 +731,9 @@ func (c *Controller) verify(ctx context.Context, repo repository, record Record,
 	if !record.Rerun {
 		record.Rerun, record.State = true, StateVerifying
 		if err := c.store.put(record); err != nil {
+			return err
+		}
+		if err := c.clearObservedActionRefusal(record); err != nil {
 			return err
 		}
 	}

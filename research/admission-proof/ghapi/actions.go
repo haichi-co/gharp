@@ -32,6 +32,17 @@ var ErrNotSent = errors.New("request not sent")
 // selected repository is still private. The variable mutation was not sent.
 var ErrRouteTargetUnverified = fmt.Errorf("%w: route repository identity or private visibility not verified", ErrNotSent)
 
+// ErrActionTargetUnverified means the selected repository was not verified
+// private and the cancel or re-run request was not sent.
+var ErrActionTargetUnverified = fmt.Errorf("%w: action repository identity or private visibility not verified", ErrNotSent)
+
+// ErrActionTargetNonPrivate identifies a matching, confirmed non-private target.
+var ErrActionTargetNonPrivate = fmt.Errorf("%w: repository is not private", ErrActionTargetUnverified)
+
+// ErrActionTargetLimited identifies a rate limit on the metadata check, not
+// an answer to the mutation (which was not sent).
+var ErrActionTargetLimited = fmt.Errorf("%w: metadata read rate limited", ErrActionTargetUnverified)
+
 // Response is GitHub's answer to one request, whatever its status.
 type Response struct {
 	Status int
@@ -99,37 +110,68 @@ func (a *App) write(ctx context.Context, in Installation, permissions map[string
 	}
 	path := "/repos/" + owner + "/" + name
 	// A selected token proves the identity/permission at mint, not visibility.
-	// For route writes, recheck the current repository with that same token; do
-	// not trust the discovery cache. GitHub has no atomic visibility/write API.
-	if permissions["actions_variables"] == "write" {
-		if !a.privateRouteTarget(ctx, in, path, token.Value) {
+	// Recheck with that same token. GitHub has no atomic visibility/write API.
+	if target := a.privateTarget(ctx, in, path, token.Value); target != targetPrivate {
+		if permissions["actions_variables"] == "write" {
 			return Response{}, ErrRouteTargetUnverified
+		}
+		switch target {
+		case targetNonPrivate:
+			return Response{}, ErrActionTargetNonPrivate
+		case targetLimited:
+			return Response{}, ErrActionTargetLimited
+		default:
+			return Response{}, ErrActionTargetUnverified
 		}
 	}
 	return a.exchange(ctx, method, path+suffix, token.Value, "", body)
 }
 
-// privateRouteTarget is a no-cache check immediately before a route mutation.
-// A missing field or any uncertain status fails closed.
-func (a *App) privateRouteTarget(ctx context.Context, in Installation, path, bearer string) bool {
+type targetStatus uint8
+
+const (
+	targetUnverified targetStatus = iota
+	targetPrivate
+	targetNonPrivate
+	targetLimited
+)
+
+// privateTarget is a no-cache check immediately before a mutation.
+// A missing field, inconsistent visibility or uncertain status fails closed.
+func (a *App) privateTarget(ctx context.Context, in Installation, path, bearer string) targetStatus {
 	resp, err := a.Read(ctx, path, bearer, "")
-	if err != nil || resp.Status != http.StatusOK {
-		return false
+	if err != nil {
+		return targetUnverified
+	}
+	if resp.Status == http.StatusTooManyRequests || resp.Status == http.StatusForbidden && strings.Contains(string(resp.Body), "rate limit") {
+		return targetLimited
+	}
+	if resp.Status != http.StatusOK {
+		return targetUnverified
 	}
 	var repo struct {
 		ID         int64  `json:"id"`
 		FullName   string `json:"full_name"`
-		Private    bool   `json:"private"`
+		Private    *bool  `json:"private"`
 		Visibility string `json:"visibility"`
 		Owner      struct {
 			ID int64 `json:"id"`
 		} `json:"owner"`
 	}
-	return DecodeResponse(resp.Body, &repo, "id", "full_name", "private", "visibility", "owner") == nil &&
-		repo.ID > 0 && repo.Owner.ID > 0 &&
-		repo.ID == in.Repositories[0].ID && repo.Owner.ID == in.OwnerID &&
-		strings.EqualFold(repo.FullName, in.Repositories[0].FullName) &&
-		repo.Private && repo.Visibility == "private"
+	if DecodeResponse(resp.Body, &repo, "id", "full_name", "private", "visibility", "owner") != nil ||
+		repo.ID <= 0 || repo.Owner.ID <= 0 || repo.Private == nil ||
+		repo.ID != in.Repositories[0].ID || repo.Owner.ID != in.OwnerID ||
+		!strings.EqualFold(repo.FullName, in.Repositories[0].FullName) {
+		return targetUnverified
+	}
+	switch {
+	case *repo.Private && repo.Visibility == "private":
+		return targetPrivate
+	case !*repo.Private && repo.Visibility == "public" || *repo.Private && repo.Visibility == "internal":
+		return targetNonPrivate
+	default:
+		return targetUnverified
+	}
 }
 
 func (a *App) exchange(ctx context.Context, method, pathAndQuery, bearer, etag string, body []byte) (Response, error) {
