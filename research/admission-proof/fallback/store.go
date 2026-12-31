@@ -161,6 +161,15 @@ func (s *Store) clearNotice(repo, message string) error {
 	return err
 }
 
+// clearNoticeAfterAction forgets only the given action-target notice if no
+// other record in the repository can still require a cancel or re-run.
+func (s *Store) clearNoticeAfterAction(r Record, message string) error {
+	_, err := s.db.Exec(`DELETE FROM notices WHERE repo=? AND message=? AND NOT EXISTS (
+		SELECT 1 FROM runs WHERE repo_id=? AND (state IN (?,?) OR (state=? AND action!=?))
+	)`, r.Repo, message, r.RepoID, StateCancelling, StateRerunning, StateCancelSent, ActionCancel)
+	return err
+}
+
 // Notices returns the standing problems, one line each.
 func (s *Store) Notices() ([]string, error) {
 	rows, err := s.db.Query(`SELECT repo, message FROM notices ORDER BY repo`)

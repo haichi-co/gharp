@@ -264,3 +264,118 @@ func TestActionGuardTransportFailureAndNoRecoveryAgeing(t *testing.T) {
 	h.settle()
 	h.expect("cancel 1, rerun 1", "1/1 moved")
 }
+
+func TestActionGuardObservedCancelClearsNotice(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "last pending action", true: "another pending action"}[pending], func(t *testing.T) {
+			h := newHarness(t, strings.Replace(quickMove, "github", "cancel", 1))
+			r := h.add(1, &job{Name: "build"})
+			r.slow = true
+			h.lose["cancel"] = true
+			h.cycle(0)
+			h.cycle(time.Minute)
+			h.expect("cancel 1", "1/1 cancelling")
+			want := ghapi.ErrActionTargetUnverified
+			if pending {
+				h.fake.budget.actionGuardStatus = 500
+			} else {
+				h.repos[0].private = false
+				want = ghapi.ErrActionTargetNonPrivate
+			}
+			h.cycle(Interval)
+			h.expect("cancel 1", "1/1 cancelling")
+			targetNotice := "acme/app: " + want.Error()
+			notices, err := h.c.store.Notices()
+			if err != nil || len(notices) != 1 || notices[0] != targetNotice {
+				t.Fatalf("expected metadata refusal, got %v, %v", notices, err)
+			}
+			if _, err := h.c.store.notify("acme/other", "unrelated repository problem", h.now); err != nil {
+				t.Fatal(err)
+			}
+			var second *fakeRun
+			if pending {
+				second = h.add(2, &job{Name: "build"})
+				second.slow = true
+				// Another uncertain cancel survives from an earlier send.
+				if err := h.c.store.put(Record{RepoID: 1, RunID: 2, Attempt: 1, Repo: "acme/app", State: StateCancelling, Action: ActionCancel, Jobs: []string{"build"}, Updated: h.now}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			complete(r.latest())
+			h.cycle(Interval)
+			if pending {
+				notices, err = h.c.store.Notices()
+				if err != nil || !strings.Contains(strings.Join(notices, "\n"), targetNotice) {
+					t.Fatalf("cleared notice with another action pending: %v, %v", notices, err)
+				}
+				complete(second.latest())
+				h.cycle(Interval)
+			}
+			notices, err = h.c.store.Notices()
+			if err != nil || len(notices) != 1 || notices[0] != "acme/other: unrelated repository problem" {
+				t.Fatalf("standing notices after observed completion: %v, %v", notices, err)
+			}
+			if strings.Join(h.posts, ", ") != "cancel 1" || !h.c.targetPaused(1) {
+				t.Fatalf("unexpected write or cleared pause: %v", h.posts)
+			}
+			records, err := h.c.store.Records()
+			if err != nil || len(records) != 1+map[bool]int{true: 1}[pending] {
+				t.Fatal(records, err)
+			}
+			for _, record := range records {
+				if record.State != StateCancelled || record.Tries != 0 {
+					t.Fatal(records)
+				}
+			}
+		})
+	}
+}
+
+func TestActionGuardObservedRerunClearsNotice(t *testing.T) {
+	h := newHarness(t, quickMove)
+	r := h.add(1, &job{Name: "build"})
+	h.lose["rerun"] = true
+	h.cycle(0)
+	h.cycle(time.Minute)
+	h.cycle(Interval)
+	h.expect("cancel 1, rerun 1", "1/1 rerunning")
+	// The accepted attempt is temporarily not visible to subsequent reads.
+	later := r.latest()
+	r.attempts = r.attempts[:1]
+	h.fake.budget.actionGuardStatus = 500
+	h.cycle(Interval)
+	h.expect("cancel 1, rerun 1", "1/1 rerunning")
+	notices, err := h.c.store.Notices()
+	if err != nil || len(notices) != 1 || !strings.Contains(notices[0], ghapi.ErrActionTargetUnverified.Error()) {
+		t.Fatal(notices, err)
+	}
+	r.attempts = append(r.attempts, later)
+	h.cycle(Interval)
+	h.expect("cancel 1, rerun 1", "1/1 moved")
+	notices, err = h.c.store.Notices()
+	if err != nil || len(notices) != 0 || !h.c.targetPaused(1) {
+		t.Fatalf("standing notices after observed rerun: %v, %v", notices, err)
+	}
+}
+
+func TestActionGuardObservedCancelPreservesOtherNotice(t *testing.T) {
+	h := newHarness(t, strings.Replace(quickMove, "github", "cancel", 1))
+	r := h.add(1, &job{Name: "build"})
+	r.slow = true
+	h.lose["cancel"] = true
+	h.cycle(0)
+	h.cycle(time.Minute)
+	// A standing unrelated issue for the same repository takes precedence.
+	if _, err := h.c.store.notify("acme/app", "other standing problem", h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.budget.actionGuardStatus = 500
+	h.cycle(Interval)
+	complete(r.latest())
+	h.cycle(Interval)
+	h.expect("cancel 1", "1/1 cancelled")
+	notices, err := h.c.store.Notices()
+	if err != nil || len(notices) != 1 || notices[0] != "acme/app: other standing problem" {
+		t.Fatal(notices, err)
+	}
+}

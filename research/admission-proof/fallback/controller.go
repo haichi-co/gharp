@@ -507,6 +507,15 @@ func (c *Controller) targetRefused(record Record, err error, first bool) error {
 	return errors.Join(c.denied(record.Repo, err.Error()), storeErr)
 }
 
+// An observed earlier effect can complete recovery without another accepted
+// API response. Clear only the action-target notice, not the write pause or
+// other repo notices, and only if no other action is still pending.
+func (c *Controller) clearObservedActionRefusal(record Record) error {
+	return errors.Join(
+		c.store.clearNoticeAfterAction(record, ghapi.ErrActionTargetUnverified.Error()),
+		c.store.clearNoticeAfterAction(record, ghapi.ErrActionTargetNonPrivate.Error()))
+}
+
 // backingOff says whether a stalled move skips its write this cycle.
 func backingOff(record Record) bool { return record.Tries >= maxTries && record.Tries%maxTries != 0 }
 
@@ -655,7 +664,13 @@ func (c *Controller) cancelled(ctx context.Context, repo repository, record Reco
 		c.log.Warn("fallback: "+record.Note, "repo", record.Repo, "run", record.RunID)
 	}
 	if record.Action == ActionCancel {
-		return c.finish(record, StateCancelled, record.Note)
+		if err := c.finish(record, StateCancelled, record.Note); err != nil {
+			return err
+		}
+		if record.State == StateCancelling {
+			return c.clearObservedActionRefusal(record)
+		}
+		return nil
 	}
 	record.State, record.Tries, record.Updated = StateRerunning, 0, c.now()
 	if err := c.store.put(record); err != nil {
@@ -716,6 +731,9 @@ func (c *Controller) verify(ctx context.Context, repo repository, record Record,
 	if !record.Rerun {
 		record.Rerun, record.State = true, StateVerifying
 		if err := c.store.put(record); err != nil {
+			return err
+		}
+		if err := c.clearObservedActionRefusal(record); err != nil {
 			return err
 		}
 	}
