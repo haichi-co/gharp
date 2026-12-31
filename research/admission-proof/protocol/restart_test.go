@@ -166,7 +166,10 @@ func TestTakenOverLeaseLosesScope(t *testing.T) {
 // The completion of a taken-over job still reaches the manager when the lease
 // is already draining.
 func TestTakenOverDrainingLeaseForwardsCompletion(t *testing.T) {
-	f := timedFixture(t, quick)
+	// Assignment timeout is not under test; keep the lease available under load.
+	timing := quick
+	timing.AssignmentWait = 10 * time.Minute
+	f := timedFixture(t, timing)
 	l, _ := f.launch()
 	// Job 5 is admitted too, so the manager has a row for it, and then runs on
 	// the runner of job 4.
