@@ -59,7 +59,10 @@ var quick = Timing{time.Second, 20 * time.Millisecond, 100 * time.Millisecond, t
 // boundFixture runs job 5 on the launch of job 4.
 func boundFixture(t *testing.T) (*v2Fixture, *Lease) {
 	t.Helper()
-	f := timedFixture(t, quick)
+	// These tests need a bound lease, not an assignment timeout under load.
+	timing := quick
+	timing.AssignmentWait = 10 * time.Minute
+	f := timedFixture(t, timing)
 	f.settled.Store(true)
 	l, _ := f.launch()
 	f.job(5, assignedRunner, "in_progress")
